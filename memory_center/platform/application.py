@@ -17,6 +17,8 @@ from memory_center.platform.governance import ASSISTANT_TOOLS, Governance
 from memory_center.platform.jobs import Jobs
 from memory_center.platform.knowledge import Knowledge
 from memory_center.platform.knowledge_tasks import KnowledgeTasks
+from memory_center.platform.personal import PERSONAL_TOOLS, PersonalRecords
+from memory_center.platform.personal_candidates import PersonalCandidates
 from memory_center.platform.retrieval import Retrieval, initialize_terms
 from memory_center.platform.security import WRITE_TOOLS, Access, Principal
 from memory_center.platform.store import PlatformStore
@@ -30,6 +32,8 @@ class Platform:
         self.wiki_sources = WikiSources(self.store, catalog)
         self.governance = Governance(self.store, catalog, self.wiki_sources, database.data_dir)
         self.access = Access(self.store, catalog)
+        self.personal = PersonalRecords(database, self.access)
+        self.personal_candidates = PersonalCandidates(self.personal, self.governance)
         self.retrieval = Retrieval(self.store, self.knowledge)
         self.jobs = Jobs(self.store, catalog, database.data_dir, database.url)
         self.knowledge_tasks = KnowledgeTasks(self)
@@ -40,7 +44,8 @@ class Platform:
 
     def administrator(self):
         workspaces = self.catalog.list(1000)['items']
-        return Principal('admin', tuple(w['workspace_id'] for w in workspaces), frozenset(WRITE_TOOLS | ASSISTANT_TOOLS), True)
+        return Principal('admin', tuple(w['workspace_id'] for w in workspaces),
+                         frozenset(WRITE_TOOLS | ASSISTANT_TOOLS | PERSONAL_TOOLS), True, 'write')
 
     def indexed(self, actor, workspace_id):
         workspace = self.access.scope(actor, workspace_id)

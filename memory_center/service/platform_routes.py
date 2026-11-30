@@ -45,7 +45,8 @@ class SourceSyncInput(Input):
 
 class CredentialInput(Input):
     name: str = Field(min_length=1, max_length=120)
-    workspace_ids: list[WorkspaceID] = Field(min_length=1, max_length=100)
+    workspace_ids: list[WorkspaceID] = Field(max_length=100)
+    personal: Literal['', 'read', 'write'] = ''
     writable: bool = False
     tools: list[str] | None = None
     rate: int = Field(default=60, ge=1, le=600)
@@ -279,7 +280,7 @@ def platform_router():
 
     @router.post('/credentials', status_code=201)
     def issue(body: CredentialInput, request: Request):
-        return platform(request).access.issue(body.name, body.workspace_ids, body.writable, body.tools, body.rate)
+        return platform(request).access.issue(body.name, body.workspace_ids, body.writable, body.tools, body.rate, body.personal)
 
     @router.delete('/credentials/{record_id}')
     def revoke(record_id: str, request: Request):

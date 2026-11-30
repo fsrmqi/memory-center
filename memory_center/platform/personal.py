@@ -1,0 +1,354 @@
+"""个人记录的持久化、修订和有界检索。"""
+import base64
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from memory_center.core.foundation.catalog import CatalogError
+from memory_center.platform.store import identity, now
+
+PERSONAL_TOOLS = {'assistant_record', 'assistant_review', 'assistant_candidate'}
+SPACE = 'personal'
+
+
+def require_personal(actor, write=False):
+    if actor.personal not in ({'write'} if write else {'read', 'write'}):
+        raise CatalogError('FORBIDDEN', '当前凭据无权访问个人空间或执行此操作')
+
+
+def timestamp(value):
+    try:
+        moment = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+        if moment.utcoffset() is None:
+            raise ValueError
+        return moment.astimezone(timezone.utc).isoformat(timespec='microseconds')
+    except (ValueError, OverflowError):
+        raise CatalogError('PERSONAL_INVALID', '时间必须包含有效的 UTC 偏移') from None
+
+
+def period(start, end, zone):
+    try:
+        tz = ZoneInfo(zone)
+        bounds = [datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+                  for value in (start, end)]
+        normalized = []
+        for bound in bounds:
+            if bound.tzinfo is None:
+                first, second = bound.replace(tzinfo=tz), bound.replace(tzinfo=tz, fold=1)
+                if first.utcoffset() != second.utcoffset():
+                    raise ValueError
+                bound = first
+            normalized.append(timestamp(bound.isoformat()))
+        start, end = normalized
+    except (ValueError, OverflowError, ZoneInfoNotFoundError):
+        raise CatalogError('PERSONAL_INVALID', '时间范围或时区无效') from None
+    if start >= end:
+        raise CatalogError('PERSONAL_INVALID', '结束时间必须晚于开始时间')
+    return start, end
+
+
+def calendar_period(preset, zone):
+    try:
+        day = datetime.now(ZoneInfo(zone)).date()
+    except (ValueError, ZoneInfoNotFoundError):
+        raise CatalogError('PERSONAL_INVALID', '时区无效') from None
+    if preset == 'week':
+        day -= timedelta(days=day.weekday())
+    return day.isoformat(), (day + timedelta(days=7 if preset == 'week' else 1)).isoformat()
+
+
+def _digest(value):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class PersonalRecords:
+    def __init__(self, database, access):
+        self.db, self.access = database, access
+        with database.connection(write=True) as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS personal_records(
+                id TEXT PRIMARY KEY, space TEXT NOT NULL, occurred_at TEXT NOT NULL,
+                state TEXT NOT NULL, content TEXT NOT NULL, payload TEXT NOT NULL)''')
+            db.execute('''CREATE INDEX IF NOT EXISTS personal_timeline
+                ON personal_records(space,state,occurred_at,id)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS personal_requests(
+                space TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+                PRIMARY KEY(space,actor,request_key))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS personal_reviews(
+                id TEXT PRIMARY KEY, space TEXT NOT NULL, created_at TEXT NOT NULL,
+                restricted_to TEXT NOT NULL, payload TEXT NOT NULL)''')
+            db.execute('CREATE INDEX IF NOT EXISTS personal_review_timeline ON personal_reviews(space,created_at,id)')
+            db.execute('''CREATE TABLE IF NOT EXISTS personal_project_links(
+                record_id TEXT NOT NULL REFERENCES personal_records(id), workspace_id TEXT NOT NULL,
+                owner TEXT NOT NULL, created_at TEXT NOT NULL, evidence_ref TEXT NOT NULL,
+                PRIMARY KEY(record_id,workspace_id))''')
+            db.execute('CREATE INDEX IF NOT EXISTS personal_links_project ON personal_project_links(workspace_id,record_id)')
+
+    @staticmethod
+    def _record(db, record_id):
+        row = db.execute('SELECT payload FROM personal_records WHERE space=? AND id=?', (SPACE, record_id)).fetchone()
+        if row is None:
+            raise CatalogError('RECORD_NOT_FOUND', '记录不存在或不可访问')
+        return json.loads(row[0])
+
+    @staticmethod
+    def _text(content, tags, source):
+        normalized = list(dict.fromkeys(tag.strip() for tag in tags if tag.strip()))
+        if not content.strip() or len(content) > 10000 or len(tags) > 20 or any(len(tag) > 80 for tag in normalized) or len(source) > 500:
+            raise CatalogError('PERSONAL_INVALID', '正文、标签或来源超出限制')
+        return dict(content=content, tags=normalized, source=source)
+
+    def capture(self, actor, content, tags, source, occurred_at, idempotency_key):
+        require_personal(actor, write=True)
+        if len(idempotency_key) > 200:
+            raise CatalogError('PERSONAL_INVALID', '幂等键超出限制')
+        fields = self._text(content, tags, source)
+        occurred = timestamp(occurred_at) if occurred_at else ''
+        fingerprint = _digest([fields, occurred])
+        key = (SPACE, actor.id, idempotency_key)
+        with self.db.connection(write=True) as db:
+            if idempotency_key:
+                saved = db.execute('''SELECT fingerprint,result FROM personal_requests
+                    WHERE space=? AND actor=? AND request_key=?''', key).fetchone()
+                if saved:
+                    if saved[0] != fingerprint:
+                        raise CatalogError('IDEMPOTENCY_CONFLICT', '幂等键已用于另一条请求')
+                    return json.loads(saved[1])
+            recorded = timestamp(now())
+            result = dict(fields, id=identity('personal'), personal_space_id=SPACE, author=actor.id,
+                          occurred_at=occurred or recorded, recorded_at=recorded, updated_at=recorded,
+                          revision=1, state='active')
+            payload = json.dumps(result, ensure_ascii=False)
+            db.execute('INSERT INTO personal_records VALUES(?,?,?,?,?,?)',
+                       (result['id'], SPACE, result['occurred_at'], result['state'], content, payload))
+            if idempotency_key:
+                db.execute('INSERT INTO personal_requests VALUES(?,?,?,?,?)', (*key, fingerprint, payload))
+        return result
+
+    def read(self, actor, record_id):
+        require_personal(actor)
+        with self.db.connection() as db:
+            result = self._record(db, record_id)
+            links = db.execute('SELECT workspace_id,created_at,owner,evidence_ref FROM personal_project_links WHERE record_id=? ORDER BY workspace_id',
+                               (record_id,)).fetchall()
+        result['projects'] = []
+        for link in links:
+            if link[0] not in actor.workspaces:
+                continue
+            try:
+                workspace = self.access.catalog.get(link[0])
+            except CatalogError:
+                continue
+            project = {'workspace_id': link[0], 'created_at': link[1], 'status': workspace['status']}
+            if link[2] == actor.id and link[3]:
+                project['evidence_ref'] = link[3]
+            result['projects'].append(project)
+        return result
+
+    def mutate(self, actor, action, record_id, revision, content=None, tags=None, source=None, occurred_at='',
+               workspace_id='', evidence_ref=''):
+        require_personal(actor, write=True)
+        if action in {'link', 'unlink'}:
+            self.access.scope(actor, workspace_id, write=True)
+        with self.db.connection(write=True) as db:
+            record = self._record(db, record_id)
+            if revision != record['revision']:
+                raise CatalogError('REVISION_CONFLICT', '记录已变更，请读取最新修订')
+            if action == 'update':
+                record.update(self._text(record['content'] if content is None else content,
+                                         record['tags'] if tags is None else tags,
+                                         record['source'] if source is None else source))
+                if occurred_at:
+                    record['occurred_at'] = timestamp(occurred_at)
+            elif action in {'archive', 'restore'}:
+                state = 'archived' if action == 'archive' else 'active'
+                if record['state'] == state:
+                    return record
+                record['state'] = state
+            elif action == 'link':
+                cursor = db.execute('''INSERT INTO personal_project_links VALUES(?,?,?,?,?)
+                    ON CONFLICT(record_id,workspace_id) DO NOTHING''',
+                                    (record_id, workspace_id, actor.id, now(), evidence_ref))
+                if not cursor.rowcount:
+                    return record
+            elif action == 'unlink':
+                cursor = db.execute('DELETE FROM personal_project_links WHERE record_id=? AND workspace_id=?',
+                                    (record_id, workspace_id))
+                if not cursor.rowcount:
+                    return record
+            else:
+                raise CatalogError('PERSONAL_INVALID', '未知的个人记录操作')
+            record.update(revision=revision + 1, updated_at=now())
+            db.execute('''UPDATE personal_records SET occurred_at=?,state=?,content=?,payload=?
+                        WHERE space=? AND id=?''', (record['occurred_at'], record['state'], record['content'],
+                        json.dumps(record, ensure_ascii=False), SPACE, record_id))
+        return record
+
+    def search(self, actor, start='', end='', query='', cursor='', limit=20, state='active', workspace_id='', tag='',
+               *, page=None):
+        require_personal(actor)
+        if workspace_id:
+            self.access.scope(actor, workspace_id)
+        if not 1 <= limit <= 100 or len(query) > 200 or len(tag) > 80 or len(cursor) > 512 or state not in {'active', 'archived'}:
+            raise CatalogError('PERSONAL_INVALID', '查询参数超出范围')
+        if page is not None and (page < 1 or cursor):
+            raise CatalogError('PERSONAL_INVALID', '分页参数无效')
+        start, end = timestamp(start) if start else '', timestamp(end) if end else ''
+        if start and end and start >= end:
+            raise CatalogError('PERSONAL_INVALID', '结束时间必须晚于开始时间')
+        fingerprint = _digest([actor.id, start, end, query, state, workspace_id, tag])
+        where, args = ['space=?', 'state=?'], [SPACE, state]
+        if workspace_id:
+            where.append('id IN (SELECT record_id FROM personal_project_links WHERE workspace_id=?)')
+            args.append(workspace_id)
+        for column, value in [('occurred_at>=?', start), ('occurred_at<?', end)]:
+            if value:
+                where.append(column)
+                args.append(value)
+        if tag:
+            if self.db.url:
+                where.append("EXISTS (SELECT 1 FROM jsonb_array_elements_text(payload::jsonb->'tags') AS t(value) WHERE value=?)")
+            else:
+                where.append("EXISTS (SELECT 1 FROM json_each(payload, '$.tags') WHERE value=?)")
+            args.append(tag)
+        if query.strip():
+            escaped = query.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            where.append("LOWER(content) LIKE ? ESCAPE '!'")
+            args.append('%' + escaped + '%')
+        if cursor:
+            try:
+                proof, when, ident = json.loads(base64.urlsafe_b64decode(cursor))
+                if proof != fingerprint or not isinstance(when, str) or not isinstance(ident, str):
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise CatalogError('PERSONAL_INVALID', '游标与当前查询不匹配') from None
+            where.append('(occurred_at<? OR (occurred_at=? AND id<?))')
+            args.extend([when, when, ident])
+        predicate = ' AND '.join(where)
+        ordered = f'SELECT payload FROM personal_records WHERE {predicate} ORDER BY occurred_at DESC,id DESC LIMIT ?'
+        with self.db.connection() as db:
+            if page is not None:
+                if self.db.url:
+                    db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+                total = db.execute(f'SELECT COUNT(*) FROM personal_records WHERE {predicate}', args).fetchone()[0]
+                pages = max(1, (total + limit - 1) // limit)
+                page = min(page, pages)
+                rows = db.execute(ordered + ' OFFSET ?', (*args, limit, (page - 1) * limit)).fetchall()
+                return dict(items=[json.loads(row[0]) for row in rows], total=total, page=page, pages=pages, page_size=limit)
+            rows = db.execute(ordered, (*args, limit + 1)).fetchall()
+        items = [json.loads(row[0]) for row in rows[:limit]]
+        next_cursor = ''
+        if len(rows) > limit:
+            tail = items[-1]
+            next_cursor = base64.urlsafe_b64encode(json.dumps([fingerprint, tail['occurred_at'], tail['id']]).encode()).decode()
+        return dict(items=items, next_cursor=next_cursor)
+
+    def _task(self, actor, task_id):
+        task = self.access.owned(actor, 'session', task_id)
+        if task['status'] != 'closed':
+            raise CatalogError('PERSONAL_INVALID', '回顾仅接收已关闭的项目任务')
+        return task
+
+    def collect(self, actor, start, end, zone, cursor='', limit=20, task_ids=()):
+        first, last = period(start, end, zone)
+        result = self.search(actor, first, last, cursor=cursor, limit=limit)
+        result['coverage'] = 'partial' if result['next_cursor'] or cursor else 'complete'
+        tasks = []
+        if not cursor:
+            for task_id in dict.fromkeys(task_ids):
+                task = self._task(actor, task_id)
+                if first <= timestamp(task['closed_at']) < last:
+                    tasks.append({key: task[key] for key in ('id', 'revision', 'workspace_id', 'outcome', 'closed_at')})
+        result['project_tasks'] = tasks
+        return dict(result, start=first, end=last, timezone=zone)
+
+    def save_review(self, actor, start, end, zone, summary, sources):
+        require_personal(actor, write=True)
+        first, last = period(start, end, zone)
+        if not summary.strip() or len(summary) > 16000 or not 1 <= len(sources) <= 100:
+            raise CatalogError('PERSONAL_INVALID', '摘要或引用数量超出范围')
+        if len({(item['kind'], item['id']) for item in sources}) != len(sources):
+            raise CatalogError('PERSONAL_INVALID', '摘要引用不能重复')
+        restricted = ''
+        for source in sources:
+            if source['kind'] == 'project_task':
+                task = self._task(actor, source['id'])
+                if task['revision'] != source['revision'] or not first <= timestamp(task['closed_at']) < last:
+                    raise CatalogError('REVISION_CONFLICT', '项目任务已改变或超出时间范围')
+                restricted = actor.id
+        result = dict(id=identity('review'), start=first, end=last, timezone=zone, summary=summary,
+                      sources=sources, revision=1, created_at=now(), author=actor.id)
+        with self.db.connection(write=True) as db:
+            for source in sources:
+                if source['kind'] != 'record':
+                    continue
+                record = self._record(db, source['id'])
+                if record['revision'] != source['revision'] or record['state'] != 'active' or not first <= record['occurred_at'] < last:
+                    raise CatalogError('REVISION_CONFLICT', '摘要来源已改变或超出时间范围')
+            db.execute('INSERT INTO personal_reviews VALUES(?,?,?,?,?)',
+                       (result['id'], SPACE, result['created_at'], restricted, json.dumps(result, ensure_ascii=False)))
+        return result
+
+    def read_review(self, actor, review_id):
+        require_personal(actor)
+        with self.db.connection() as db:
+            row = db.execute('SELECT payload FROM personal_reviews WHERE space=? AND id=? AND restricted_to IN (?,?)',
+                             (SPACE, review_id, '', actor.id)).fetchone()
+            if row is None:
+                raise CatalogError('RECORD_NOT_FOUND', '回顾不存在或不可访问')
+            result = json.loads(row[0])
+            for source in result['sources']:
+                if source['kind'] == 'record':
+                    record = self._record(db, source['id'])
+                    source['changed'] = record['revision'] != source['revision']
+        for source in result['sources']:
+            if source['kind'] == 'project_task':
+                try:
+                    task = self._task(actor, source['id'])
+                except CatalogError:
+                    raise CatalogError('RECORD_NOT_FOUND', '回顾不存在或不可访问') from None
+                source['changed'] = task['revision'] != source['revision']
+        return result
+
+    def list_reviews(self, actor, cursor, limit):
+        require_personal(actor)
+        where, args = 'space=? AND restricted_to IN (?,?)', [SPACE, '', actor.id]
+        with self.db.connection() as db:
+            if cursor:
+                row = db.execute('SELECT created_at FROM personal_reviews WHERE ' + where + ' AND id=?',
+                                 (*args, cursor)).fetchone()
+                if row is None:
+                    raise CatalogError('PERSONAL_INVALID', '回顾游标无效')
+                where += ' AND (created_at<? OR (created_at=? AND id<?))'
+                args.extend([row[0], row[0], cursor])
+            rows = db.execute('SELECT payload FROM personal_reviews WHERE ' + where +
+                              ' ORDER BY created_at DESC,id DESC LIMIT ?', (*args, limit + 1)).fetchall()
+        summaries = []
+        for row in rows[:limit]:
+            review = json.loads(row[0])
+            try:
+                for source in review['sources']:
+                    if source['kind'] == 'project_task':
+                        self._task(actor, source['id'])
+            except CatalogError:
+                continue
+            summaries.append({key: review[key] for key in ('id', 'start', 'end', 'timezone', 'author', 'created_at')})
+        return {'items': summaries, 'next_cursor': json.loads(rows[limit - 1][0])['id'] if len(rows) > limit else ''}
+
+    def export(self, actor):
+        require_personal(actor)
+        result = {'schema_version': 1, 'exported_at': now(), 'personal_space_id': SPACE}
+        with self.db.connection() as db:
+            if self.db.url:
+                db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            records = db.execute('''SELECT payload FROM personal_records WHERE space=?
+                ORDER BY occurred_at DESC,id DESC LIMIT 1001''', (SPACE,)).fetchall()
+            reviews = db.execute('''SELECT payload FROM personal_reviews WHERE space=? AND restricted_to=''
+                ORDER BY created_at DESC,id DESC LIMIT 1001''', (SPACE,)).fetchall()
+        if len(records) > 1000 or len(reviews) > 1000:
+            raise CatalogError('EXPORT_LIMIT', '个人数据超过单次导出限制，请使用服务备份')
+        result['records'] = [json.loads(row[0]) for row in records]
+        result['reviews'] = [json.loads(row[0]) for row in reviews]
+        return result

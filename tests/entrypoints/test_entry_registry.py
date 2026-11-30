@@ -37,6 +37,7 @@ def live_service():
     from memory_center.service.config import ServiceConfig
     from memory_center.service.governance_routes import governance_router
     from memory_center.service.platform_routes import platform_router
+    from memory_center.service.personal_routes import personal_router
     from memory_center.service.workspace_routes import workspace_router
 
     # ServiceConfig only stores the path; create_service_app does not touch it
@@ -56,7 +57,7 @@ def live_service():
     for route in app.routes:
         if isinstance(route, APIRoute):
             http_routes.update((method, route.path) for method in route.methods)
-    for factory in (workspace_router, platform_router, governance_router):
+    for factory in (workspace_router, platform_router, governance_router, personal_router):
         for route in factory().routes:
             http_routes.update((method, route.path) for method in route.methods)
 

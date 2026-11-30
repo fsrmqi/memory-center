@@ -75,7 +75,9 @@ class ScopedMCP(FastMCP):
 
 def register_tools(mcp):
     from memory_center.service.governance_mcp import register_governance
+    from memory_center.service.personal_routes import register_personal
     register_governance(mcp)
+    register_personal(mcp)
 
     def service():
         return mcp.platform

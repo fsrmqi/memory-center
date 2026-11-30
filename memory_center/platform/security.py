@@ -5,6 +5,7 @@ import secrets
 from dataclasses import dataclass
 
 from memory_center.core.foundation.catalog import CatalogError
+from memory_center.platform.personal import PERSONAL_TOOLS
 from memory_center.platform.store import identity, now
 
 READ_TOOLS = {'mc_service_status', 'mc_workspaces', 'mc_lookup', 'mc_analyze', 'mc_ref', 'mc_resume', 'mc_job_status'}
@@ -17,6 +18,7 @@ class Principal:
     workspaces: tuple[str, ...]
     tools: frozenset[str]
     writable: bool = False
+    personal: str = ''
 
 
 ANONYMOUS = Principal('anonymous', (), frozenset({'mc_service_status'}))
@@ -26,12 +28,16 @@ class Access:
     def __init__(self, store, catalog):
         self.store, self.catalog = store, catalog
 
-    def issue(self, name, workspace_ids, writable=False, tools=None, rate=60):
-        if not workspace_ids or len(workspace_ids) > 100:
+    def issue(self, name, workspace_ids, writable=False, tools=None, rate=60, personal=''):
+        if personal not in {'', 'read', 'write'}:
+            raise CatalogError('POLICY_INVALID', '个人权限无效')
+        if (not workspace_ids and not personal) or len(workspace_ids) > 100:
             raise CatalogError('SCOPE_INVALID', '请选择 1–100 个项目')
         for workspace_id in workspace_ids:
             self.catalog.get(workspace_id)
-        allowed = WRITE_TOOLS if writable else READ_TOOLS
+        allowed = (WRITE_TOOLS if writable else READ_TOOLS) if workspace_ids else {'mc_service_status'}
+        if personal:
+            allowed = allowed | PERSONAL_TOOLS
         selected = set(tools) if tools is not None else allowed
         if not selected <= allowed or not 1 <= rate <= 600:
             raise CatalogError('POLICY_INVALID', '工具或速率超出权限范围')
@@ -39,6 +45,7 @@ class Access:
         item = self.store.create('credential', {'name': name, 'workspace_ids': sorted(set(workspace_ids)),
                                                 'tools': sorted(selected), 'writable': writable,
                                                 'rate': rate, 'revoked': False,
+                                                **({'personal': personal} if personal else {}),
                                                 'digest': hashlib.sha256(token.encode()).hexdigest()})
         self.store.audit('admin', 'credential.issue', record_id=item['id'])
         return dict(self.public(item), token=token)
@@ -52,7 +59,8 @@ class Access:
         digest = hashlib.sha256(token.encode()).hexdigest()
         for item in self.store.list('credential', limit=1000):
             if not item['revoked'] and hmac.compare_digest(digest, item['digest']):
-                return Principal(item['id'], tuple(item['workspace_ids']), frozenset(item['tools']), item['writable'])
+                return Principal(item['id'], tuple(item['workspace_ids']), frozenset(item['tools']),
+                                 item['writable'], item.get('personal', ''))
         raise CatalogError('UNAUTHORIZED', '凭据无效或已撤销')
 
     def scope(self, actor, workspace_id, write=False):

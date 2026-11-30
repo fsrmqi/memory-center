@@ -9,7 +9,7 @@ from memory_center.core.foundation.catalog import CatalogError
 
 _NOT_FOUND = {"ROOT_NOT_FOUND", "WORKSPACE_NOT_FOUND"}
 _CONFLICT = {"NAME_CONFLICT", "ROOT_DUPLICATE", "ROOT_OVERLAP", "REVISION_CONFLICT",
-             "ROOT_CHANGE_REQUIRES_PAUSE", "ROOT_CHANGED", "CATALOG_LIMIT"}
+             "IDEMPOTENCY_CONFLICT", "ROOT_CHANGE_REQUIRES_PAUSE", "ROOT_CHANGED", "CATALOG_LIMIT"}
 
 
 def register_catalog_errors(app: FastAPI):

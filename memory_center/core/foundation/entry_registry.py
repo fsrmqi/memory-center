@@ -62,7 +62,7 @@ def _http(method: str, identifier: str, source: str, note: str = "") -> EntryPoi
 
 
 # ---------------------------------------------------------------------------
-# 1. MCP tool surface (17 tools, authoritative source: live tools/list)
+# 1. MCP tool surface (20 tools, authoritative source: live tools/list)
 # ---------------------------------------------------------------------------
 
 MCP_TOOLS: tuple[EntryPoint, ...] = (
@@ -83,6 +83,9 @@ MCP_TOOLS: tuple[EntryPoint, ...] = (
     _tool("assistant_knowledge", _GOVERNANCE_MCP),
     _tool("assistant_memory", _GOVERNANCE_MCP),
     _tool("assistant_skill", _GOVERNANCE_MCP),
+    _tool("assistant_record", "memory_center/service/personal_routes.py"),
+    _tool("assistant_review", "memory_center/service/personal_routes.py"),
+    _tool("assistant_candidate", "memory_center/service/personal_routes.py"),
 )
 
 MCP_ENDPOINTS: tuple[EntryPoint, ...] = (
@@ -126,6 +129,10 @@ HTTP_ENDPOINTS: tuple[EntryPoint, ...] = (
     _http("POST", "/api/v1/workspaces/{workspace_id}/analyze", _PLATFORM_ROUTES),
     _http("GET", "/api/v1/governance/skill-sources", _GOVERNANCE_ROUTES),
     _http("GET", "/api/v1/governance/discovered-skills", _GOVERNANCE_ROUTES),
+    _http("POST", "/api/v1/personal/records", "memory_center/service/personal_routes.py"),
+    _http("POST", "/api/v1/personal/reviews", "memory_center/service/personal_routes.py"),
+    _http("POST", "/api/v1/personal/candidates", "memory_center/service/personal_routes.py"),
+    _http("GET", "/api/v1/personal/export", "memory_center/service/personal_routes.py"),
 )
 
 # ---------------------------------------------------------------------------
