@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { confirmAction } from '../confirmation'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api } from '../api'
 import Pagination from './Pagination.vue'
@@ -47,6 +48,13 @@ async function run(kind: 'save' | 'preview' | 'apply') {
 watch(() => props.workspaceId, load, { immediate: true })
 watch([parseCache, embeddingCache, keepHistory], () => { preview.value = null })
 onBeforeUnmount(() => { sequence++ })
+async function confirmCleanup() {
+  const current=preview.value
+  if(!current?.candidates.length||busy.value)return
+  if(!await confirmAction(`将永久清理 ${current.candidates.length} 个目录。项目、源码和当前可用索引会保留。`,
+    '永久清理',{title:'清理这些历史索引和缓存？',cancel:'返回预览',destructive:true}))return
+  if(preview.value===current)await run('apply')
+}
 </script>
 
 <template>
@@ -68,12 +76,12 @@ onBeforeUnmount(() => { sequence++ })
         <Pagination :page="pager.page.value" :page-size="pager.pageSize.value" :total="pager.total.value" :pages="pager.pages.value" label="待清理目录" @change="pager.page.value=$event" @size="pager.pageSize.value=$event;pager.reset()"/>
         <p v-if="preview.skipped.length" class="muted">跳过 {{ preview.skipped.length }} 个符号链接或非目录条目。</p>
         <p v-if="!preview.candidates.length" class="muted">当前保留策略下没有可清理目录。</p>
-        <div class="cleanup-toolbar"><button @click="preview=null" :disabled="busy">取消预览</button><button class="danger" @click="run('apply')" :disabled="busy || !preview.candidates.length">确认清理以上目录</button></div>
+        <div class="cleanup-toolbar"><button @click="preview=null" :disabled="busy">取消预览</button><button class="danger" @click="confirmCleanup" :disabled="busy || !preview.candidates.length">确认清理以上目录</button></div>
       </section>
     </div>
   </details>
 </template>
 
 <style scoped>
-.cleanup-panel{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}.cleanup-panel summary{cursor:pointer;color:#59637a;font-size:14px;font-weight:600}.cleanup-body{padding-top:12px}.cleanup-toolbar,.cleanup-options{display:flex;align-items:center;gap:18px;margin:18px 0}.cleanup-toolbar label,.cleanup-options label{display:flex;align-items:center;gap:12px;margin:0;color:#69738a;font-size:13px}.cleanup-toolbar input{width:85px}.cleanup-options input{width:auto;min-height:0;margin:0}.cleanup-preview{margin-top:20px;padding:18px;border:1px solid var(--line);border-radius:10px;background:#fafbff}.cleanup-preview h3{font-size:14px}.cleanup-error{color:#b94350}.cleanup-body p{line-height:1.8}
+.cleanup-panel{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}.cleanup-panel summary{cursor:pointer;color:var(--muted);font-size:14px;font-weight:600}.cleanup-body{padding-top:12px}.cleanup-toolbar,.cleanup-options{display:flex;align-items:center;gap:18px;margin:18px 0}.cleanup-toolbar label,.cleanup-options label{display:flex;align-items:center;gap:12px;margin:0;color:var(--muted);font-size:13px}.cleanup-toolbar input{width:85px}.cleanup-options input{width:auto;min-height:0;margin:0}.cleanup-preview{margin-top:20px;padding:18px;border:1px solid var(--line);border-radius:10px;background:var(--surface-alt)}.cleanup-preview h3{font-size:14px}.cleanup-error{color:var(--negative)}.cleanup-body p{line-height:1.8}
 </style>

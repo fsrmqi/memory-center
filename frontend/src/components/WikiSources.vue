@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { confirmAction } from '../confirmation'
 import { onMounted, ref, watch } from 'vue'
 import { api, action, type Item, type Workspace } from '../api'
 import Pagination from './Pagination.vue'
@@ -13,8 +14,8 @@ function edit(item:Item){editing.value=item;name.value=item.name;root.value=item
 function reset(){editing.value=null;name.value='';root.value='';workspaceIds.value=[];autoSync.value=true;status.value='active'}
 async function save(){busy.value=true;await action(async()=>{await api('/wiki-sources'+(editing.value?'/'+editing.value.id:''),editing.value?'PATCH':'POST',{name:name.value,root:root.value,workspace_ids:workspaceIds.value,auto_sync:autoSync.value,status:status.value,...(editing.value?{revision:editing.value.revision}:{})});reset();await load()},'来源已保存；可立即同步，自动同步约每分钟检查一次');busy.value=false}
 async function sync(item:Item){busy.value=true;await action(async()=>{try{await api('/wiki-sources/'+item.id+'/sync','POST')}finally{await load()}},'同步完成，可在后台任务中查看关联项目索引');busy.value=false}
-async function remove(item:Item){busy.value=true;await action(async()=>{await api('/wiki-sources/'+item.id,'DELETE');await load();if(editing.value?.id===item.id)reset()},'来源已移除，原文件保持不变');busy.value=false}
-onMounted(()=>action(load,'Wiki 来源已加载'))
+async function remove(item:Item){if(!await confirmAction(`将停止同步“${item.name}”。原文件仍在原目录。`,'取消目录接入',{title:'取消 Wiki 目录接入？',cancel:'保留目录',destructive:true}))return;busy.value=true;await action(async()=>{await api('/wiki-sources/'+item.id,'DELETE');await load();if(editing.value?.id===item.id)reset()},'来源已移除，原文件保持不变');busy.value=false}
+onMounted(()=>action(load,''))
 </script>
 <template>
   <div class="page-title"><div><h1>Wiki 目录</h1><p>接入多个本地 Markdown 目录，按需共享给项目；原文件只读。</p></div><button @click="action(load,'来源状态已刷新')" :disabled="busy">刷新状态</button></div>
@@ -26,7 +27,7 @@ onMounted(()=>action(load,'Wiki 来源已加载'))
       <p v-if="item.last_sync" class="muted">上次成功：{{new Date(item.last_sync).toLocaleString()}}</p>
       <p v-if="item.last_result" class="muted">新增 {{item.last_result.added}} · 更新 {{item.last_result.updated}} · 删除 {{item.last_result.deleted}} · 未变 {{item.last_result.unchanged}}</p>
       <p v-if="item.error" role="alert">{{item.error}}：请检查目录挂载、权限和 UTF-8 编码。</p>
-      <div class="actions"><button @click="sync(item)" :disabled="busy||item.status!=='active'">立即同步</button><button @click="edit(item)" :disabled="busy">配置</button><button class="danger" @click="remove(item)" :disabled="busy">移除来源</button></div>
+      <div class="actions"><button @click="sync(item)" :disabled="busy||item.status!=='active'">立即同步</button><button @click="edit(item)" :disabled="busy">配置</button><button class="danger" @click="remove(item)" :disabled="busy">取消接入来源</button></div>
     </article><p v-if="!items.length" class="empty">尚未接入 Wiki 目录。添加目录后，可关联一个或多个项目。</p><Pagination :page="pager.page.value" :page-size="pager.pageSize.value" :total="pager.total.value" :pages="pager.pages.value" label="Wiki 目录" @change="pager.page.value=$event" @size="pager.pageSize.value=$event;pager.reset()"/></section>
     <section><h2>{{editing?'配置来源':'添加 Wiki 目录'}}</h2><form @submit.prevent="save">
       <label>来源名称<input v-model="name" required maxlength="120" placeholder="例如：技术规范"></label>

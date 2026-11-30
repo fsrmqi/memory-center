@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { confirmAction } from '../confirmation'
 import { action, api, type Workspace, type Item } from '../api'
 
 import Pagination from './Pagination.vue'
@@ -22,32 +23,68 @@ const pager=usePagination(()=>items.value)
 const selected = ref<string[]>([])
 const name = ref('')
 const writable = ref(false)
+const personal = ref<''|'read'|'write'>('')
 const issued = ref<any>(null)
 const busy = ref(false)
+const host = ref<'magpie'|'codex'|'claude'|'stdio'>('magpie')
+const checking = ref(false)
+const checked = ref<{ready:boolean; observed:boolean; traceAvailable:boolean}>()
+const connectionText = computed(()=>{
+  const endpoint = serverOrigin + '/mcp'
+  if (host.value==='magpie') return endpoint
+  if (host.value==='codex') return '[mcp_servers.memory-center]\nurl = ' + JSON.stringify(endpoint)
+  if (host.value==='stdio') return localStdio
+  return localHttp
+})
+async function testConnection() {
+  if (checking.value) return
+  checking.value=true
+  try {
+    const service = await api('/service/status')
+    let observed=false, traceAvailable=false
+    const selectedHost = host.value
+    try {
+      const rows = await api('/call-traces?status=succeeded&page_size=20&start='+encodeURIComponent(new Date(Date.now()-86400000).toISOString()))
+      const matches:Record<string,RegExp> = {magpie:/magpie/i,codex:/codex/i,claude:/claude/i}
+      observed = Boolean(matches[selectedHost] && rows.items.some((row:Item)=>matches[selectedHost].test(row.client)))
+      traceAvailable=true
+    } catch { /* 探测服务可达时，诊断权限不影响服务状态。 */ }
+    if (host.value===selectedHost) checked.value={ready:service.ready,observed,traceAvailable}
+  } catch { checked.value={ready:false,observed:false,traceAvailable:false} }
+  finally { checking.value=false }
+}
+function copyConnection() {
+  return action(async()=>{
+    if (!navigator.clipboard) throw new Error('此浏览器暂不可自动复制，可以从配置框手动复制。')
+    await navigator.clipboard.writeText(connectionText.value)
+  },'已复制连接配置')
+}
 
 onMounted(() => action(async () => {
-  const value = await api('/models')
-  backend.value = value.backend
-  const r=await api('/rerank-model');if(r.items[0])rerank.value={enabled:r.items[0].enabled,url:r.items[0].url,model:r.items[0].model}
-  const [c,j] = await Promise.all([api('/chat-model'),api('/job-settings')])
+  if (props.section==='credentials') {
+    if (!props.local) items.value=(await api('/credentials')).items
+    else await testConnection()
+    return
+  }
+  const [value,r,c,j] = await Promise.all([api('/models'),api('/rerank-model'),api('/chat-model'),api('/job-settings')])
+  backend.value=value.backend
+  if(r.items[0])rerank.value={enabled:r.items[0].enabled,url:r.items[0].url,model:r.items[0].model}
   if(c.items[0])chat.value={url:c.items[0].url,model:c.items[0].model,protocol:c.items[0].protocol,max_tokens:c.items[0].max_tokens}
   jobSettings.value={max_projects:j.max_projects,max_queued:j.max_queued,max_file_workers:j.max_file_workers??0}
-  if (value.items[0]) {
-    const m = value.items[0]
-    settings.value = { url: m.url, model: m.model, protocol: m.protocol, dimensions: m.dimensions }
+  if(value.items[0]){
+    const m=value.items[0]
+    settings.value={url:m.url,model:m.model,protocol:m.protocol,dimensions:m.dimensions}
   }
-  // 后端能力边界与索引上限必须显式可见，避免切换部署形态时能力静默降级。
-  try { runtime.value = await api('/service/status') } catch { runtime.value = null }
-  if (!props.local) items.value = (await api('/credentials')).items
-}, '设置已加载'))
+  try{runtime.value=await api('/service/status')}catch{runtime.value=null}
+}, ''))
 
 async function save() { await action(async () => { await api('/models', 'PUT', settings.value) }, '模型已保存，已有项目需重新索引') }
 async function test() { busy.value = true; await action(async () => { await api('/models/test', 'POST', settings.value) }, '模型连接与向量维度验证通过'); busy.value = false }
 async function saveChat(){await action(async()=>{await api('/chat-model','PUT',chat.value)},'普通模型已保存，无需重新索引')}
 async function testChat(){busy.value=true;await action(async()=>{await api('/chat-model/test','POST',chat.value)},'普通模型连接验证通过');busy.value=false}
 async function saveJobs(){await action(async()=>{await api('/job-settings','PUT',jobSettings.value)},'并发设置已生效；已有任务继续执行')}
-async function issue() { await action(async () => { issued.value = await api('/credentials', 'POST', { name: name.value, workspace_ids: selected.value, writable: writable.value }); items.value = (await api('/credentials')).items }, '凭据已创建，请保存一次性令牌') }
-async function revoke(item: Item) { await action(async () => { await api('/credentials/' + item.id, 'DELETE'); items.value = (await api('/credentials')).items }, '凭据已撤销') }
+async function issue() { await action(async () => { issued.value = await api('/credentials', 'POST', { name: name.value, workspace_ids: selected.value, writable: writable.value, personal: personal.value }); items.value = (await api('/credentials')).items }, '凭据已创建，请保存一次性令牌') }
+async function revoke(item: Item) { if(!await confirmAction(`使用“${item.name}”凭据的客户端将无法继续访问，重新连接需要创建新凭据。`,'撤销凭据',{title:'撤销这个连接凭据？',cancel:'保留凭据',destructive:true}))return; await action(async () => { await api('/credentials/' + item.id, 'DELETE'); items.value = (await api('/credentials')).items }, '凭据已撤销') }
 function connection() { return JSON.stringify({ mcpServers: { 'memory-center': { url: serverOrigin + '/mcp', headers: { Authorization: 'Bearer ' + issued.value.token } } } }, null, 2) }
 </script>
 
@@ -72,7 +109,7 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
         </label>
         <label>服务地址<input v-model="settings.url" placeholder="例如 http://host.docker.internal:11434"></label>
         <label>模型名称<input v-model="settings.model" placeholder="填写已安装模型的名称"></label>
-        <label>向量维度<input type="number" v-model.number="settings.dimensions" min="1" max="4096"></label>
+        <details><summary>高级参数</summary><label>向量维度<input type="number" v-model.number="settings.dimensions" min="1" max="4096"></label></details>
         <p class="muted">不填写模型时只启用关键词与代码事实检索。模型需预先安装；远程模型会接收待嵌入文本。密钥由服务环境变量 MEMORY_CENTER_MODEL_API_KEY 提供，不在页面保存。</p>
         <div class="actions">
           <button type="button" @click="test" :disabled="busy">{{ busy ? '正在验证…' : '验证连接' }}</button>
@@ -85,47 +122,61 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
       <label>模型协议<select v-model="chat.protocol"><option value="ollama">Ollama</option><option value="openai">OpenAI-compatible</option></select></label>
       <label>服务地址<input v-model="chat.url" placeholder="Ollama 根地址，或 OpenAI-compatible 的 /v1 地址"></label>
       <label>模型名称<input v-model="chat.model" placeholder="填写可用于对话的模型名称"></label>
-      <label>最大输出 Token<input type="number" v-model.number="chat.max_tokens" min="256" max="32768"></label>
+      <details><summary>高级参数</summary><label>最大输出 Token<input type="number" v-model.number="chat.max_tokens" min="256" max="32768"></label></details>
       <p class="muted">用于整理已保存的 Wiki 和记忆；结果先预览，再确认保存。远程模型会收到你选中的正文。密钥通过服务环境变量 MEMORY_CENTER_CHAT_API_KEY 提供。</p>
       <div class="actions"><button type="button" @click="testChat" :disabled="busy">{{busy?'正在验证…':'验证普通模型'}}</button><button class="primary" :disabled="busy">保存普通模型</button></div>
     </form></section>
-    <section class="form-panel"><form @submit.prevent="saveRerank"><h2>检索模型重排</h2><label class="check"><input type="checkbox" v-model="rerank.enabled">启用重排</label><label>服务地址<input v-model="rerank.url" placeholder="提供 /rerank 的服务根地址"></label><label>重排模型<input v-model="rerank.model"></label><p class="muted">对已授权的召回候选重排；失败会注明降级并保留原排序。密钥由 MEMORY_CENTER_RERANK_API_KEY 提供。</p><button class="primary">保存重排配置</button></form></section>
-    <section class="form-panel"><form @submit.prevent="saveJobs"><h2>后台任务并发</h2>
+    <details class="form-panel"><summary>检索排序设置</summary><form @submit.prevent="saveRerank"><label class="check"><input type="checkbox" v-model="rerank.enabled">启用重排</label><label>服务地址<input v-model="rerank.url" placeholder="提供 /rerank 的服务根地址"></label><label>重排模型<input v-model="rerank.model"></label><p class="muted">对已授权的召回候选重排；失败会注明降级并保留原排序。密钥由 MEMORY_CENTER_RERANK_API_KEY 提供。</p><button class="primary">保存重排配置</button></form></details>
+    <details class="form-panel"><summary>后台任务性能设置</summary><form @submit.prevent="saveJobs">
       <label>同时索引的项目数<input type="number" v-model.number="jobSettings.max_projects" min="1" max="64"></label>
       <label>排队任务上限<input type="number" v-model.number="jobSettings.max_queued" min="0" max="100000"></label>
       <label>每项目解析进程数<input type="number" v-model.number="jobSettings.max_file_workers" min="0" max="64"></label>
       <p class="muted">默认按运行环境 CPU 自动选择项目并发，排队上限 0 表示不限。每项目解析进程数 0 表示按配置的并发项目数预留同一份 CPU 预算（项目进程本身占一个槽位），填正数作为每项目上限，实际分配仍受全局 CPU 预算约束。降低并发不终止现有任务，新任务按新配置调度。</p>
       <button class="primary">保存并发设置</button>
-    </form></section>
-    <section class="form-panel" v-if="runtime">
-      <h2>运行环境</h2>
+    </form></details>
+    <details class="form-panel" v-if="runtime">
+      <summary>运行环境详情</summary>
       <p class="muted">版本 {{ runtime.version }}（{{ runtime.stage === 'stable' ? '正式版' : '开发测试版' }}）。同一数据目录同时只允许一个服务实例，重复启动会在就绪前被拒绝。</p>
       <p class="muted">存储后端：{{ runtime.storage.backend === 'postgresql' ? 'PostgreSQL + pgvector' : 'SQLite 轻量模式' }}。{{ runtime.storage.note }}</p>
       <p class="muted">索引软上限：文件 {{ runtime.index_limits.max_files || '不限' }} 个 / 累计 {{ runtime.index_limits.max_total_mib || '不限' }} MiB / 单文件 {{ runtime.index_limits.max_file_mib || '不限' }} MiB。{{ runtime.index_limits.allow_large_index ? '当前已允许超限索引。' : '默认不限制；显式配置上限后超限会失败，可设置 MEMORY_CENTER_ALLOW_LARGE_INDEX=1 后重新索引。' }}</p>
       <p class="muted">索引内存上限 {{ runtime.index_limits.memory_limit_mib ? runtime.index_limits.memory_limit_mib + ' MiB' : '未设置' }}；索引超时 {{ runtime.index_limits.timeout_seconds ? runtime.index_limits.timeout_seconds + ' 秒' : '未设置' }}。</p>
-    </section>
+    </details>
   </template>
 
   <template v-else-if="local">
     <div class="page-title">
       <div>
-        <h1>MCP 接入</h1>
+        <h1>连接 Agent</h1>
         <p>本机免认证：所有已接入项目与全部工具均可使用。</p>
       </div>
     </div>
     <section class="form-panel">
-      <h2>HTTP 连接配置</h2>
-      <textarea readonly rows="7" aria-label="MCP 连接配置" :value="localHttp"></textarea>
-      <p class="muted">无需令牌、项目授权或读写权限配置。调用时通过 workspace_id 指定项目，避免记忆混用。</p>
-      <h2>stdio 客户端</h2>
-      <pre>{{ localStdio }}</pre>
+      <h2>选择客户端</h2>
+      <label>你在用什么？
+        <select v-model="host" @change="checked=undefined;testConnection()">
+          <option value="magpie">Magpie</option><option value="codex">Codex</option>
+          <option value="claude">Claude Code</option><option value="stdio">仅支持 stdio 的客户端</option>
+        </select>
+      </label>
+      <p v-if="host==='magpie'">在 Magpie 的 MCP 资源库添加这个地址，再为目标 Agent 开启。</p>
+      <p v-else-if="host==='codex'">如需直连，将此配置加到 Codex 的 MCP 配置中，再刷新会话。</p>
+      <p v-else>将这个配置添加到所选客户端，再刷新会话。</p>
+      <div class="actions">
+        <button class="primary" @click="copyConnection">复制连接配置</button>
+        <button :disabled="checking" @click="testConnection">{{checking?'正在检查…':'检查连接'}}</button>
+      </div>
+      <p v-if="checked" role="status">
+        {{checked.ready?'Memory Center 已就绪。':'服务暂未就绪，请检查是否已启动。'}}
+        {{checked.ready?(checked.observed?'近期记录中有这个客户端自报的成功调用。':checked.traceAvailable?'尚未观察到此客户端的调用；连接后请让它查询一次服务状态。':'尚未验证客户端调用。'):''}}
+      </p>
+      <details><summary>查看连接配置</summary><textarea readonly rows="6" aria-label="连接配置" :value="connectionText"></textarea></details>
     </section>
   </template>
 
   <template v-else>
     <div class="page-title">
       <div>
-        <h1>MCP 接入</h1>
+        <h1>连接 Agent</h1>
         <p>分配项目范围与读写权限，凭据可随时撤销。</p>
       </div>
     </div>
@@ -139,7 +190,12 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
           </label>
         </fieldset>
         <label class="check"><input type="checkbox" v-model="writable">允许会话、记忆、Wiki 写入与索引任务</label>
-        <button class="primary" :disabled="!selected.length">创建凭据</button>
+        <label>个人空间
+          <select v-model="personal">
+            <option value="">无权限</option><option value="read">只读</option><option value="write">读写</option>
+          </select>
+        </label>
+        <button class="primary" :disabled="!selected.length&&!personal">创建凭据</button>
       </form>
       <section v-if="issued" class="issued">
         <h2>一次性连接配置</h2>
@@ -151,13 +207,14 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>名称</th><th>项目范围</th><th>权限</th><th>状态</th><th>操作</th></tr>
+          <tr><th>名称</th><th>项目范围</th><th>项目权限</th><th>个人空间</th><th>状态</th><th>操作</th></tr>
         </thead>
         <tbody>
           <tr v-for="item in pager.rows.value" :key="item.id">
             <td>{{ item.name }}</td>
             <td>{{ item.workspace_ids.map((id: string) => workspaces.find(w => w.workspace_id === id)?.name || id).join('、') }}</td>
-            <td>{{ item.writable ? '读写' : '只读' }}</td>
+            <td>{{ item.workspace_ids.length ? (item.writable ? '读写' : '只读') : '无权限' }}</td>
+            <td>{{ item.personal==='write'?'读写':item.personal==='read'?'只读':'无权限' }}</td>
             <td>{{ item.revoked ? '已撤销' : '有效' }}</td>
             <td><button class="danger" v-if="!item.revoked" @click="revoke(item)">撤销</button></td>
           </tr>

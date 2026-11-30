@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {vArrive} from '../motion'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, action, states, type Item } from '../api'
 import Pagination from './Pagination.vue'
@@ -18,7 +19,7 @@ function timestamp(value:string){const date=new Date(value);return value&&Number
 function duration(item:any){if(!item.started_at)return '未开始';const start=Date.parse(item.started_at),end=item.finished_at?Date.parse(item.finished_at):active(item)?clock.value:NaN;if(!Number.isFinite(start)||!Number.isFinite(end))return '结束时间未记录';const seconds=Math.max(0,Math.floor((end-start)/1000));return `${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds%3600/60)} 分 ${seconds%60} 秒`}
 function terminalTime(item:any){return item.finished_at?timestamp(item.finished_at):active(item)?'未结束':'未记录'}
 let detailSequence=0
-async function inspect(item:Item){if(!await leaveReview())return;const request=++detailSequence,kind=taskType.value;previewPage.value=1;preview.value=null;rememberRoute({task:item.id,type:kind});const result=kind==='knowledge'?await api(`/knowledge-tasks/${item.id}`):item;if(request===detailSequence&&kind===taskType.value){detail.value=result;await nextTick();detailPanel.value?.scrollIntoView({behavior:'smooth',block:'start'})}}
+async function inspect(item:Item){if(!await leaveReview())return;const request=++detailSequence,kind=taskType.value;previewPage.value=1;preview.value=null;rememberRoute({task:item.id,type:kind});const result=kind==='knowledge'?await api(`/knowledge-tasks/${item.id}`):item;if(request===detailSequence&&kind===taskType.value){detail.value=result;await nextTick();if(request===detailSequence)detailPanel.value?.scrollIntoView({block:'start'})}}
 async function closeDetails(){if(!await leaveReview())return;detailSequence++;detail.value=null;preview.value=null;rememberRoute({task:''})}
 async function viewPreview(id:string){if(!await leaveReview())return;const task=detail.value;if(!task)return;const draft=await api(`/workspaces/${task.workspace_id}/organize/${id}`);if(detail.value?.id!==task.id)return;preview.value=draft;const saved=readDraft(reviewKey());previewTitle.value=saved?.revision===draft.revision?saved.title:draft.title;previewContent.value=saved?.revision===draft.revision?saved.content:draft.content}
 async function applyPreview(){await action(async()=>{await api(`/workspaces/${detail.value.workspace_id}/organize/${preview.value.id}/apply`,'POST',{revision:preview.value.revision,title:previewTitle.value,content:previewContent.value});removeDraft(reviewKey());preview.value=null},preview.value?.kind==='memory'?'整理结果已保存，记忆需另行确认':'整理结果已保存')}
@@ -44,7 +45,7 @@ async function operation(item: Item, op: string) {
   },op==='retry'?'已创建新任务；失败后仍需手动重试':'已请求取消；上一代索引保留')}finally{pending.value.delete(item.id)}
 }
 async function remove(item: Item) {
-  if(pending.value.has(item.id)||!window.confirm('删除这条任务记录？已发布索引不会删除。'))return
+  if(pending.value.has(item.id)||!await confirmAction('删除后无法恢复这一条任务记录。已生成的索引仍可使用。','删除记录',{title:'删除任务记录？',cancel:'保留记录',destructive:true}))return
   pending.value.add(item.id)
   try{await action(async () => {
     await api(`/jobs/${item.id}`, 'DELETE')
@@ -65,17 +66,17 @@ onMounted(() => {
 onUnmounted(() => {sequence++;clearInterval(timer)})
 function reviewKey(){return `memory-center:task-review:${detail.value?.workspace_id}:${preview.value?.id}`}
 const reviewDirty=computed(()=>!!preview.value&&(previewTitle.value!==preview.value.title||previewContent.value!==preview.value.content))
-watch([previewTitle,previewContent],()=>{if(reviewDirty.value&&!storeDraft(reviewKey(),{title:previewTitle.value,content:previewContent.value,revision:preview.value.revision}))noticeReview.value='浏览器无法保留整理稿，请及时保存。'})
+watch([previewTitle,previewContent],()=>{if(reviewDirty.value)noticeReview.value=storeDraft(reviewKey(),{title:previewTitle.value,content:previewContent.value,revision:preview.value.revision})?'':'浏览器无法保留整理稿，请及时保存。'})
 const noticeReview=ref('')
-function leaveReview(){return !reviewDirty.value||confirmAction('整理稿尚未保存，修改会保留在当前标签页。','保留草稿并离开')}
-function unloadReview(event:BeforeUnloadEvent){if(reviewDirty.value){event.preventDefault();event.returnValue=''}}
+function leaveReview(){return !reviewDirty.value||!noticeReview.value||confirmAction('浏览器未能保存草稿，离开后可能无法恢复。','仍要离开',{title:'离开当前页面？',cancel:'继续编辑',destructive:true})}
+function unloadReview(event:BeforeUnloadEvent){if(reviewDirty.value&&noticeReview.value){event.preventDefault();event.returnValue=''}}
 leaveGuards.add(leaveReview);window.addEventListener('beforeunload',unloadReview)
 onUnmounted(()=>{leaveGuards.delete(leaveReview);window.removeEventListener('beforeunload',unloadReview)})
 async function switchTaskType(event:Event){const next=(event.target as HTMLSelectElement).value;if(await leaveReview())taskType.value=next;else (event.target as HTMLSelectElement).value=taskType.value}
 </script>
 <template>
   <div class="page-title">
-    <div><h1>后台任务</h1><p>显示当前阶段的真实完成量；项目并发可在模型设置中调整。取消和失败保留上一代可用索引。</p></div>
+    <div><h1>后台任务</h1><p>查看后台进度，或继续处理需要重试的任务。</p></div>
     <div class="actions">
       <button @click="refresh">刷新</button>
       <button @click="prune">项目存储治理</button>
@@ -91,7 +92,7 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
       <tbody>
         <tr v-for="item in items" :key="item.id">
           <td class="mono">{{item.id}}<small class="error" v-if="item.error">{{item.error}} {{item.message}}</small></td>
-          <td class="task-project"><strong>{{projectNames[item.workspace_id]||item.workspace_id}}</strong><small class="mono">{{item.workspace_id}}</small></td>
+          <td class="task-project"><strong>{{projectNames[item.workspace_id]||item.workspace_id}}</strong><small class="mono">{{projectNames[item.workspace_id]||'项目'}}</small></td>
           <td><span class="state">{{taskType==='knowledge'&&item.status==='running'?(item.operation==='governance'?'治理中':item.kind==='refresh'?'刷新中':'整理中'):states[item.status||'']}}</span></td>
           <td><template v-if="taskType==='knowledge'">{{item.operation==='governance'?'智能治理':item.kind==='refresh'?'知识刷新':'内容整理'}} · {{item.completed}} / {{item.total}} {{item.operation==='governance'&&item.phase!=='summarizing'?'对来源':item.kind==='refresh'?'分块':'条来源'}} · {{item.preview_ids?.length||0}} 个生成预览</template><template v-else-if="item.status==='succeeded'">已完成 · 100%</template><template v-else-if="item.progress_scope==='phase'"><strong>{{phases[item.phase]||item.phase}}</strong><div><progress v-if="item.total" max="100" :value="item.progress"></progress><progress v-else-if="item.status==='running'" max="100"></progress> {{item.total ? `${item.completed} / ${item.total} ${units[item.unit]||''} · 阶段 ${item.progress}%` : `${item.completed||0} ${units[item.unit]||''} · 总量待确定`}}</div><small>{{item.detail}}</small><small v-if="item.started_at">已用时 {{Math.max(0,Math.round((Date.parse(item.finished_at||new Date().toISOString())-Date.parse(item.started_at))/1000))}} 秒</small></template><template v-else>旧任务阶段记录 · {{item.progress}}%</template></td>
           <td class="task-time"><small>开始：{{item.started_at?timestamp(item.started_at):'未开始'}}</small><small>结束：{{terminalTime(item)}}</small><strong>处理：{{duration(item)}}</strong></td>
@@ -104,12 +105,12 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
       </tbody>
     </table>
   </div>
-  <Pagination :page="page" :page-size="pageSize" :total="total" :pages="pages" label="后台任务" :busy="loading" @change="action(()=>load($event),'')" @size="pageSize=$event;action(()=>load(1),'')"/>
-  <section v-if="detail" ref="detailPanel" class="form-panel"><div class="panel-heading"><h2>任务详情</h2><button @click="closeDetails">关闭</button></div><p class="mono">{{detail.id}}</p><div class="task-summary"><p>创建时间：{{timestamp(detail.created_at)}}</p><p>开始时间：{{detail.started_at?timestamp(detail.started_at):'未开始'}}</p><p>结束时间：{{terminalTime(detail)}}</p><p>总处理时间：{{duration(detail)}}</p></div><p v-if="detail.incremental">服务事实：{{{full:'完整构建',incremental:'增量构建',unchanged:'复用基线'}[detail.incremental.mode as string]}} · 复用 {{detail.incremental.reused_services?.length||0}} 个服务 · 分析 {{detail.incremental.changed_services?.length||0}} 个服务 · 新增 {{detail.incremental.added_files}}／修改 {{detail.incremental.modified_files}}／删除 {{detail.incremental.deleted_files}} 文件</p><p v-if="detail.diagnostics" class="error">{{detail.diagnostics.code}} · {{detail.diagnostics.phase}} · 诊断标识 {{detail.diagnostics.trace_id}}</p><p v-for="fix in detail.diagnostics?.supported_fixes||[]" :key="fix">{{fixes[fix]||fix}}</p><ul><li v-for="(event,i) in detail.events||[]" :key="i">{{phases[event.phase]||event.phase}} · {{timestamp(event.started_at)}} · 距任务开始 {{event.elapsed_seconds}} 秒</li></ul><p v-if="detail.model_metrics" class="muted">嵌入请求 {{detail.model_metrics.requests}} 次 · 请求累计耗时 {{Number(detail.model_metrics.request_seconds).toFixed(2)}} 秒（并发时可大于阶段耗时） · 输入 Token {{detail.model_metrics.input_tokens??'未提供完整用量'}}</p><p v-if="detail.duplicate_groups?.length">发现 {{detail.duplicate_groups.length}} 组重复来源，原文保留。</p><button v-for="id in detail.operation==='governance'?[]:visiblePreviews" :key="id" @click="viewPreview(id)">审阅 {{id}}</button>
+  <Pagination v-if="pages>1" :page="page" :page-size="pageSize" :total="total" :pages="pages" label="后台任务" :busy="loading" @change="action(()=>load($event),'')" @size="pageSize=$event;action(()=>load(1),'')"/>
+  <section v-if="detail" ref="detailPanel" class="form-panel"><div class="panel-heading"><h2 v-arrive="detail.id">任务详情</h2><button @click="closeDetails">关闭</button></div><p class="mono">{{detail.id}}</p><div class="task-summary"><p>创建时间：{{timestamp(detail.created_at)}}</p><p>开始时间：{{detail.started_at?timestamp(detail.started_at):'未开始'}}</p><p>结束时间：{{terminalTime(detail)}}</p><p>总处理时间：{{duration(detail)}}</p></div><p v-if="detail.incremental">服务事实：{{{full:'完整构建',incremental:'增量构建',unchanged:'复用基线'}[detail.incremental.mode as string]}} · 复用 {{detail.incremental.reused_services?.length||0}} 个服务 · 分析 {{detail.incremental.changed_services?.length||0}} 个服务 · 新增 {{detail.incremental.added_files}}／修改 {{detail.incremental.modified_files}}／删除 {{detail.incremental.deleted_files}} 文件</p><p v-if="detail.diagnostics" class="error">{{detail.diagnostics.code}} · {{detail.diagnostics.phase}} · 诊断标识 {{detail.diagnostics.trace_id}}</p><p v-for="fix in detail.diagnostics?.supported_fixes||[]" :key="fix">{{fixes[fix]||fix}}</p><ul><li v-for="(event,i) in detail.events||[]" :key="i">{{phases[event.phase]||event.phase}} · {{timestamp(event.started_at)}} · 距任务开始 {{event.elapsed_seconds}} 秒</li></ul><p v-if="detail.model_metrics" class="muted">嵌入请求 {{detail.model_metrics.requests}} 次 · 请求累计耗时 {{Number(detail.model_metrics.request_seconds).toFixed(2)}} 秒（并发时可大于阶段耗时） · 输入 Token {{detail.model_metrics.input_tokens??'未提供完整用量'}}</p><p v-if="detail.duplicate_groups?.length">发现 {{detail.duplicate_groups.length}} 组重复来源，原文保留。</p><button v-for="id in detail.operation==='governance'?[]:visiblePreviews" :key="id" @click="viewPreview(id)">审阅 {{id}}</button>
   <KnowledgeGovernance v-if="detail.operation==='governance'" :workspace="detail.workspace_id" :kind="detail.kind"/><div v-if="detail.operation!=='governance'&&previewPages>1" class="actions"><button :disabled="previewPage===1" @click="previewPage--">上一页预览</button><span>{{previewPage}} / {{previewPages}}</span><button :disabled="previewPage===previewPages" @click="previewPage++">下一页预览</button></div><p v-if="noticeReview" class="error">{{noticeReview}}</p><form v-if="preview" @submit.prevent="applyPreview"><h3>整理预览 · {{preview.model}}</h3><p class="muted">{{preview.sources.length}} 条来源；来源修订变化后不能保存。模型耗时 {{preview.metrics?.duration_seconds??'未提供'}} 秒，输入／输出 Token {{preview.metrics?.input_tokens??'未提供'}} / {{preview.metrics?.output_tokens??'未提供'}}</p><label>标题<input v-model="previewTitle" required maxlength="200"></label><label>正文<textarea v-model="previewContent" required rows="12" maxlength="200000"></textarea></label><button v-if="preview.status==='preview'" class="primary">确认保存整理结果</button><p v-else>此预览已保存。</p></form></section>
   <p v-if="!items.length" class="empty">{{appliedFilter||appliedStatus?'没有匹配的任务，可清除筛选后查看。':taskType==='knowledge'?'还没有知识任务，可在 Wiki 或记忆页面启动整理或智能治理。':'还没有索引任务，可在项目页面启动索引。'}}</p>
 </template>
 
 <style scoped>
-.task-project small{display:block;margin-top:6px;color:#667085}.actions button{white-space:nowrap;flex-shrink:0}td.actions{min-width:150px}.form-panel{max-width:none;width:100%;box-sizing:border-box}.task-time{min-width:225px;white-space:nowrap}.task-time small{display:block;line-height:1.8}.task-time strong{font-size:12px}.task-summary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;background:var(--surface-alt,#f5f7fb);padding:12px 20px;border-radius:12px}.task-summary p{margin:6px 0}
+.task-project small{display:block;margin-top:6px;color:var(--muted)}.actions button{white-space:nowrap;flex-shrink:0}td.actions{min-width:150px}.form-panel{max-width:none;width:100%;box-sizing:border-box}.task-time{min-width:225px;white-space:nowrap}.task-time small{display:block;line-height:1.8}.task-time strong{font-size:12px}.task-summary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;background:var(--surface-alt,var(--surface-alt));padding:12px 20px;border-radius:12px}.task-summary p{margin:6px 0}
 </style>

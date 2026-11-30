@@ -1,0 +1,180 @@
+/* 状态变化的公共节奏。避免布局属性与长列表的逐项动效。 */
+:root {
+  --motion-press: 85ms;
+  --motion-fast: 125ms;
+  --motion-standard: 175ms;
+  --motion-surface: 220ms;
+  --motion-enter: cubic-bezier(.2, .72, .24, 1);
+  --motion-exit: cubic-bezier(.4, 0, 1, 1);
+  --motion-responsive: cubic-bezier(.25, .7, .25, 1);
+}
+button,
+input,
+select,
+textarea {
+  transition: background-color var(--motion-fast) var(--motion-responsive),
+    border-color var(--motion-fast) var(--motion-responsive);
+}
+button {
+  transition-property: background-color, border-color, scale;
+  transition-duration: var(--motion-fast), var(--motion-fast), var(--motion-press);
+}
+.personal-list button {
+  transition-property: background-color, scale;
+  transition-duration: var(--motion-press);
+}
+button[aria-pressed='true'] {
+  background: var(--surface-selected);
+  border-color: var(--line-accent);
+  color: var(--accent);
+}
+button:active:not(:disabled) {
+  scale: .985;
+}
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: var(--accent);
+}
+nav .current::after {
+  animation: motion-indicator var(--motion-standard) var(--motion-enter) both;
+}
+nav button:active:not(:disabled),
+.library-entry:active:not(:disabled) {
+  scale: 1;
+}
+nav button[aria-current='page'] svg {
+  color: currentColor;
+}
+details::details-content {
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--motion-exit),
+    content-visibility var(--motion-fast) allow-discrete;
+}
+details[open]::details-content {
+  opacity: 1;
+  transition-timing-function: var(--motion-enter);
+}
+dialog[open] {
+  background: var(--surface-raised);
+  color: var(--ink);
+  animation: motion-dialog-in var(--motion-surface) var(--motion-enter) both;
+}
+dialog::backdrop {
+  backdrop-filter: none;
+  opacity: 1;
+  transition: opacity var(--motion-standard) var(--motion-enter);
+}
+@starting-style {
+  dialog[open]::backdrop { opacity: 0; }
+}
+dialog[data-motion-closing]::backdrop {
+  opacity: 0;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-exit);
+}
+dialog[data-motion-closing] {
+  animation: none;
+  pointer-events: none;
+}
+.feedback-enter-active,
+.feedback-leave-active {
+  transition: opacity var(--motion-standard) var(--motion-enter),
+    translate var(--motion-standard) var(--motion-enter);
+}
+.feedback-leave-active {
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-exit);
+  pointer-events: none;
+}
+.feedback-enter-from,
+.feedback-leave-to {
+  opacity: 0;
+  translate: 0 5px;
+}
+.message-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 18px;
+  inline-size: 18px;
+  block-size: 18px;
+}
+.message-icon svg { inline-size: 18px; block-size: 18px; }
+.message > span:not(.message-icon) { min-width: 0; overflow-wrap: anywhere; }
+.message > button { flex-shrink: 0; }
+.motion-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.motion-pending::before {
+  content: '';
+  box-sizing: border-box;
+  inline-size: .85em;
+  block-size: .85em;
+  flex: 0 0 .85em;
+  border: 1.5px solid var(--line);
+  border-inline-start-color: currentColor;
+  border-radius: 50%;
+  animation: motion-pending 850ms linear 160ms infinite,
+    motion-pending-in var(--motion-fast) var(--motion-enter) 160ms backwards;
+}
+.trace-metrics strong, .state, .pagination, .submitted-task strong, td,
+time, output {
+  font-variant-numeric: tabular-nums;
+}
+.trace-stage .stage-track > div {
+  inline-size: 100%;
+  transform: scaleX(var(--progress, 0));
+  transform-origin: left center;
+  transition: transform var(--motion-standard) var(--motion-responsive);
+}
+@keyframes motion-indicator {
+  from { opacity: .2; scale: .72; }
+  to { opacity: 1; scale: 1; }
+}
+@keyframes motion-dialog-in {
+  from { opacity: 0; scale: .985; translate: 0 5px; }
+  to { opacity: 1; scale: 1; translate: none; }
+}
+@keyframes motion-pending { to { transform: rotate(1turn); } }
+@keyframes motion-pending-in { from { opacity: 0; } to { opacity: 1; } }
+
+@media (min-width: 701px) {
+  html { scrollbar-gutter: stable; }
+}
+
+/* 窄屏只为原生横向列表保留滚动，不让整个工作区横向溢出。 */
+@media (max-width: 900px) {
+  .toolbar > *, .actions > * { min-width: 0; }
+  .table-wrap, .trace-detail, .search-results, .personal-grid > * { min-width: 0; }
+}
+@media (max-width: 700px) {
+  .shell main { min-width: 0; }
+  .shell nav { flex-wrap: wrap; overflow: visible; align-items: flex-start; }
+  .shell nav .nav-group { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; }
+  .shell nav [role='group'], .shell nav details[open] { flex-basis: 100%; }
+  .shell nav details.nav-group { display: block; margin: 0; }
+  .shell nav details.nav-group > summary {
+    display: list-item;
+    padding: 9px 10px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .shell nav details.nav-group button { width: auto; }
+  .pagination, .dialog-actions { flex-wrap: wrap; }
+  .shell .toolbar input:not([type='checkbox']):not([type='radio']),
+  .shell .toolbar select { min-width: 0; max-width: 100%; }
+  .table-wrap { overflow-x: auto; }
+  .page-title { gap: 10px; }
+  .message { max-width: none; }
+  dialog[open] { max-block-size: 86dvh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, *::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  details::details-content { transition: none !important; }
+  button:active:not(:disabled) { scale: none; }
+}

@@ -60,8 +60,8 @@ onBeforeUnmount(() => { requestId++ })
 </template>
 
 <style scoped>
-.storage-panel{margin-top:24px;padding:24px;background:white;border:1px solid var(--line);border-radius:14px}
+.storage-panel{margin-top:24px;padding:24px;background:var(--surface);border:1px solid var(--line);border-radius:14px}
 .storage-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:20px}.storage-heading h2{margin:0 0 8px}.storage-heading p{margin:0}
-.storage-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.storage-metrics>div{background:#f7f8fd;border:1px solid var(--line);border-radius:10px;padding:18px}.storage-metrics span,.storage-metrics small{display:block;color:#79839a;font-size:12px;line-height:1.7}.storage-metrics strong{display:block;font-size:25px;color:#434b65;margin:8px 0}
-.storage-breakdown{display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:24px}.storage-breakdown h3{font-size:14px}.storage-breakdown dl{display:grid;grid-template-columns:minmax(0,1fr) auto;font-size:13px;gap:12px 20px}.storage-breakdown dt{color:#79839a;overflow-wrap:anywhere}.storage-breakdown dd{margin:0;font-variant-numeric:tabular-nums;color:#434b65}.storage-note{border-top:1px solid var(--line);padding-top:18px;line-height:1.8}.storage-error{color:#b94350}
+.storage-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.storage-metrics>div{background:var(--surface-alt);border:1px solid var(--line);border-radius:10px;padding:18px}.storage-metrics span,.storage-metrics small{display:block;color:var(--muted);font-size:12px;line-height:1.7}.storage-metrics strong{display:block;font-size:25px;color:var(--ink-secondary);margin:8px 0}
+.storage-breakdown{display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:24px}.storage-breakdown h3{font-size:14px}.storage-breakdown dl{display:grid;grid-template-columns:minmax(0,1fr) auto;font-size:13px;gap:12px 20px}.storage-breakdown dt{color:var(--muted);overflow-wrap:anywhere}.storage-breakdown dd{margin:0;font-variant-numeric:tabular-nums;color:var(--ink-secondary)}.storage-note{border-top:1px solid var(--line);padding-top:18px;line-height:1.8}.storage-error{color:var(--negative)}
 </style>

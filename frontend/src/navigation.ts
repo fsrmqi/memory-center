@@ -1,4 +1,4 @@
-export const sections=['projects','jobs','traces','document','wiki','wiki-sources','memory','governance','skills','models','credentials']
+export const sections=['personal','projects','jobs','traces','document','wiki','wiki-sources','memory','governance','skills','models','credentials']
 export function readRoute(hash=window.location.hash){const [path,query='']=hash.replace(/^#\/?/,'').split('?');return {section:sections.includes(path)?path:'projects',params:new URLSearchParams(query)}}
 export function routeHash(section:string,values:Record<string,string|number>={}){const params=new URLSearchParams();for(const [key,value] of Object.entries(values))if(String(value))params.set(key,String(value));return '#/'+section+(params.size?'?'+params:'')}
 const visitedRoutes=new Map<string,Record<string,string>>()

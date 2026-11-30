@@ -13,3 +13,56 @@ test('不同项目草稿隔离，显式丢弃，过期及损坏草稿不恢复',
 test('浏览器禁止存储时返回失败，不伪装成草稿已保存',()=>{const previous=sessionStorage.setItem;sessionStorage.setItem=()=>{throw new Error('quota')};assert.equal(drafts.storeDraft('a',{}),false);sessionStorage.setItem=previous})
 
 test('栏目往返恢复筛选与分页，不串用其他项目状态',()=>{window.location.hash='#/wiki?workspace=ws_a&page=3&q=保留';navigation.navigateTo('jobs',{workspace:'ws_a'});navigation.navigateTo('wiki',{workspace:'ws_a'});assert.equal(navigation.readRoute().params.get('page'),'3');assert.equal(navigation.readRoute().params.get('q'),'保留');navigation.navigateTo('wiki',{workspace:'ws_b'});assert.equal(navigation.readRoute().params.has('q'),false)})
+
+test('个人空间子菜单保留深链，其他栏目不继承个人视图',()=>{
+  window.location.hash='#/personal'
+  for (const view of ['records','reviews','candidates']) {
+    navigation.navigateTo('personal',{view})
+    const route=navigation.readRoute()
+    assert.equal(route.section,'personal')
+    assert.equal(route.params.get('view'),view)
+  }
+  navigation.navigateTo('projects')
+  assert.equal(navigation.readRoute().params.has('view'),false)
+  navigation.navigateTo('personal',{view:'records'})
+  assert.equal(navigation.readRoute().params.get('view'),'records')
+})
+
+test('弹窗重复关闭只兑现一次，减少动态效果会立即结束退场',async t=>{
+  const {closeDialog,dialogIsClosing}=await moduleAt('motion')
+  const preference=new EventTarget()
+  preference.matches=false
+  globalThis.getComputedStyle=()=>({
+    opacity:'.73',scale:'.99',translate:'0 2px',
+    getPropertyValue:name=>name==='--motion-fast'?'125ms':'ease-in',
+  })
+  window.matchMedia=()=>preference
+  t.after(()=>{delete globalThis.getComputedStyle;delete window.matchMedia})
+  let animationCount=0, closeCount=0
+  const dialog={
+    open:true,dataset:{},
+    animate(keyframes,options){
+      animationCount++
+      assert.equal(keyframes[0].opacity,'.73')
+      assert.equal(options.duration,125)
+      let reject
+      const finished=new Promise((_resolve,fail)=>{reject=fail})
+      return {finished,cancel:()=>reject(new Error('cancelled'))}
+    },
+    close(){this.open=false;closeCount++},
+  }
+  const closing=closeDialog(dialog)
+  assert.equal(closeDialog(dialog),closing)
+  assert.equal(dialogIsClosing(dialog),true)
+  preference.matches=true
+  preference.dispatchEvent(new Event('change'))
+  await closing
+  assert.equal(closeCount,1)
+  assert.equal(animationCount,1)
+  assert.equal(dialogIsClosing(dialog),false)
+  assert.deepEqual(dialog.dataset,{})
+  dialog.open=true
+  await closeDialog(dialog)
+  assert.equal(closeCount,2)
+  assert.equal(animationCount,1)
+})
