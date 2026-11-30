@@ -1,5 +1,40 @@
 # Changelog / 更新日志
 
+## 6.0.0b5 — 个人空间安装版本 / Personal Space Installation
+
+- 发布包含个人空间、服务端分页和统一状态反馈的测试版本。同步 Python 包、管理页和 Compose 镜像版本。
+- Packages personal space, server-side pagination, and unified state feedback in the beta release. Synchronizes Python, admin UI, and Compose image versions.
+
+## 6.0.0b4 — 管理页状态反馈 / Admin Motion and Feedback
+
+- 统一导航、阅读区、弹窗、状态消息与进度反馈的节奏。减少动态效果开启时，保留文字、图标和状态变化。
+- 管理页跟随系统深浅色，个人记录和调用详情适配窄窗口。
+- 个人记录改为服务端分页，可查看匹配总数并选择每页 10、20 或 50 条。
+- Unifies motion and feedback across navigation, readers, dialogs and progress. The admin UI follows system color and reduced-motion preferences and supports narrow layouts. Personal records have numbered pages and configurable page sizes.
+
+## 6.0.0b3 — 常用操作与恢复流程 / Everyday Actions and Recovery
+
+- 管理页自动保留当前标签页的个人记录、回顾及候选草稿。归档后可撤销，发布、清理和移除提示显示实际影响。
+- 添加项目时识别目录并在后台准备查询。个人回顾默认整理带来源的草稿。知识搜索和 Agent 连接提供直接入口。
+- Adds draft recovery, archive undo, contextual confirmations, background project preparation and guided Agent connections.
+
+## 6.0.0b2 — 个人空间操作菜单 / Personal Space Navigation
+
+- 管理页左侧显示个人记录、日周回顾和待确认知识三个独立入口，支持深链和刷新恢复。
+- The admin sidebar exposes separate entries for personal records, reviews, and knowledge candidates, with deep links for each view.
+
+## 6.0.0b1 — 个人空间初版 / Initial Personal Space
+
+- 新增个人记录、时间回顾和知识候选 MCP 与管理 API，保留原有 17 个工具的输入合同。个人权限可单独授权。
+- 管理页提供记录、回顾和待确认知识入口。候选经预览、确认后写入受管 Wiki。
+- Adds personal records, time-range reviews and knowledge candidates. Existing project tools retain their input schemas.
+
+## 5.0.0b35 — 6.0 版本设计提案 / Version 6.0 Design Proposal
+
+- 增加 [6.0 版本设计](V6_DESIGN.md)，覆盖个人记录、时间回顾、项目关联、知识审阅、Magpie 接入边界与 5.0 升级验收。
+- 本次为文档与版本标识更新，6.0 功能与接口仍处于设计阶段。
+- Added the 6.0 design proposal for personal capture, time-based reviews, project links, knowledge governance, Magpie integration, and upgrade acceptance. The 6.0 interfaces remain proposals.
+
 ## 5.0.0b34 — 跨机器 CI 验证 / Portable CI checks
 
 - 索引 worker 和项目调度测试显式设定 CPU 预算，覆盖 2 核运行器和配置上限。

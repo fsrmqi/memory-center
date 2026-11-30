@@ -1,8 +1,8 @@
 # User Guide / 使用指南
 
-> **适用版本 / Version**：5.0.0b34。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
+> **适用版本 / Version**：6.0.0b5。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
 >
-> **Version**: 5.0.0b34. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+> **Version**: 6.0.0b5. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
 
 
 > **当前入口 / Current entry**：`memory-center-service` 独立常驻服务，管理页 `/admin/`、MCP `/mcp`、项目目录 API `/api/v1/workspaces`。服务生命周期、状态与错误合同、安装与关闭见 [5.0 服务运行指南](V5_SERVICE_GUIDE.md)；项目登记与管理见 [项目目录管理指南](V5_CATALOG_GUIDE.md)；17 个 MCP 工具与 4.x→5.0 迁移对照见 [MCP 接入指南](MCP_GUIDE.md)。
@@ -21,13 +21,21 @@
 
 这份文档面向日常使用者：想安装、初始化、重建索引、查询上下文、做影响分析、维护 workspace 的开发者或 Agent 使用者。
 
+打开管理页后，可以直接写一条个人记录。想了解最近发生了什么，打开「日周回顾」。想找过去的做法，打开「查知识」。绑定源码目录只用于项目查询，添加后会自动准备索引。
+
+「个人记录」默认每页 10 条，可切换为 20 或 50 条。列表顶部显示匹配总数和当前页码。搜索或切换「已归档」会回到第一页，翻页时可以继续编辑手上的草稿。
+
+Personal Records shows 10 records per page by default, with options for 20 or 50. Search and archive filters reset the page to the beginning. Drafts remain available while you browse pages.
+
+首次让其他 Agent 使用时，从「设置与诊断」进入「连接 Agent」。先看服务状态，再复制与你的客户端匹配的配置。接入后请让该 Agent 查询一次服务状态，管理页会用调用记录辅助确认。
+
 ## 任务地图 / Task Map
 
 不要从命令列表开始。按当前任务选择一条路径，完成停止条件后再升级。下表全部是 **5.0 可用的入口**（工具名与参数见 [MCP 接入指南](MCP_GUIDE.md)）：
 
 | 任务 | 主入口 | 停止条件 | 升级路径 |
 |---|---|---|---|
-| 首次接入 | `memory-center-service` 启动 → 管理页 `/admin/` 登记项目 → `mc_workspaces()` 取 `workspace_id` | 项目状态 `active`、`mc_service_status.ready=true` | 按 MCP 接入指南配置宿主端点 |
+| 首次接入 | 启动服务后，打开管理页「连接 Agent」 | 页面显示服务就绪，并可找到目标客户端的调用记录 | 按 MCP 接入指南核对认证和宿主配置 |
 | 建立索引 | `mc_index(workspace_id)` → `mc_job_status(job_id)` | job 到终态、generation 已发布 | 失败用 `POST /api/v1/jobs/{job_id}/retry` |
 | 日常定位 | `mc_lookup(workspace_id, query, mode=...)` | 拿到证据路径与明确下一步 | 换 `mode` 或用 `mc_analyze` |
 | 变更影响 | `mc_analyze(workspace_id, target)` | 影响链与风险明确 | 沿 `candidate_paths` 先验证高置信项 |
@@ -966,3 +974,18 @@ memory-center http-route-contract-audit
 5.0 的用户可达入口总共只有五类，全部列在 `core/foundation/entry_registry.py`：17 个 MCP 工具、`/mcp` 端点、`/admin/` 管理页、`/api/v1/*` 路由与 5 个 CLI 启动器。上表中大量「无公开入口」的能力并没有被移植，也不是等待补上的缺口——它们是 4.x 引擎资产，5.0 只复用了其中一部分算法。**判断某个能力能不能调用，只看 `tools/list` 与实际路由表，不要看本文的历史命令名。**
 
 The 5.0 user-reachable surface has exactly five kinds of entry, all listed in `core/foundation/entry_registry.py`: 17 MCP tools, the `/mcp` endpoint, the `/admin/` UI, `/api/v1/*` routes and 5 CLI launchers. The many "no public entry" rows above were not ported and are not pending work; they are 4.x engine assets. Treat live `tools/list` and the real route table as the only source of truth.
+
+## 6.0 个人记录与回顾
+
+在桌面管理页左侧的「个人空间」菜单选择「个人记录」「日周回顾」或「待确认知识」。在「个人记录」填写正文和标签即可保存一条无需项目的记录。选择一条记录可修订、归档、恢复或关联授权项目。进入「日周回顾」选择日期和时区，收集素材后保存带来源的摘要。可从现有记录选择「提炼知识」，在「待确认知识」核对结论、适用范围和发布位置，确认后进入受管 Wiki。
+
+日常记录和保存的回顾可同时通过 [MCP 个人空间工具](MCP_GUIDE.md#11-个人空间--personal-space)使用。个人凭据可以在 token 模式的「MCP 接入」单独授权。
+
+
+### 6.0 管理页的常用路径
+
+- 打开管理页可直接写个人记录。切换页面后可恢复当前标签页的草稿，归档后可就地撤销。
+- 打开「日周回顾」自动准备今天的编辑稿。选择「本周」或「自定义」切换范围，来源可展开。
+- 「查知识」同时检索个人记录、受管 Wiki 和选中的项目。排障与高级设置收在侧栏分组中。
+- 添加项目时选择服务可读的目录，名称可自动推导，首次索引在后台执行。新项目默认使用本地关键词与代码分析。更改向量化范围前，请核对模型服务和发送范围。
+- 「连接 Agent」按客户端提供匹配的配置，用实际调用记录辅助判断是否已经接通。受限客户端仍需独立授权。

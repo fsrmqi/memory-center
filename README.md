@@ -1,10 +1,10 @@
 # Memory Center / 记忆中心
 
-> **当前版本 5.0.0b34（开发测试版）** — 一次安装、常驻运行的多项目上下文与记忆服务。
+> **当前版本 6.0.0b5（开发测试版）** — 常驻的个人记忆与多项目上下文服务。
 >
 > 入口：服务 `memory-center-service`（`memory-center` 现指向同一服务）、stdio 代理 `memory-center-mcp`、维护 `memory-center-maintenance`、宿主集成 `memory-center-integrations`。地址：管理页 `/admin/`、就绪 `/health/ready`、MCP `/mcp`。
 >
-> MCP 工具：`mc_service_status`、`mc_workspaces`、`mc_lookup`、`mc_analyze`、`mc_ref`、`mc_start`、`mc_resume`、`mc_close`、`mc_memory_write`、`mc_wiki_write`、`mc_index`、`mc_job_status`、`mc_job_cancel`，以及 `assistant_knowledge` / `assistant_memory` / `assistant_skill` / `assistant_admin`。
+> MCP 工具：`mc_service_status`、`mc_workspaces`、`mc_lookup`、`mc_analyze`、`mc_ref`、`mc_start`、`mc_resume`、`mc_close`、`mc_memory_write`、`mc_wiki_write`、`mc_index`、`mc_job_status`、`mc_job_cancel`，以及 `assistant_knowledge` / `assistant_memory` / `assistant_skill` / `assistant_admin`。新增个人空间工具 `assistant_record`、`assistant_review` 和 `assistant_candidate`。
 >
 > **5.0 为全新安装**：不导入 4.x workspace / registry / 索引 / 记忆，不保留旧 MCP/HTTP 工具合同，不提供降级路径；历史数据需自行处置。
 >
@@ -50,6 +50,7 @@ Memory Center precomputes these relationships before the agent starts editing.
 
 当前主文档请优先看：
 
+- [6.0 版本设计 / Version 6.0 Design](docs/V6_DESIGN.md) — 个人记录、Agent 资产与分发、项目兼容、升级与验收提案
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 系统架构、分层边界、设计决策
 - [docs/CONTEXT_ENGINEERING_NARRATIVE_AND_REVIEW.md](docs/CONTEXT_ENGINEERING_NARRATIVE_AND_REVIEW.md) — Context Engineering 产品叙事与设计评审清单
 - [docs/MCP_GUIDE.md](docs/MCP_GUIDE.md) — MCP facade、宿主接入
@@ -67,11 +68,11 @@ Memory Center precomputes these relationships before the agent starts editing.
 
 ### Current release / 当前版本
 
-当前包版本为 **5.0.0b34**（开发测试版）。Memory Center 已重构为常驻服务：多项目登记、统一 MCP 入口、后台索引、知识库 / Wiki / 长期记忆与知识治理 / Skill 管理全部由同一服务承载，入口与能力边界以 [5.0 平台指南](docs/V5_PLATFORM_GUIDE.md) 为准。
+当前包版本为 **6.0.0b5**（开发测试版）。Memory Center 已重构为常驻服务：多项目登记、统一 MCP 入口、后台索引、知识库 / Wiki / 长期记忆与知识治理 / Skill 管理全部由同一服务承载，入口与能力边界以 [5.0 平台指南](docs/V5_PLATFORM_GUIDE.md) 为准。
 
 4.x 的稳定能力（可信查询、Java IR 差分、跨服务调用链、检索回放、发布质量门禁）作为核心算法背景保留；5.0 实际复用其中哪些部分，由平台指南与代码事实定义，不以本文的历史叙述为准。4.6.30 保留在 `codex/release-4.6.30` 分支供源码追溯，5.0 不读取其 workspace、registry、索引与记忆。
 
-The current package version is **5.0.0b34** (development beta). Memory Center now runs as a standalone always-on service hosting multi-project registration, a unified MCP endpoint, background indexing, knowledge/Wiki/long-term memory, and knowledge/skill governance. The 4.x engine capabilities are retained as algorithmic background; which parts the 5.0 service actually reuses is defined by the platform guide and the code, not by this historical narrative.
+The current package version is **6.0.0b5** (development beta). Memory Center now runs as a standalone always-on service hosting multi-project registration, a unified MCP endpoint, background indexing, knowledge/Wiki/long-term memory, and knowledge/skill governance. The 4.x engine capabilities are retained as algorithmic background; which parts the 5.0 service actually reuses is defined by the platform guide and the code, not by this historical narrative.
 
 ---
 
@@ -869,7 +870,7 @@ Since 5.0 the MCP endpoint is the always-on service itself at `http://127.0.0.1:
 只支持 stdio 的宿主仍可用无状态代理 `memory-center-mcp`（转发到 `MEMORY_CENTER_URL`，不接受旧 `--workspace`）。5.0 未暴露面向用户的绑定修复入口：`repair_agent_mcp_bindings()` 由宿主集成脚本调用，`memory-center-integrations` 只负责打印配置模板；4.x 的 `runtime-audit --fix` 与 `setup-agent` 已移除。
 Stdio-only hosts can still use the stateless `memory-center-mcp` adapter, which forwards to `MEMORY_CENTER_URL` and no longer accepts the legacy `--workspace` flag. 5.0 exposes no user-facing binding repair entry: `repair_agent_mcp_bindings()` is called by host integration scripts, while `memory-center-integrations` only prints a config template. The 4.x `runtime-audit --fix` and `setup-agent` commands are gone.
 
-当前暴露 17 个工具，签名以服务实际返回的 `tools/list` 为准：`mc_service_status`、`mc_workspaces`、`mc_lookup`、`mc_analyze`、`mc_start`、`mc_resume`、`mc_close`、`mc_ref`、`mc_memory_write`、`mc_wiki_write`、`mc_index`、`mc_job_status`、`mc_job_cancel`、`assistant_admin`、`assistant_knowledge`、`assistant_memory`、`assistant_skill`。逐项说明见 [MCP 接入指南](docs/MCP_GUIDE.md)。
+兼容的 17 个原有工具如下，签名以服务实际返回的 `tools/list` 为准：`mc_service_status`、`mc_workspaces`、`mc_lookup`、`mc_analyze`、`mc_start`、`mc_resume`、`mc_close`、`mc_ref`、`mc_memory_write`、`mc_wiki_write`、`mc_index`、`mc_job_status`、`mc_job_cancel`、`assistant_admin`、`assistant_knowledge`、`assistant_memory`、`assistant_skill`。逐项说明见 [MCP 接入指南](docs/MCP_GUIDE.md)。
 
 Seventeen tools are exposed; the live `tools/list` response is the contract. See the [MCP guide](docs/MCP_GUIDE.md) for field-level details.
 
@@ -1621,7 +1622,7 @@ Mutation examples: `POST /workspace/asset/register`, `POST /workspace/artifact/u
 
 ## Documentation Status / 文档状态
 
-5.0 采用全新安装策略：重新登记源码项目、重新建立索引和记忆，不导入旧 workspace 或保留 4.x 接口兼容层。当前包版本为 5.0.0b34，已提供独立常驻服务、项目目录 API、管理页、项目 MCP 与后台索引；历史数据清理由用户自行处理。运行架构为 FastAPI/Uvicorn 模块化单体、官方 Python MCP SDK、Vue 管理页面、SQLite 与有界进程 Worker。
+5.0 采用全新安装策略：重新登记源码项目、重新建立索引和记忆，不导入旧 workspace 或保留 4.x 接口兼容层。当前包版本为 6.0.0b5，已提供独立常驻服务、项目目录 API、管理页、项目 MCP 与后台索引；历史数据清理由用户自行处理。运行架构为 FastAPI/Uvicorn 模块化单体、官方 Python MCP SDK、Vue 管理页面、SQLite 与有界进程 Worker。
 
 5.0 以 **5.0.0** 为目标发行版：从 4.x 引擎改造为独立常驻服务、多项目接入与管理页面，并扩展文档知识库、Wiki 和长期记忆。项目操作见 [项目目录管理指南](docs/V5_CATALOG_GUIDE.md)，运行事实见 [5.0 服务运行指南](docs/V5_SERVICE_GUIDE.md)，架构决策见 [ADR-0004](docs/adr/0004-service-platform-and-admin.md)。原有 CLI/MCP/HTTP 源码暂留用于后续能力拆分，不提供兼容承诺。
 

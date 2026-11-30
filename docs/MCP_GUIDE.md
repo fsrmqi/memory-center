@@ -1,10 +1,10 @@
-# MCP Guide / MCP 接入指南（5.0）
+# MCP Guide / MCP 接入指南
 
-> 适用版本：**5.0.0b34**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个工具。
+> 适用版本：**6.0.0b5**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具与 3 个个人空间工具。
 > 4.x 的 15 个 task-level tools、`mc_admin` 路由、`memory-center-mcp --workspace` 绑定均已退役，迁移对照见 [§8](#8-4x--50-迁移对照--migration-map)。
 > 参数与返回字段的最终事实来源是服务实际返回的 `tools/list` schema，其次才是本文；版本演进见 [CHANGELOG](CHANGELOG.md)。
 
-> Applies to **5.0.0b34**. One endpoint (`/mcp`) exposes 17 tools. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
+> Applies to **6.0.0b5**. One endpoint (`/mcp`) exposes 17 existing tools and three personal space tools. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
 
 ## 1. 接入方式 / Endpoint and transport
 
@@ -74,7 +74,7 @@ English: `local` mode is loopback-only, tokenless, and exposes everything under 
 
 ## 3. 工具总览 / Tool surface
 
-17 个工具，按用途分为四组。写操作在最后一列标注。
+下表列出 17 个兼容 5.0 的工具。6.0 的三个个人空间工具见第 11 节。写操作在最后一列标注。
 
 | 分组 | 工具 | 作用 | 主要参数 | 写 |
 |---|---|---|---|---|
@@ -362,3 +362,15 @@ mc_job_cancel(job_id)           # 需要时取消，不发布当前 generation
 - [架构说明](ARCHITECTURE.md) — 分层与服务边界
 - [CHANGELOG](CHANGELOG.md) — 逐版本变更
 - [参考手册](REFERENCE.md) — CLI / HTTP 路由索引
+
+## 11. 个人空间 / Personal Space
+
+6.0 在原有 `/mcp` 增加三个工具。参数包在 `request` 中。例如 `assistant_record(request={"action":"capture","content":"今天的记录"})` 无需项目 ID。
+
+| 工具 | 动作与字段 |
+|---|---|
+| `assistant_record` | `capture` 接受正文、标签、来源、带时区的发生时间和幂等键。 `search` 支持关键词、标签、时间、归档状态、项目和游标。 `read` 用记录 ID。 `update`、`archive`、`restore`、`link`、`unlink` 使用 `record_id`、`revision`。关联可附当前主体的 `evidence_ref` |
+| `assistant_review` | `collect` 接受 `start`、`end`、IANA `timezone`，按半开区间返回个人记录，支持 `preset=day|week`。可显式传入自己拥有的已关闭项目任务。 `save` 传入摘要及来源 `id`、`revision`。 `read` 读取已保存回顾及来源变化，`list` 分页 |
+| `assistant_candidate` | `create` 接受标题、结论、适用范围和个人记录、回顾或显式项目任务引用。 `read`、`list` 只读。管理员通过 `preview` 获得短期确认凭据，确认后 `publish`，或用 `reject` 拒绝。变更后需要重新预览 |
+
+在 token 模式通过项目管理凭据 API 可授予 `personal=read` 或 `personal=write`。现有项目凭据默认无个人权限。个人只读凭据可发现这些工具，但写动作由服务拒绝。工具所需参数以 `tools/list` 为准。

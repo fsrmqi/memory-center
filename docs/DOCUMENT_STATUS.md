@@ -1,7 +1,7 @@
 # Documentation Status / 文档状态目录
 
-> **基准版本**：5.0.0b34；原引擎文档以 4.x 保留版本为来源
-> **更新日期**：2026-11-18
+> **基准版本**：6.0.0b5；原引擎文档以 4.x 保留版本为来源
+> **更新日期**：2026-11-30
 > **规则 / Rule**：当前行为以代码、CLI `--help`、路由、MCP schema 和标记为 `current` 的文档为准。历史文档保留当时的样本与结论，不重写为当前事实。
 
 ## Current / 当前文档
@@ -12,7 +12,7 @@
 | `docs/V5_SERVICE_GUIDE.md` | 5.0 服务入口、接口合同与 wheel/Compose 操作 |
 | `README.md` | 产品定位、安装、快速开始与当前版本概览 |
 | `docs/ARCHITECTURE.md` | 当前分层、运行模型、质量/检索/存储架构 |
-| `docs/MCP_GUIDE.md` | 5.0 统一 MCP 合同：接入方式、17 个工具参考、证据边界与 4.x 迁移对照 |
+| `docs/MCP_GUIDE.md` | 统一 MCP 合同：17 个项目与治理工具、3 个个人空间工具、证据边界与迁移对照 |
 | `docs/USER_GUIDE.md` | 用户工作流、维护、质量门禁与故障处理 |
 | `docs/REFERENCE.md` | CLI、HTTP、MCP 的事实参考与维护命令 |
 | `docs/ONTOLOGY.md` | 实体、关系、证据强度和治理语义 |
@@ -35,6 +35,12 @@
 | `docs/adr/0002-module-boundaries-and-completion.md` | 有效 |
 | `docs/adr/0003-remove-graph-view-builder.md` | 有效 |
 | `docs/adr/0005-v5-workspace-catalog.md` | 有效 |
+
+## 版本提案 / Version Proposals
+
+| 文档 | 状态 |
+|---|---|
+| [6.0 版本设计](V6_DESIGN.md) | 6.0 beta 实施与验收计划，已实现合同见 MCP 指南 |
 
 ## Historical evidence / 历史证据
 

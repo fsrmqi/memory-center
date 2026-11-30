@@ -1,8 +1,8 @@
 # Reference / 参考手册
 
-> **适用版本 / Version**：5.0.0b34。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。4.x 引擎的命令、参数与 schema 保留作兼容参考，不代表 5.0 服务入口；以代码、`--help`、路由与 MCP schema 为准。
+> **适用版本 / Version**：6.0.0b5。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。4.x 引擎的命令、参数与 schema 保留作兼容参考，不代表 5.0 服务入口；以代码、`--help`、路由与 MCP schema 为准。
 >
-> **Version**: 5.0.0b34. See the [platform guide](V5_PLATFORM_GUIDE.md) for current entry points and the [CHANGELOG](CHANGELOG.md) for user-visible changes. Legacy 4.x command/parameter references are kept as compatibility background only; code, `--help`, routes and MCP schema are authoritative.
+> **Version**: 6.0.0b5. See the [platform guide](V5_PLATFORM_GUIDE.md) for current entry points and the [CHANGELOG](CHANGELOG.md) for user-visible changes. Legacy 4.x command/parameter references are kept as compatibility background only; code, `--help`, routes and MCP schema are authoritative.
 
 
 > **当前入口 / Current entry**：`memory-center-service` 独立常驻服务，管理页 `/admin/`、MCP `/mcp`、项目目录 API `/api/v1/workspaces`。服务生命周期、状态与错误合同、安装与关闭见 [5.0 服务运行指南](V5_SERVICE_GUIDE.md)；项目登记与管理见 [项目目录管理指南](V5_CATALOG_GUIDE.md)。下文 4.x CLI/HTTP 参考属于保留的引擎能力，不构成 5.0 兼容承诺。
@@ -744,3 +744,13 @@ MCP facade schema兼容优先；破坏性变更必须同步 README/docs/changelo
 
 - [USER_GUIDE.md](./USER_GUIDE.md)
 - [MCP_GUIDE.md](./MCP_GUIDE.md)
+
+## 6.0 个人空间管理 API
+
+`POST /api/v1/personal/records`、`POST /api/v1/personal/reviews`、`POST /api/v1/personal/candidates` 使用管理员认证。请求体为 [个人 MCP 工具](MCP_GUIDE.md#11-个人空间--personal-space)的 `request` 对象。项目 API 和原状态 schema 继续兼容。`POST /api/v1/credentials` 支持可选 `personal`，个人专用凭据可提供空的 `workspace_ids`。
+
+候选发布默认写入受管 Wiki。服务部署者可配置 `MEMORY_CENTER_PERSONAL_WIKI_WRITE_ROOT`，使个人候选写入指定 Wiki 根下的长期知识区。根目录需包含有效的模块注册表，并需具有明确的可写权限。该设置仅影响个人候选。
+
+Compose 中该值应填写容器内路径。仅在私有 Compose override 中为你选择的 Wiki 根提供可写挂载。常规 Wiki 检索可以继续使用现有只读挂载。生产切流前先用数据副本验证管理员预览显示的目标和 Git 差异。
+
+`GET /api/v1/personal/export` 返回个人记录和普通回顾的 JSON 快照，每类至多 1000 条。项目受限回顾走受控访问和服务备份。完整恢复沿用停机快照；PostgreSQL 数据另行维护一致性备份。
