@@ -220,3 +220,55 @@ def test_admin_record_pages_filter_and_clamp_without_changing_cursor(tmp_path, p
         remaining = page(page=2)
         assert (remaining['page'], remaining['pages'], remaining['total']) == (1, 1, 10)
         assert page(state='archived')['total'] == 2
+
+
+def test_todo_keeps_record_source_and_supports_follow_up(tmp_path, personal_database):
+    config = ServiceConfig(tmp_path / 'data', auth_mode='token', database_url=personal_database)
+    with TestClient(create_service_app(config), base_url='http://localhost') as client:
+        admin = {'Authorization': 'Bearer ' + (config.data_dir / 'admin-token').read_text()}
+        credentials = {}
+        for scope in ('read', 'write'):
+            response = client.post('/api/v1/credentials', headers=admin,
+                                   json={'name': scope, 'workspace_ids': [], 'personal': scope})
+            credentials[scope] = mcp_connect(client, response.json()['token'])
+        writer, reader = credentials['write'], credentials['read']
+        record = invoke(client, writer, 'assistant_record', 'capture', content='跟进发布事宜')['structuredContent']
+        source = {'id': record['id'], 'revision': record['revision']}
+        fields = dict(title='跟进发布事宜', due_at='2026-12-04T15:00:00+08:00', source=source,
+                      idempotency_key='publish-follow-up')
+        assert invoke(client, reader, 'assistant_todo', 'create', **fields)['isError']
+        assert invoke(client, writer, 'assistant_todo', 'create', **dict(fields, due_at='2026-12-04'))['isError']
+        item = invoke(client, writer, 'assistant_todo', 'create', **fields)['structuredContent']
+        assert item['source'] == source
+        assert item['due_at'] == '2026-12-04T07:00:00.000000+00:00'
+        assert invoke(client, writer, 'assistant_todo', 'create', **fields)['structuredContent'] == item
+        assert invoke(client, writer, 'assistant_todo', 'create', **dict(fields, title='其他'))['isError']
+        assert invoke(client, writer, 'assistant_todo', 'create',
+                      **dict(fields, source=dict(source, revision=99), idempotency_key='stale'))['isError']
+        other = invoke(client, writer, 'assistant_todo', 'create', title='无截止时间')['structuredContent']
+        first = invoke(client, reader, 'assistant_todo', 'list', limit=1)['structuredContent']
+        assert first['items'] == [item]
+        second = invoke(client, reader, 'assistant_todo', 'list', cursor=first['next_cursor'])['structuredContent']
+        assert second['items'] == [other]
+        key = dict(todo_id=item['id'], revision=item['revision'])
+        assert invoke(client, reader, 'assistant_todo', 'complete', **key)['isError']
+        response = client.post('/api/v1/personal/todos', headers=admin,
+                               json=dict(action='reschedule', due_at='2026-12-07T09:00:00+08:00', **key))
+        assert response.status_code == 200
+        updated = response.json()
+        assert updated['due_at'] == '2026-12-07T01:00:00.000000+00:00'
+        assert invoke(client, writer, 'assistant_todo', 'complete', **key)['isError']
+        done = invoke(client, writer, 'assistant_todo', 'complete',
+                      **dict(key, revision=updated['revision']))['structuredContent']
+        assert done['state'] == 'done' and done['completed_at']
+        assert invoke(client, reader, 'assistant_todo', 'list', state='done')['structuredContent']['items'] == [done]
+        reopened = invoke(client, writer, 'assistant_todo', 'reopen',
+                          **dict(key, revision=done['revision']))['structuredContent']
+        assert reopened['state'] == 'open' and not reopened['completed_at']
+        assert reopened['source'] == source
+        exported = client.get('/api/v1/personal/export', headers=admin).json()
+        assert reopened in exported['todos']
+
+    with TestClient(create_service_app(config), base_url='http://localhost') as client:
+        todos = client.post('/api/v1/personal/todos', headers=admin, json={'action': 'list'}).json()
+        assert reopened in todos['items']

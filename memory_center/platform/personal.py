@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.store import identity, now
 
-PERSONAL_TOOLS = {'assistant_record', 'assistant_review', 'assistant_candidate'}
+PERSONAL_TOOLS = {'assistant_record', 'assistant_review', 'assistant_candidate', 'assistant_todo'}
 SPACE = 'personal'
 
 
@@ -85,6 +85,91 @@ class PersonalRecords:
                 owner TEXT NOT NULL, created_at TEXT NOT NULL, evidence_ref TEXT NOT NULL,
                 PRIMARY KEY(record_id,workspace_id))''')
             db.execute('CREATE INDEX IF NOT EXISTS personal_links_project ON personal_project_links(workspace_id,record_id)')
+            db.execute('''CREATE TABLE IF NOT EXISTS personal_todos(
+                id TEXT PRIMARY KEY, space TEXT NOT NULL, state TEXT NOT NULL,
+                sort_due TEXT NOT NULL, payload TEXT NOT NULL)''')
+            db.execute('''CREATE INDEX IF NOT EXISTS personal_todo_order
+                ON personal_todos(space,state,sort_due,id)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS personal_todo_requests(
+                space TEXT NOT NULL, actor TEXT NOT NULL, request_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+                PRIMARY KEY(space,actor,request_key))''')
+
+    def create_todo(self, actor, title, due_at, source, idempotency_key):
+        require_personal(actor, write=True)
+        title = title.strip()
+        if not title or len(title) > 160:
+            raise CatalogError('PERSONAL_INVALID', '待办标题须为 1 至 160 个字符')
+        due = timestamp(due_at) if due_at else ''
+        key = (SPACE, actor.id, idempotency_key)
+        fingerprint = _digest([title, due, source])
+        with self.db.connection(write=True) as db:
+            if idempotency_key:
+                saved = db.execute('''SELECT fingerprint,result FROM personal_todo_requests
+                    WHERE space=? AND actor=? AND request_key=?''', key).fetchone()
+                if saved:
+                    if saved[0] != fingerprint:
+                        raise CatalogError('IDEMPOTENCY_CONFLICT', '幂等键已用于另一条待办')
+                    return json.loads(saved[1])
+            if source:
+                record = self._record(db, source['id'])
+                if record['revision'] != source['revision']:
+                    raise CatalogError('REVISION_CONFLICT', '来源记录已更新，请重新读取')
+            created = timestamp(now())
+            todo = dict(id=identity('todo'), title=title, due_at=due, source=source,
+                        state='open', revision=1, created_at=created, updated_at=created, completed_at='')
+            payload = json.dumps(todo, ensure_ascii=False)
+            db.execute('INSERT INTO personal_todos VALUES(?,?,?,?,?)',
+                       (todo['id'], SPACE, todo['state'], '0' + due if due else '1', payload))
+            if idempotency_key:
+                db.execute('INSERT INTO personal_todo_requests VALUES(?,?,?,?,?)', (*key, fingerprint, payload))
+        return todo
+
+    def list_todos(self, actor, state, cursor, limit):
+        require_personal(actor)
+        with self.db.connection() as db:
+            after = ('', '')
+            if cursor:
+                row = db.execute('SELECT sort_due,id FROM personal_todos WHERE space=? AND state=? AND id=?',
+                                 (SPACE, state, cursor)).fetchone()
+                if row is None:
+                    raise CatalogError('PERSONAL_INVALID', '待办列表已变化，请重新加载')
+                after = (row[0], row[1])
+            rows = db.execute('''SELECT payload FROM personal_todos WHERE space=? AND state=?
+                AND (sort_due,id)>(?,?) ORDER BY sort_due,id LIMIT ?''',
+                              (SPACE, state, *after, limit + 1)).fetchall()
+        items = [json.loads(row[0]) for row in rows[:limit]]
+        return {'items': items, 'next_cursor': items[-1]['id'] if len(rows) > limit else ''}
+
+    def change_todo(self, actor, action, todo_id, revision, due_at):
+        require_personal(actor, write=True)
+        due = timestamp(due_at) if action == 'reschedule' and due_at else ''
+        with self.db.connection(write=True) as db:
+            row = db.execute('SELECT payload FROM personal_todos WHERE space=? AND id=?',
+                             (SPACE, todo_id)).fetchone()
+            if not row:
+                raise CatalogError('RECORD_NOT_FOUND', '待办不存在或不可访问')
+            todo = json.loads(row[0])
+            if todo['revision'] != revision:
+                raise CatalogError('REVISION_CONFLICT', '待办已变化，请重新加载')
+            updated = timestamp(now())
+            if action == 'reschedule':
+                if todo['state'] != 'open':
+                    raise CatalogError('PERSONAL_INVALID', '重新打开待办后才能调整时间')
+                if todo['due_at'] == due:
+                    return todo
+                todo['due_at'] = due
+            else:
+                state = 'done' if action == 'complete' else 'open'
+                if todo['state'] == state:
+                    return todo
+                todo.update(state=state,
+                            completed_at=updated if action == 'complete' else '')
+            todo.update(revision=revision + 1, updated_at=updated)
+            sort_due = '0' + todo['due_at'] if todo['due_at'] else '1'
+            db.execute('UPDATE personal_todos SET state=?,sort_due=?,payload=? WHERE space=? AND id=?',
+                       (todo['state'], sort_due, json.dumps(todo, ensure_ascii=False), SPACE, todo_id))
+        return todo
 
     @staticmethod
     def _record(db, record_id):
@@ -347,8 +432,11 @@ class PersonalRecords:
                 ORDER BY occurred_at DESC,id DESC LIMIT 1001''', (SPACE,)).fetchall()
             reviews = db.execute('''SELECT payload FROM personal_reviews WHERE space=? AND restricted_to=''
                 ORDER BY created_at DESC,id DESC LIMIT 1001''', (SPACE,)).fetchall()
-        if len(records) > 1000 or len(reviews) > 1000:
+            todos = db.execute('''SELECT payload FROM personal_todos WHERE space=?
+                ORDER BY state,sort_due,id LIMIT 1001''', (SPACE,)).fetchall()
+        if max(len(records), len(reviews), len(todos)) > 1000:
             raise CatalogError('EXPORT_LIMIT', '个人数据超过单次导出限制，请使用服务备份')
         result['records'] = [json.loads(row[0]) for row in records]
         result['reviews'] = [json.loads(row[0]) for row in reviews]
+        result['todos'] = [json.loads(row[0]) for row in todos]
         return result

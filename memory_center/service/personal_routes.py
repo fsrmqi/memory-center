@@ -49,6 +49,19 @@ class ReviewSource(Input):
     revision: int = Field(ge=1)
 
 
+class TodoInput(Input):
+    action: Literal['create', 'list', 'complete', 'reopen', 'reschedule']
+    todo_id: str = Field(default='', max_length=100)
+    revision: int = Field(default=0, ge=0)
+    title: str = Field(default='', max_length=160)
+    due_at: str = Field(default='', max_length=64)
+    source: ReviewSource | None = None
+    idempotency_key: str = Field(default='', max_length=200)
+    state: Literal['open', 'done'] = 'open'
+    cursor: str = Field(default='', max_length=100)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
 class ReviewMaterial(ReviewSource):
     kind: Literal['record', 'project_task'] = 'record'
 
@@ -134,6 +147,17 @@ def candidates(service, actor, value):
             return service.decide(actor, value.action, value.candidate_id, value.revision, value.confirmation_token)
 
 
+def todos(service, actor, value):
+    match value.action:
+        case 'create':
+            return service.create_todo(actor, value.title, value.due_at,
+                                       value.source.model_dump() if value.source else None, value.idempotency_key)
+        case 'list':
+            return service.list_todos(actor, value.state, value.cursor, value.limit)
+        case _:
+            return service.change_todo(actor, value.action, value.todo_id, value.revision, value.due_at)
+
+
 def register_personal(mcp):
     @mcp.tool()
     def assistant_record(request: RecordInput) -> dict[str, Any]:
@@ -149,6 +173,11 @@ def register_personal(mcp):
     def assistant_candidate(request: CandidateInput) -> dict[str, Any]:
         """从个人记录生成待审候选；管理员预览并确认后写入长期知识区。"""
         return candidates(mcp.platform.personal_candidates, mcp.actor(), request)
+
+    @mcp.tool()
+    def assistant_todo(request: TodoInput) -> dict[str, Any]:
+        """创建、查询、完成或调整个人待办。截止时间须带时区偏移，可引用个人记录及其修订。"""
+        return todos(mcp.platform.personal, mcp.actor(), request)
 
 
 def personal_router():
@@ -174,6 +203,11 @@ def personal_router():
     def candidate(request: Request, body: CandidateInput):
         platform = request.app.state.platform
         return candidates(platform.personal_candidates, platform.administrator(), body)
+
+    @router.post('/todos')
+    def todo(request: Request, body: TodoInput):
+        platform = request.app.state.platform
+        return todos(platform.personal, platform.administrator(), body)
 
     @router.get('/export')
     def export(request: Request, response: Response):

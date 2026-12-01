@@ -1,8 +1,16 @@
 # User Guide / 使用指南
 
-> **适用版本 / Version**：6.0.0b5。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
+> **适用版本 / Version**：6.0.0b7。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
 >
-> **Version**: 6.0.0b5. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+> **Version**: 6.0.0b7. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+
+在个人空间的「日周回顾」选择「本周」，展开「待提炼的记录」，点击「起草候选」。标题与结论以当前记录为起点，编辑后填写适用范围，再提交审核。候选保留对应记录的修订号。
+
+In Personal Space, choose This Week under Reviews. Open a source record and draft a candidate. Edit the suggested title and conclusion, add the scope of applicability, and submit for review. Each candidate retains its source record revision.
+
+打开管理页进入「今天」，添加待办或查看已到期的事项。在「个人记录」打开一条已保存记录，选择「转为待办」可保留原始记录来源。新增项目时可勾选「立即建立项目索引」，也可稍后在项目列表点击「准备查询」。占用明细和自动同步设置位于项目详情。
+
+Open Today to add follow-up items and see what is due. Convert a saved personal record into a linked to-do. At project registration, select immediate indexing or request it later from the project list. Project details contain storage usage and automatic sync settings.
 
 
 > **当前入口 / Current entry**：`memory-center-service` 独立常驻服务，管理页 `/admin/`、MCP `/mcp`、项目目录 API `/api/v1/workspaces`。服务生命周期、状态与错误合同、安装与关闭见 [5.0 服务运行指南](V5_SERVICE_GUIDE.md)；项目登记与管理见 [项目目录管理指南](V5_CATALOG_GUIDE.md)；17 个 MCP 工具与 4.x→5.0 迁移对照见 [MCP 接入指南](MCP_GUIDE.md)。

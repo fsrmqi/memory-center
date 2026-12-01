@@ -1,5 +1,17 @@
 # Changelog / 更新日志
 
+## 6.0.0b7 — 今天与待跟进 / Today and Follow-up
+
+- 「今天」成为个人空间首页。个人记录可转为带原始引用和截止时间的待办，支持完成、重新打开、调整时间与导出。MCP 新增 `assistant_todo`。
+- 新增项目可选立即索引，默认按需建立。已接入项目继续沿用现有索引和同步设置。
+- Today is the default personal view. Create follow-up items from source records, reschedule or complete them, and include them in personal exports. The new `assistant_todo` MCP tool uses the same data.
+- New projects build an index only when selected at registration or requested later. Existing indexes and sync settings are preserved.
+
+## 6.0.0b6 — 从回顾提炼知识 / Review to Knowledge
+
+- 日周回顾可逐条展开原始记录，并以指定修订为来源起草知识候选。编辑后显式提交，沿用现有审核流程。
+- Daily and weekly reviews let you inspect individual records and draft knowledge candidates tied to a specific revision. Edit and submit each draft through the existing review workflow.
+
 ## 6.0.0b5 — 个人空间安装版本 / Personal Space Installation
 
 - 发布包含个人空间、服务端分页和统一状态反馈的测试版本。同步 Python 包、管理页和 Compose 镜像版本。

@@ -19,6 +19,7 @@ import './motion.css'
 import {vArrive} from './motion'
 import {readRoute,navigateTo,rememberRoute,canLeave} from './navigation'
 const personalMenu=[
+  {id:'today',label:'今天',icon:'M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 15l2 2 5-5'},
   {id:'records',label:'个人记录',icon:'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'},
   {id:'reviews',label:'日周回顾',icon:'M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 14h3 M8 17h6'},
   {id:'candidates',label:'待确认知识',icon:'M12 3l8 4v6q0 5-8 8q-8-3-8-8V7z M8 12l3 3l5-6'},
@@ -31,7 +32,7 @@ const personalViewParam=ref(initialRoute.params.get('view') || '')
 const section=ref<string>(initialRoute.section),workspaces=ref<Workspace[]>([]),selected=ref(initialRoute.params.get('workspace')||''),authenticated=ref(false),status=ref<any>(null),pending=ref(''),busy=ref(false)
 const projectScoped=computed(()=>['wiki','memory'].includes(section.value)||(section.value==='document'&&workspaces.value.length>0))
 const personalView = computed(() => {
-  return personalMenu.find(item => item.id === personalViewParam.value)?.id || 'records'
+  return personalMenu.find(item => item.id === personalViewParam.value)?.id || 'today'
 })
 const sectionLabel = computed(() => section.value === 'personal'
   ? personalMenu.find(item => item.id === personalView.value)?.label

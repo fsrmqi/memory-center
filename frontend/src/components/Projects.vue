@@ -21,6 +21,7 @@ const scanFeedback = ref<{ state: 'loading'|'ready'|'error'; message: string }>(
 const inferredName = computed(() => root.value.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.slice(0,120) || '')
 const name = ref(''), root = ref(''), preview = ref<any>(null), busy = ref(false)
 const indexing = ref(new Set<string>())
+const buildOnAdd = ref(false)
 const filtered=computed(()=>props.workspaces.filter(w=>(!status.value||w.status===status.value)&&(w.name+w.root).toLowerCase().includes(filter.value.toLowerCase())))
 const projectPager=usePagination(()=>filtered.value)
 const freshness=ref<Record<string,any>>({})
@@ -45,6 +46,7 @@ async function closeForm() {
 }
 async function open(item?:Workspace) {
   editing.value = item || null
+  buildOnAdd.value = false
   name.value = item?.name || ''
   root.value = item?.root || ''
   preview.value = null
@@ -97,6 +99,7 @@ async function save() {
   if (busy.value || dialogIsClosing(dialog.value)) return
   busy.value = true
   const item = editing.value
+  const startIndex = !item && buildOnAdd.value
   let registered: Workspace | undefined
   try {
     await action(async()=>{
@@ -114,12 +117,12 @@ async function save() {
           await api(`/workspaces/${id}/analysis-settings`,'PUT',{engine:engine.value,revision:settingsRevision.value})
         if (item || embeddingMode.value!=='inherit')
           await api(`/workspaces/${id}/embedding-settings`,'PUT',{mode:embeddingMode.value,revision:embeddingRevision.value})
-        if (!item) showActivity(await api(`/workspaces/${id}/index`,'POST'),'index')
+        if (startIndex) showActivity(await api(`/workspaces/${id}/index`,'POST'),'index')
       } catch(error) {
-        throw new Error((item?'项目已更新，部分设置尚未保存。':'项目已添加，暂未完成查询准备。')+
+        throw new Error((item?'项目已更新，部分设置尚未保存。':'项目已添加，后续设置或索引未完成。')+
           ' '+(error instanceof Error ? error.message : '可在项目中重试。'))
       } finally {emit('refresh')}
-    },item?'项目已更新':'项目已添加，正在后台准备查询。')
+    },item?'项目已更新':startIndex?'项目已添加，正在后台准备查询。':'项目已添加，可在需要时建立索引。')
   } finally { busy.value = false }
 }
 async function toggle(item:Workspace) {
@@ -182,9 +185,10 @@ async function index(item:Workspace) {
       <label>向量化范围<select v-model="embeddingMode" :disabled="busy"><option value="off">关键词与代码分析</option><option value="inherit">跟随全局模型配置</option><option value="knowledge">仅 Wiki 与记忆</option><option value="all">源码、Wiki 与记忆</option></select></label>
       <p class="muted">选择远程模型时，相关内容会发送至你配置的模型服务。</p>
     </details>
+    <label v-if="!editing"><input v-model="buildOnAdd" type="checkbox" :disabled="busy">立即建立项目索引</label>
     <div class="dialog-actions">
       <button type="button" :disabled="busy" @click="closeForm">取消</button>
-      <button class="primary" :disabled="busy||!root.trim()||!(name.trim()||inferredName)">{{busy?'正在保存…':editing?'保存项目':'添加并准备查询'}}</button>
+      <button class="primary" :disabled="busy||!root.trim()||!(name.trim()||inferredName)">{{busy?'正在保存…':editing?'保存项目':buildOnAdd?'添加并准备查询':'添加项目'}}</button>
     </div></form></dialog>
 </template>
 

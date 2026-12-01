@@ -6,16 +6,18 @@ import { confirmAction } from '../confirmation'
 import { readDraft, removeDraft, storeDraft } from '../drafts'
 import { leaveGuards, readRoute } from '../navigation'
 import Pagination from './Pagination.vue'
+import Today from './Today.vue'
 
 type RecordItem = {id:string; content:string; revision:number; occurred_at:string; state:string; tags:string[]; projects?:{workspace_id:string; status:string}[]}
 type RecordPage = {items:RecordItem[]; page:number; page_size:number; pages:number; total:number}
 type Candidate = {id:string; title:string; state:string; revision:number; content:string; applicability:string;sources?:{id:string;kind:string;revision:number}[]}
 type Review = {id:string; start:string; end:string; revision?:number; summary?:string; sources?:{id:string; revision:number; kind:string; changed?:boolean}[]}
 
-type PersonalView = 'records'|'reviews'|'candidates'
+type PersonalView = 'today'|'records'|'reviews'|'candidates'
 const props = defineProps<{workspaces:Workspace[]; view:PersonalView}>()
 const emit = defineEmits<{ 'select-view': [view:PersonalView] }>()
-const headings = {records:'个人记录',reviews:'日周回顾',candidates:'待确认知识'}
+const headings = {today:'今天',records:'个人记录',reviews:'日周回顾',candidates:'待确认知识'}
+const todoSource = ref<RecordItem>()
 const recordPage = ref<RecordPage>({items:[], page:1, page_size:10, pages:1, total:0})
 const recordLoading = ref(false)
 const recordLoaded = ref(false)
@@ -134,7 +136,7 @@ function searchRecords() {
   appliedQuery.value=query.value.trim()
   return action(()=>load(1),'')
 }
-function open(item:RecordItem) {
+function open(item:Pick<RecordItem,'id'>) {
   const sequence=++selectionSequence
   return action(async () => {
     const current:RecordItem = await post('records', {action:'read',record_id:item.id})
@@ -279,10 +281,29 @@ function useRecord(item:RecordItem) {
   conclusion.value = item.content
   emit('select-view','candidates')
 }
+function createTodoFromRecord(item:RecordItem) {
+  todoSource.value = item
+  emit('select-view','today')
+}
+function openTodoRecord(id:string) {
+  emit('select-view','records')
+  void open({id})
+}
 function useReview(item:Review) {
   if (!item.revision || !item.summary) return
   candidateSource.value = {id:item.id,revision:item.revision,kind:'review'}
   conclusion.value = item.summary
+  emit('select-view','candidates')
+}
+async function draftFromReviewRecord(item:RecordItem) {
+  if (!canSaveReview.value) return
+  if (candidateSource.value && !await confirmAction('当前候选有未提交的草稿。替换后将使用这条记录作为来源。','替换草稿',
+    {title:'替换候选草稿？',cancel:'保留草稿'})) return
+  if (!canSaveReview.value) return
+  candidateSource.value = {id:item.id,revision:item.revision,kind:'record'}
+  conclusion.value = item.content.trim().slice(0,16000)
+  title.value = conclusion.value.split(/\r?\n/,1)[0].slice(0,160)
+  applicability.value = ''
   emit('select-view','candidates')
 }
 function createCandidate() {
@@ -333,7 +354,9 @@ watch(() => props.view, view => {
       <button v-if="view==='records'" @click="exportPersonal">导出个人数据</button>
     </header>
     <p v-if="skippedDraft" class="muted" role="status">浏览器无法保留草稿，请先保存再离开。</p>
-    <template v-if="view==='records'">
+    <Today v-if="view==='today'" :source="todoSource" @clear-source="todoSource=undefined"
+      @open-record="openTodoRecord" @capture="switchRecord();emit('select-view','records')"/>
+    <template v-else-if="view==='records'">
       <div v-if="archivedRecord" class="toolbar" role="status">
         <span>已归档，可在归档中恢复。</span><button :disabled="pending" @click="undoArchive">撤销</button>
       </div>
@@ -352,6 +375,7 @@ watch(() => props.view, view => {
             <button v-if="selected" type="button" :disabled="pending" @click="switchRecord()">新建记录</button>
             <button v-if="selected" type="button" @click="mutate(selected.state==='active'?'archive':'restore')">{{selected.state==='active'?'归档':'恢复'}}</button>
             <button v-if="selected?.state==='active'" type="button" @click="useRecord(selected)">提炼知识</button>
+            <button v-if="selected?.state==='active'" type="button" @click="createTodoFromRecord(selected)">转为待办</button>
           </div>
           <div v-if="selected">
             <div v-for="project in selected.projects" :key="project.workspace_id" class="toolbar">
@@ -392,9 +416,9 @@ watch(() => props.view, view => {
           <button type="button" :aria-pressed="reviewPreset==='custom'" :disabled="pending" @click="reviewPreset='custom'">自定义</button>
         </div>
         <div v-if="reviewPreset==='custom'" class="toolbar">
-          <label>开始日期<input v-model="start" type="date" required></label>
-          <label>结束日期（不含）<input v-model="end" type="date" required></label>
-          <label>时区<input v-model="timezone" required></label>
+          <label>开始日期<input v-model="start" type="date" :disabled="pending" required></label>
+          <label>结束日期（不含）<input v-model="end" type="date" :disabled="pending" required></label>
+          <label>时区<input v-model="timezone" :disabled="pending" required></label>
         </div>
         <button v-if="reviewPreset==='custom'" class="primary" :disabled="pending">{{pending?'正在收集…':'查看回顾'}}</button>
         <p v-else-if="pending" class="motion-pending" role="status">正在准备回顾…</p>
@@ -403,13 +427,26 @@ watch(() => props.view, view => {
         <h2>回顾草稿</h2>
         <p v-if="coverage==='partial'">当前仅显示部分素材，可缩小日期范围。</p>
         <p v-if="!materials.length" class="muted">此日期范围没有记录</p>
-        <details v-if="materials.length"><summary>查看 {{materials.length}} 条来源</summary><ul><li v-for="item in materials" :key="item.id">{{item.content}}</li></ul></details>
         <form v-if="materials.length" @submit.prevent="saveReview">
           <label>摘要<textarea v-model="summary" rows="4" maxlength="16000" required></textarea></label>
           <button class="primary" :disabled="pending||!canSaveReview">保存回顾</button>
           <p v-if="!canSaveReview" class="muted">日期已变化，请先更新回顾素材。</p>
         </form>
       </div>
+      <section v-if="canSaveReview && materials.length" class="form-panel">
+        <h2>待提炼的记录</h2>
+        <p class="muted">展开来源，选择一条值得复用的记录，再编辑并提交为知识候选。</p>
+        <ul class="review-sources">
+          <li v-for="item in materials" :key="item.id">
+            <details>
+              <summary>{{item.content.trim().split(/\r?\n/,1)[0].slice(0,160)}}</summary>
+              <p class="muted">{{new Date(item.occurred_at).toLocaleDateString(undefined,{timeZone:timezone})}} · 修订 {{item.revision}}</p>
+              <p class="personal-text">{{item.content}}</p>
+              <button :disabled="pending" @click="draftFromReviewRecord(item)">起草候选</button>
+            </details>
+          </li>
+        </ul>
+      </section>
       <div class="form-panel">
         <h2>已保存的回顾</h2>
         <ul class="personal-list"><li v-for="item in reviewItems" :key="item.id"><button @click="openReview(item)">{{item.start.slice(0,10)}} 至 {{item.end.slice(0,10)}}</button></li></ul>
@@ -431,6 +468,7 @@ watch(() => props.view, view => {
     <template v-else>
       <form v-if="candidateSource" class="form-panel" @submit.prevent="createCandidate">
         <h2>新建候选</h2>
+        <p class="muted">来源 · {{candidateSource.kind==='record'?'个人记录':'回顾'}} · 修订 {{candidateSource.revision}}</p>
         <label>标题<input v-model="title" maxlength="160" required></label>
         <label>结论<textarea v-model="conclusion" maxlength="16000" required rows="4"></textarea></label>
         <label>适用范围<textarea v-model="applicability" maxlength="2000" required rows="2"></textarea></label>
@@ -466,6 +504,8 @@ watch(() => props.view, view => {
 .personal .form-panel { margin:0 0 18px; }
 .personal .toolbar input[type="checkbox"] { width:auto; }
 .personal-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+.review-sources { display:grid; gap:8px; padding-left:20px; }
+.review-sources summary { cursor:pointer; overflow-wrap:anywhere; }
 
 @media (max-width: 940px) {
   .personal-grid { grid-template-columns:minmax(0,1fr); gap:14px; }
