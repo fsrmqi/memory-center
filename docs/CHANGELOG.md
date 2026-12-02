@@ -1,5 +1,35 @@
 # Changelog / 更新日志
 
+## 6.0.0b11 — 更可靠的日常操作 / More Reliable Daily Work
+
+- 待办草稿随页面切换恢复，完成后可撤销。写入与列表刷新分别反馈。
+- 项目预检通过后自动在后台准备查询。搜索显示已查询来源，回顾自动收集可引用的记录。
+- 空页面隐藏无效控件，后台活动集中展示，Agent 连接记住客户端选择。
+- 升级先检查新版本，切换失败时恢复旧安装。
+- Restore to-do drafts across navigation, undo completion, and report successful writes separately from refresh failures.
+- Prepare projects in the background after preflight, show searched sources, and collect review references automatically.
+- Simplify empty screens, group background activity, and remember the Agent client.
+- Stage and check upgrades before switching, with rollback on failure.
+
+## 6.0.0b10 — 今日工作台 / Today Workspace
+
+- 「今天」支持直接保存个人记录，并提供查记录与本周回顾入口。待办事项集中展示，读取失败时可刷新重试。
+- 主导航常驻「查知识」和「项目」，保留可折叠的知识管理和诊断入口。
+- Save notes directly from Today, open records or this week's review, and retry failed follow-up loads.
+- Search Knowledge and Projects are directly accessible in the main navigation.
+
+## 6.0.0b9 — 继续跟进 / Follow Through
+
+- 「今天」优先显示逾期与今天到期事项，并直接展示来源摘要。Agent 可一次保存原话和待办。
+- 日周回顾显示实际完成与未收尾事项，支持从记录补建待办。项目证据可从关联记录进入。
+- Today prioritizes overdue and due-today items with source excerpts. An Agent can save the original note and follow-up in one operation.
+- Reviews show completed and open follow-ups and let you create an item from a source record. Linked records can open the corresponding project evidence search.
+
+## 6.0.0b8 — 前端依赖安全更新 / Frontend Dependency Security Update
+
+- 将 Vue 与服务端渲染依赖更新至 3.5.46，将 Vite 更新至 7.3.8，并同步锁文件。
+- Updates Vue and its server renderer to 3.5.46 and Vite to 7.3.8, with a refreshed lockfile.
+
 ## 6.0.0b7 — 今天与待跟进 / Today and Follow-up
 
 - 「今天」成为个人空间首页。个人记录可转为带原始引用和截止时间的待办，支持完成、重新打开、调整时间与导出。MCP 新增 `assistant_todo`。

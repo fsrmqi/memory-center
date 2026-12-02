@@ -272,3 +272,55 @@ def test_todo_keeps_record_source_and_supports_follow_up(tmp_path, personal_data
     with TestClient(create_service_app(config), base_url='http://localhost') as client:
         todos = client.post('/api/v1/personal/todos', headers=admin, json={'action': 'list'}).json()
         assert reopened in todos['items']
+
+
+def test_capture_follow_up_is_atomic_and_appears_in_review(tmp_path, personal_database, monkeypatch):
+    from memory_center.platform import personal
+
+    monkeypatch.setattr('memory_center.platform.personal.now', lambda: '2026-12-02T03:00:00+00:00')
+    with TestClient(create_service_app(ServiceConfig(tmp_path / 'data', database_url=personal_database)),
+                    base_url='http://localhost') as client:
+        headers = mcp_connect(client)
+        fields = dict(title='核对索引范围', record_content='先观察索引增长，下周一再决定范围。',
+                      due_at='2026-12-07T09:00:00+08:00', idempotency_key='index-follow-up')
+        assert invoke(client, headers, 'assistant_todo', 'create',
+                      **dict(fields, due_at='2026-12-07'))['isError']
+        identity = personal.identity
+
+        def fail_todo_insert(kind):
+            if kind == 'todo':
+                raise RuntimeError('simulated failure after storing the original note')
+            return identity(kind)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(personal, 'identity', fail_todo_insert)
+            assert invoke(client, headers, 'assistant_todo', 'create', **fields)['isError']
+        before = invoke(client, headers, 'assistant_record', 'search')['structuredContent']
+        assert before['items'] == []
+        todo = invoke(client, headers, 'assistant_todo', 'create', **fields)['structuredContent']
+        assert invoke(client, headers, 'assistant_todo', 'create', **fields)['structuredContent'] == todo
+        assert invoke(client, headers, 'assistant_todo', 'create',
+                      **dict(fields, record_content='修改后的原话'))['isError']
+        assert invoke(client, headers, 'assistant_todo', 'create', **fields, source=todo['source'])['isError']
+        records = invoke(client, headers, 'assistant_record', 'search')['structuredContent']['items']
+        assert [record['content'] for record in records] == [fields['record_content']]
+        assert todo['source'] == {'id': records[0]['id'], 'revision': 1}
+        assert todo['source_excerpt'] == fields['record_content']
+        invoke(client, headers, 'assistant_record', 'update', record_id=records[0]['id'], revision=1, content='新版本')
+        listing = invoke(client, headers, 'assistant_todo', 'list', include_source=True)['structuredContent']
+        assert listing['items'] == [dict(todo, source_changed=True)]
+
+        window = dict(start='2026-11-30', end='2026-12-07', timezone='Asia/Shanghai')
+        plain = invoke(client, headers, 'assistant_review', 'collect', **window)['structuredContent']
+        assert 'follow_ups' not in plain
+        follow_ups = invoke(client, headers, 'assistant_review', 'collect',
+                            **window, include_follow_ups=True)['structuredContent']['follow_ups']
+        assert follow_ups == {'open': [todo], 'done': [], 'coverage': 'complete'}
+        done = invoke(client, headers, 'assistant_todo', 'complete', todo_id=todo['id'],
+                      revision=todo['revision'])['structuredContent']
+        after = client.post('/api/v1/personal/reviews', json=dict(action='collect', **window,
+                                                                 include_follow_ups=True)).json()
+        assert after['follow_ups'] == {'open': [], 'done': [done], 'coverage': 'complete'}
+        outside = invoke(client, headers, 'assistant_review', 'collect', start='2026-12-03',
+                         end='2026-12-07', timezone='Asia/Shanghai', include_follow_ups=True)['structuredContent']
+        assert outside['follow_ups']['done'] == []

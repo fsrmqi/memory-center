@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { action, api, states, type Workspace } from '../api'
 import { confirmAction } from '../confirmation'
 import { showActivity } from '../activity'
+import { routeHash } from '../navigation'
 import Pagination from './Pagination.vue'
 import StorageUsage from './StorageUsage.vue'
 import ProjectSync from './ProjectSync.vue'
@@ -21,13 +22,38 @@ const scanFeedback = ref<{ state: 'loading'|'ready'|'error'; message: string }>(
 const inferredName = computed(() => root.value.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.slice(0,120) || '')
 const name = ref(''), root = ref(''), preview = ref<any>(null), busy = ref(false)
 const indexing = ref(new Set<string>())
-const buildOnAdd = ref(false)
+const pausedProject = ref<Workspace>()
+const preparationError = ref<Record<string,string>>({})
 const filtered=computed(()=>props.workspaces.filter(w=>(!status.value||w.status===status.value)&&(w.name+w.root).toLowerCase().includes(filter.value.toLowerCase())))
 const projectPager=usePagination(()=>filtered.value)
 const freshness=ref<Record<string,any>>({})
-const freshLabels:Record<string,string>={config_changed:'项目配置需更新',unchecked:'尚未检查',current:'最新',changed:'源码已变化',not_indexed:'待索引',baseline_required:'待更新基线',error:'检查失败'}
+const freshLabels:Record<string,string>={config_changed:'项目配置需更新',unchecked:'尚未检查',current:'可查询',changed:'源码已变化',not_indexed:'尚未准备',baseline_required:'待更新基线',error:'需要处理'}
+const preparationLabels:Record<string,string>={queued:'正在准备查询',running:'正在准备查询',not_indexed:'尚未准备',failed:'需要处理',stale:'旧内容仍可查询'}
 let freshnessSequence=0, freshnessTimer:ReturnType<typeof setInterval>
-async function loadFreshness(){const seq=++freshnessSequence;const result=await Promise.all(projectPager.rows.value.map(async item=>{try{return [item.workspace_id,await api(`/workspaces/${item.workspace_id}/sync-status`)] as const}catch{return [item.workspace_id,null] as const}}));if(seq===freshnessSequence)for(const [id,value] of result)if(value)freshness.value[id]=value}
+async function loadFreshness() {
+  const seq=++freshnessSequence
+  const rows=await Promise.all(projectPager.rows.value.map(async item=>{
+    try { return [item.workspace_id,await api(`/workspaces/${item.workspace_id}/sync-status`)] as const }
+    catch { return [item.workspace_id,null] as const }
+  }))
+  if (seq!==freshnessSequence) return
+  let changed=false
+  for (const [id,value] of rows) {
+    if (!value) continue
+    const previous=freshness.value[id]
+    if (value.last_success_at && previous?.last_success_at!==value.last_success_at) changed=true
+    freshness.value[id]=value
+  }
+  if (changed) emit('refresh')
+}
+function projectStatus(item:Workspace) {
+  const current=freshness.value[item.workspace_id]
+  if (item.status==='paused') return '已暂停'
+  if (current?.schedule_state==='pending'||indexing.value.has(item.workspace_id)) return '正在准备查询'
+  if (preparationError.value[item.workspace_id]||current?.schedule_state==='blocked') return '需要处理'
+  if (item.index_status==='ready'&&(!current?.state||['unchecked','current'].includes(current.state))) return '可查询'
+  return preparationLabels[item.index_status||'']||freshLabels[current?.state]||states[item.index_status||'not_indexed']
+}
 watch(()=>projectPager.rows.value.map(row=>row.workspace_id).join(','),()=>{void loadFreshness()},{immediate:true})
 onMounted(()=>{freshnessTimer=setInterval(()=>{void loadFreshness()},15000)})
 onUnmounted(()=>{freshnessSequence++;clearInterval(freshnessTimer)})
@@ -46,7 +72,6 @@ async function closeForm() {
 }
 async function open(item?:Workspace) {
   editing.value = item || null
-  buildOnAdd.value = false
   name.value = item?.name || ''
   root.value = item?.root || ''
   preview.value = null
@@ -86,7 +111,7 @@ watch(root, path => {
       const result = await api('/workspaces/preview','POST',{root:path.trim()})
       if (sequence!==scanSequence) return
       preview.value = result
-      scanFeedback.value = {state:'ready',message:'目录已识别，可以添加。'}
+      scanFeedback.value = {state:'ready',message:'目录已识别。添加后会在后台准备查询。'}
     } catch(error) {
       if (sequence===scanSequence) {
         scanFeedback.value = {state:'error',message:error instanceof Error ? error.message : '无法读取此目录'}
@@ -99,7 +124,7 @@ async function save() {
   if (busy.value || dialogIsClosing(dialog.value)) return
   busy.value = true
   const item = editing.value
-  const startIndex = !item && buildOnAdd.value
+  const startIndex = !item
   let registered: Workspace | undefined
   try {
     await action(async()=>{
@@ -117,36 +142,49 @@ async function save() {
           await api(`/workspaces/${id}/analysis-settings`,'PUT',{engine:engine.value,revision:settingsRevision.value})
         if (item || embeddingMode.value!=='inherit')
           await api(`/workspaces/${id}/embedding-settings`,'PUT',{mode:embeddingMode.value,revision:embeddingRevision.value})
-        if (startIndex) showActivity(await api(`/workspaces/${id}/index`,'POST'),'index')
+        if (startIndex) {
+          const task = await api(`/workspaces/${id}/index`,'POST')
+          showActivity(task,'index')
+          freshness.value[id]={...freshness.value[id],schedule_state:'pending',last_job_id:task.id}
+          delete preparationError.value[id]
+        }
       } catch(error) {
-        throw new Error((item?'项目已更新，部分设置尚未保存。':'项目已添加，后续设置或索引未完成。')+
-          ' '+(error instanceof Error ? error.message : '可在项目中重试。'))
+        preparationError.value[id] = error instanceof Error ? error.message : '请在项目中重试。'
       } finally {emit('refresh')}
-    },item?'项目已更新':startIndex?'项目已添加，正在后台准备查询。':'项目已添加，可在需要时建立索引。')
+    },item?'项目已更新':'项目已添加')
   } finally { busy.value = false }
 }
 async function toggle(item:Workspace) {
   const paused = item.status==='paused'
   await action(async()=>{
-    await api(`/workspaces/${item.workspace_id}/${paused?'resume':'pause'}`,'POST',{revision:item.revision})
+    const updated:Workspace = await api(`/workspaces/${item.workspace_id}/${paused?'resume':'pause'}`,'POST',{revision:item.revision})
+    pausedProject.value = paused ? undefined : updated
     emit('refresh')
   }, paused?'项目已恢复':'项目已暂停，可随时恢复')
 }
 async function remove(item:Workspace) {
-  if(!await confirmAction(`会停止“${item.name}”的接入，保留源码和服务数据。`,'取消项目接入',
-    {title:'取消项目接入？',cancel:'保留项目',destructive:true})) return
+  if(!await confirmAction(`将停止查询「${item.name}」。源码和服务数据仍会保留。`,'移除项目',
+    {title:'移除这个项目？',cancel:'保留项目',destructive:true})) return
   await action(async()=>{
     await api(`/workspaces/${item.workspace_id}?revision=${item.revision}`,'DELETE')
     emit('refresh')
-  },'已取消项目接入')
+  },'项目已移除')
 }
 async function index(item:Workspace) {
   if(indexing.value.has(item.workspace_id))return
   indexing.value.add(item.workspace_id)
   try {
     await action(async()=>{
-      showActivity(await api(`/workspaces/${item.workspace_id}/index`,'POST'),'index')
-      emit('refresh')
+      try {
+        const task = await api(`/workspaces/${item.workspace_id}/index`,'POST')
+        showActivity(task,'index')
+        freshness.value[item.workspace_id]={...freshness.value[item.workspace_id],schedule_state:'pending',last_job_id:task.id}
+        delete preparationError.value[item.workspace_id]
+        emit('refresh')
+      } catch(error) {
+        preparationError.value[item.workspace_id] = error instanceof Error ? error.message : '请重试准备查询。'
+        throw error
+      }
     },'已开始准备查询，可在后台查看进度')
   } finally {indexing.value.delete(item.workspace_id)}
 }
@@ -154,16 +192,23 @@ async function index(item:Workspace) {
 <template>
 
   <div class="page-title"><div><h1>项目管理</h1><p>管理接入的项目、服务划分与源码索引。</p></div><button class="primary" @click="open()">添加项目</button></div>
-  <div class="toolbar"><input v-model="filter" aria-label="搜索项目" placeholder="搜索项目名称或目录"><select v-model="status" aria-label="项目状态"><option value="">全部状态</option><option value="active">已接入</option><option value="paused">已暂停</option></select></div>
-  <div class="table-wrap"><table><thead><tr><th>项目</th><th>源码目录</th><th>服务数</th><th>状态</th><th>索引</th><th>操作</th></tr></thead><tbody><tr v-for="item in projectPager.rows.value" :key="item.workspace_id" :class="{selected:item.workspace_id===selected}"><td><button class="link" @click="emit('select',item.workspace_id)">{{item.name}}</button></td><td class="path">{{item.root}}</td><td>{{item.services.length}}</td><td><span :class="['state',item.status]">{{states[item.status]}}</span></td><td class="project-freshness"><strong>{{freshLabels[freshness[item.workspace_id]?.state]||states[item.index_status||'not_indexed']||item.index_status}}</strong><small v-if="freshness[item.workspace_id]?.changed_files">变化 {{freshness[item.workspace_id].changed_files}} 文件</small><small v-if="freshness[item.workspace_id]?.last_success_at">成功于 {{new Date(freshness[item.workspace_id].last_success_at).toLocaleString('zh-CN',{hour12:false})}}</small><small v-if="freshness[item.workspace_id]?.schedule_state==='blocked'" class="error">自动调度已停止</small></td><td class="actions"><button v-if="item.status==='active'&&item.index_status!=='ready'" :disabled="indexing.has(item.workspace_id)" @click="index(item)">{{item.index_status==='stale'?'更新索引':'准备查询'}}</button>
+  <div v-if="workspaces.length" class="toolbar"><input v-model="filter" aria-label="搜索项目" placeholder="搜索项目名称或目录"><select v-model="status" aria-label="项目状态"><option value="">全部状态</option><option value="active">已接入</option><option value="paused">已暂停</option></select></div>
+  <div v-if="pausedProject" class="toolbar" role="status">
+    <span>已暂停「{{pausedProject.name}}」</span><button @click="toggle(pausedProject)">撤销</button>
+  </div>
+  <div v-if="projectPager.total.value" class="table-wrap"><table><thead><tr><th>项目</th><th>源码目录</th><th>服务数</th><th>状态</th><th>索引</th><th>操作</th></tr></thead><tbody><tr v-for="item in projectPager.rows.value" :key="item.workspace_id" :class="{selected:item.workspace_id===selected}"><td><button class="link" @click="emit('select',item.workspace_id)">{{item.name}}</button></td><td class="path">{{item.root}}</td><td>{{item.services.length}}</td><td><span :class="['state',item.status]">{{states[item.status]}}</span></td><td class="project-freshness"><strong>{{projectStatus(item)}}</strong><small v-if="freshness[item.workspace_id]?.changed_files">变化 {{freshness[item.workspace_id].changed_files}} 文件</small><small v-if="freshness[item.workspace_id]?.last_success_at">成功于 {{new Date(freshness[item.workspace_id].last_success_at).toLocaleString('zh-CN',{hour12:false})}}</small><small v-if="freshness[item.workspace_id]?.last_job_id&&!['watching','disabled'].includes(freshness[item.workspace_id]?.schedule_state)">
+        <a :href="routeHash('jobs',{type:'index',task:freshness[item.workspace_id].last_job_id,workspace:item.workspace_id})">{{freshness[item.workspace_id].schedule_state==='blocked'?'查看原因':'查看进度'}}</a>
+      </small></td><td class="actions"><a v-if="item.status==='active'&&item.index_status==='ready'" :href="routeHash('document',{workspace:item.workspace_id})">查项目</a>
+      <small v-if="preparationError[item.workspace_id]" role="status">后续准备未完成。{{preparationError[item.workspace_id]}}</small>
+      <button v-if="item.status==='active'&&!['ready','queued','running'].includes(item.index_status||'')&&freshness[item.workspace_id]?.schedule_state!=='pending'" :disabled="indexing.has(item.workspace_id)" @click="index(item)">{{preparationError[item.workspace_id]||freshness[item.workspace_id]?.schedule_state==='blocked'?'重试准备':item.index_status==='stale'?'更新查询内容':'准备查询'}}</button>
       <details class="project-actions"><summary>更多操作</summary>
         <button v-if="item.status==='active'&&item.index_status==='ready'" :disabled="indexing.has(item.workspace_id)" @click="index(item)">重新索引</button>
         <button @click="toggle(item)">{{item.status==='paused'?'恢复项目':'暂停项目'}}</button>
         <button @click="open(item)">编辑项目</button>
-        <button class="danger" @click="remove(item)">取消项目接入</button>
+        <button class="danger" @click="remove(item)">移除项目</button>
       </details></td></tr></tbody></table></div>
   <Pagination v-if="projectPager.pages.value>1" :page="projectPager.page.value" :page-size="projectPager.pageSize.value" :total="projectPager.total.value" :pages="projectPager.pages.value" label="项目列表" @change="projectPager.page.value=$event" @size="projectPager.pageSize.value=$event;projectPager.reset()"/>
-  <p v-if="!projectPager.total.value" class="empty">{{workspaces.length?'没有匹配的项目，请调整筛选条件。':'还没有项目。添加服务端可访问的源码目录开始使用。'}}</p>
+  <p v-if="!projectPager.total.value" class="empty">{{workspaces.length?'没有匹配的项目，请调整筛选条件。':'添加一个源码目录，即可准备项目查询。'}}</p>
   <details v-if="selected&&workspaces.some(w=>w.workspace_id===selected)" class="project-details">
   <summary>项目详情和高级设置</summary>
   <ProjectSync v-if="selected&&workspaces.find(w=>w.workspace_id===selected)" :key="selected" :workspace="selected" @checked="loadFreshness"/>
@@ -185,10 +230,9 @@ async function index(item:Workspace) {
       <label>向量化范围<select v-model="embeddingMode" :disabled="busy"><option value="off">关键词与代码分析</option><option value="inherit">跟随全局模型配置</option><option value="knowledge">仅 Wiki 与记忆</option><option value="all">源码、Wiki 与记忆</option></select></label>
       <p class="muted">选择远程模型时，相关内容会发送至你配置的模型服务。</p>
     </details>
-    <label v-if="!editing"><input v-model="buildOnAdd" type="checkbox" :disabled="busy">立即建立项目索引</label>
-    <div class="dialog-actions">
+      <div class="dialog-actions">
       <button type="button" :disabled="busy" @click="closeForm">取消</button>
-      <button class="primary" :disabled="busy||!root.trim()||!(name.trim()||inferredName)">{{busy?'正在保存…':editing?'保存项目':buildOnAdd?'添加并准备查询':'添加项目'}}</button>
+      <button class="primary" :disabled="busy||!root.trim()||!(name.trim()||inferredName)||(!editing&&scanFeedback?.state!=='ready')">{{busy?'正在保存…':editing?'保存项目':'添加项目'}}</button>
     </div></form></dialog>
 </template>
 

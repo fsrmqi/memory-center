@@ -83,8 +83,8 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
     </div>
   </div>
   <label>任务类型<select :value="taskType" @change="switchTaskType"><option value="index">项目索引</option><option value="knowledge">知识任务</option></select></label>
-  <form class="toolbar" @submit.prevent="applyFilter"><input v-model="filter" aria-label="筛选任务" placeholder="搜索任务或项目 ID"><select v-model="status" aria-label="任务状态" @change="applyFilter"><option value="">全部状态</option><option v-for="s in ['queued','running','succeeded','failed','cancelled','interrupted']" :key="s" :value="s">{{states[s]}}</option></select><button>筛选</button></form>
-  <div class="table-wrap">
+  <form v-if="items.length||appliedFilter||appliedStatus" class="toolbar" @submit.prevent="applyFilter"><input v-model="filter" aria-label="筛选任务" placeholder="搜索任务或项目 ID"><select v-model="status" aria-label="任务状态" @change="applyFilter"><option value="">全部状态</option><option v-for="s in ['queued','running','succeeded','failed','cancelled','interrupted']" :key="s" :value="s">{{states[s]}}</option></select><button>筛选</button></form>
+  <div v-if="items.length" class="table-wrap">
     <table>
       <thead>
         <tr><th>任务</th><th>项目</th><th>状态</th><th>进度</th><th>时间与耗时</th><th>操作</th></tr>

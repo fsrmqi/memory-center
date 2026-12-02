@@ -73,14 +73,20 @@ watch(()=>props.workspace,()=>{sequence++;openSequence++;busy.value=false;groups
   <section class="form-panel unified-search" aria-label="统一知识搜索">
     <form class="toolbar" @submit.prevent="search">
       <input v-model="query" required maxlength="200" placeholder="问个问题，或输入关键词" aria-label="搜索知识">
-      <button class="primary" :disabled="busy">{{busy?'正在查找…':'查知识'}}</button>
+      <button class="primary" :disabled="busy||!query.trim()">{{busy?'正在查找…':'查知识'}}</button>
     </form>
     <div v-if="busy" class="motion-pending" role="status">正在查找个人记录、受管 Wiki{{workspace?'和当前项目':''}}…</div>
-    <p v-else-if="allEmpty" role="status">没有找到「{{queryUsed}}」相关内容。可以换个关键词。</p>
+    <template v-else>
+      <p v-if="groups.some(group=>!group.error)" class="muted" role="status">已查询：{{groups.filter(group=>!group.error).map(group=>group.label).join('、')}}</p>
+      <p v-if="allEmpty" role="status">没有找到「{{queryUsed}}」相关内容。可以换个关键词。</p>
+    </template>
     <template v-if="groups.length">
       <section v-for="group in groups.filter(item=>item.hits.length||item.error)" :key="group.label">
         <h2>{{group.label}}</h2>
-        <p v-if="group.error" role="status">{{group.label}}暂时无法查询。{{group.error}}</p>
+        <div v-if="group.error" class="toolbar" role="status">
+          <span>{{group.label}}暂时无法查询。{{group.error}}</span>
+          <button class="link" :disabled="busy" @click="query=queryUsed;search()">重试查询</button>
+        </div>
         <article v-for="hit in group.hits" :key="hit.key">
           <h3>{{hit.title}}</h3>
           <p v-if="hit.location" class="muted">{{hit.location}}</p>

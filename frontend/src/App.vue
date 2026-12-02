@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Confirmation from './components/Confirmation.vue'
 import SubmittedTask from './components/SubmittedTask.vue'
-import { activity } from './activity'
+import { activities } from './activity'
 import Governance from './components/Governance.vue'
 import Skills from './components/Skills.vue'
 import Projects from './components/Projects.vue'
@@ -22,7 +22,7 @@ const personalMenu=[
   {id:'today',label:'今天',icon:'M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 15l2 2 5-5'},
   {id:'records',label:'个人记录',icon:'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'},
   {id:'reviews',label:'日周回顾',icon:'M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 14h3 M8 17h6'},
-  {id:'candidates',label:'待确认知识',icon:'M12 3l8 4v6q0 5-8 8q-8-3-8-8V7z M8 12l3 3l5-6'},
+  {id:'candidates',label:'待审核知识',icon:'M12 3l8 4v6q0 5-8 8q-8-3-8-8V7z M8 12l3 3l5-6'},
 ] as const
 type PersonalView = typeof personalMenu[number]['id']
 const navigation=[{id:'projects',label:'项目'},{id:'jobs',label:'后台任务'},{id:'traces',label:'调用监控'},{id:'document',label:'查知识'},{id:'wiki',label:'Wiki'},{id:'wiki-sources',label:'Wiki 目录'},{id:'memory',label:'长期记忆'},{id:'governance',label:'知识治理'},{id:'skills',label:'Skill 管理'},{id:'models',label:'模型设置'},{id:'credentials',label:'连接 Agent'}] as const
@@ -37,9 +37,19 @@ const personalView = computed(() => {
 const sectionLabel = computed(() => section.value === 'personal'
   ? personalMenu.find(item => item.id === personalView.value)?.label
   : navigation.find(item => item.id === section.value)?.label || '管理中心')
+const candidateAvailable=ref(false)
+const activityOpen=ref(false)
+const connectionState=ref<'checking'|'ready'|'failed'>('checking')
+watch([authenticated,section,personalView],async ([ready])=>{
+  if (!ready) { candidateAvailable.value=false; return }
+  try {
+    const response=await api('/personal/candidates','POST',{action:'list'})
+    if (authenticated.value) candidateAvailable.value=response.items.some((item:{state:string})=>item.state==='pending')
+  } catch { /* Candidate review is still available from a source record. */ }
+})
 const groups=[
-  {label:'工作',ids:['document','projects'],advanced:false},
-  {label:'知识管理',ids:['wiki','memory','wiki-sources','governance','skills'],advanced:true},
+  {label:'项目与证据',ids:['document','projects'],advanced:false},
+  {label:'资料与审核',ids:['wiki','memory','wiki-sources','governance','skills'],advanced:true},
   {label:'设置与诊断',ids:['credentials','models','jobs','traces'],advanced:true},
 ]
 const icons:Record<string,string>={traces:'M3 12h4l3-8 4 16 3-8h4',projects:'M3 7h7l2-3h9v16H3z',jobs:'M5 4h14v16H5z M8 8h8M8 12h8M8 16h5',document:'M5 3h10l4 4v14H5z M14 3v5h5M8 12h8M8 16h6',wiki:'M3 5q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 6v15',memory:'M12 3a9 9 0 1 0 9 9M12 7v5l4 2', 'wiki-sources':'M3 7h7l2-3h9v16H3z M7 12h10M7 16h6',governance:'M12 3l8 4v6q0 5-8 8q-8-3-8-8V7z M8 12l3 3l5-6',skills:'M13 2L4 14h7l-1 8l10-13h-7z',models:'M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6',credentials:'M8 3v6M16 3v6M5 9h14v3a7 7 0 0 1-14 0z M12 19v3'}
@@ -56,8 +66,21 @@ function rememberAccepted(){acceptedHash=window.location.hash}
 onMounted(()=>{window.addEventListener('hashchange',restoreRoute);window.addEventListener('mc:route-state',rememberAccepted)})
 onUnmounted(()=>{window.removeEventListener('hashchange',restoreRoute);window.removeEventListener('mc:route-state',rememberAccepted)})
 async function login(){busy.value=true;token.value=pending.value;await action(async()=>{await refresh();authenticated.value=true;pending.value=''},'已连接管理服务');if(!authenticated.value)token.value='';busy.value=false}
-function logout(){activity.value=undefined;token.value='';pending.value='';authenticated.value=false;workspaces.value=[];notice.value='';failure.value=''}
-onMounted(async()=>{try{status.value=await(await fetch('/api/v1/service/status')).json();if(status.value.auth_mode==='local'){await refresh();authenticated.value=true}}catch{failure.value='服务连接失败，请检查服务状态'}})
+function logout(){activities.value=[];token.value='';pending.value='';authenticated.value=false;workspaces.value=[];notice.value='';failure.value=''}
+async function connect() {
+  connectionState.value='checking'
+  try {
+    status.value=await api('/service/status')
+    if (status.value.auth_mode==='local') {
+      await refresh()
+      authenticated.value=true
+    }
+    connectionState.value='ready'
+  } catch {
+    connectionState.value='failed'
+  }
+}
+onMounted(connect)
 </script>
 <style scoped>
 @media (min-width: 701px) {
@@ -67,13 +90,37 @@ onMounted(async()=>{try{status.value=await(await fetch('/api/v1/service/status')
     align-content: start;
   }
 }
-details.nav-group > summary{cursor:pointer}
-details.nav-group > button{width:100%}
+details.nav-group { display: block; margin: 0; }
+details.nav-group > summary { cursor: pointer; }
+details.nav-group button { width: 100%; }
+.nav-items { display: grid; gap: 4px; }
+.group-current > summary { color: var(--accent); }
+.recent-activities { position: relative; margin: 0; }
+.recent-activities > summary { cursor: pointer; }
+.activity-panel {
+  position: absolute; z-index: 8; right: 0; top: 100%; width: min(620px, 90vw);
+  max-height: 70vh; overflow: auto; padding: 0 12px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px var(--overlay-shadow);
+}
+.message { pointer-events: none; }
+.message button { pointer-events: auto; }
+@media (max-width: 700px) {
+  aside { position: relative; z-index: 9; }
+  aside > nav { flex-wrap: wrap; overflow: visible; }
+  div.nav-group > .nav-items { display: flex; }
+  aside > nav details.nav-group,
+  aside > nav details.nav-group[open] { flex: 0 0 96px; width: 96px; }
+  details.nav-group > summary { display: list-item; padding: 9px 12px; margin: 0; white-space: nowrap; }
+  details.nav-group[open] > .nav-items {
+    position: absolute; left: 16px; right: 16px; top: calc(100% - 12px);
+    padding: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  }
+}
 </style>
 <template><Confirmation/><div class="shell"><aside><div class="brand"><span class="logo">M</span>Memory Center</div><nav aria-label="主导航">
   <div class="nav-group" role="group" aria-label="个人空间">
     <div class="nav-label">个人空间</div>
-    <button v-for="item in personalMenu" :key="item.id"
+    <button v-for="item in personalMenu.filter(entry=>entry.id!=='candidates'||candidateAvailable||personalView==='candidates')" :key="item.id"
       :class="{current:section==='personal'&&personalView===item.id}"
       :aria-current="section==='personal'&&personalView===item.id?'page':undefined"
       :disabled="!authenticated" @click="navigatePersonal(item.id)">
@@ -81,14 +128,29 @@ details.nav-group > button{width:100%}
     </button>
   </div>
   <component v-for="group in groups" :key="group.label" :is="group.advanced?'details':'div'" class="nav-group"
-    :open="group.advanced&&group.ids.includes(section)?true:undefined">
+    :class="{ 'group-current': group.advanced&&group.ids.includes(section) }">
     <component :is="group.advanced?'summary':'div'" class="nav-label">{{group.label}}</component>
-    <button v-for="item in navigation.filter(entry=>group.ids.includes(entry.id))" :key="item.id"
-      :class="{current:section===item.id}" :aria-current="section===item.id?'page':undefined"
-      @click="navigate(item.id)" :disabled="!authenticated">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[item.id]"/></svg>{{item.label}}
+    <div class="nav-items">
+    <button v-for="id in group.ids" :key="id"
+      :class="{current:section===id}" :aria-current="section===id?'page':undefined"
+      @click="navigate(id);($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')" :disabled="!authenticated">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[id]"/></svg>{{navigation.find(item=>item.id===id)?.label}}
     </button>
-  </component></nav><div class="sidebar-bottom"><span :class="['state',status?.ready?'active':'paused']">{{status?.ready?'服务就绪':'连接中'}}</span><small>{{status?.version}}</small><button v-if="authenticated&&status?.auth_mode!=='local'" @click="logout">退出管理</button></div></aside><main><template v-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">管理中心</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':'全局管理'}}</span></div><SubmittedTask v-if="activity" :task="activity.task" :type="activity.type" dismissible @dismiss="activity=undefined"/><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="selected" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
+    </div>
+  </component></nav><div class="sidebar-bottom"><span :class="['state',status?.ready?'active':'paused']">{{status?.ready?'服务就绪':connectionState==='failed'?'连接失败':'连接中'}}</span><small>{{status?.version}}</small><button v-if="authenticated&&status?.auth_mode!=='local'" @click="logout">退出管理</button></div></aside><main>
+<p v-if="connectionState==='checking'" role="status">正在连接 Memory Center…</p>
+<section v-else-if="connectionState==='failed'" class="page-title">
+  <div><h1>无法连接 Memory Center</h1><p>请检查服务是否已启动。</p></div>
+  <button class="primary" @click="connect">重新连接</button>
+</section>
+<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">管理中心</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':'全局管理'}}</span>
+  <details class="recent-activities" v-if="activities.length" @toggle="activityOpen=($event.target as HTMLDetailsElement).open">
+    <summary>后台活动 · {{activities.length}}</summary>
+    <div v-if="activityOpen" class="activity-panel">
+      <SubmittedTask v-for="item in activities" :key="item.type+item.task.id" :task="item.task" :type="item.type"
+        dismissible @dismiss="activities=activities.filter(entry=>entry!==item)"/>
+    </div>
+  </details></div><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="selected" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
 <Transition name="feedback">
   <div v-if="failure||notice" :class="['message',failure?'error':'success']">
     <span class="message-icon" aria-hidden="true">

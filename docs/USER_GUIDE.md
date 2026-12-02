@@ -1,16 +1,20 @@
 # User Guide / 使用指南
 
-> **适用版本 / Version**：6.0.0b7。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
+> **适用版本 / Version**：6.0.0b11。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
 >
-> **Version**: 6.0.0b7. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+> **Version**: 6.0.0b11. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
 
 在个人空间的「日周回顾」选择「本周」，展开「待提炼的记录」，点击「起草候选」。标题与结论以当前记录为起点，编辑后填写适用范围，再提交审核。候选保留对应记录的修订号。
 
 In Personal Space, choose This Week under Reviews. Open a source record and draft a candidate. Edit the suggested title and conclusion, add the scope of applicability, and submit for review. Each candidate retains its source record revision.
 
-打开管理页进入「今天」，添加待办或查看已到期的事项。在「个人记录」打开一条已保存记录，选择「转为待办」可保留原始记录来源。新增项目时可勾选「立即建立项目索引」，也可稍后在项目列表点击「准备查询」。占用明细和自动同步设置位于项目详情。
+打开管理页进入「今天」，添加待办或查看已到期的事项。在「个人记录」打开一条已保存记录，选择「转为待办」可保留原始记录来源。新项目通过目录识别后会在后台准备查询，失败时可在项目列表重试。占用明细和自动同步设置位于项目详情。
 
-Open Today to add follow-up items and see what is due. Convert a saved personal record into a linked to-do. At project registration, select immediate indexing or request it later from the project list. Project details contain storage usage and automatic sync settings.
+Open Today to add follow-up items and see what is due. Convert a saved personal record into a linked to-do. New projects prepare for search in the background after preflight. Retry failures from the project list. Project details contain storage usage and automatic sync settings.
+
+「今天」按逾期、今日到期和后续待办分组，可直接查看来源摘要。新增待办时可一并填写原话，也可从日周回顾中的记录补建待办。回顾的「跟进进展」显示实时状态，有项目关联的个人记录可打开对应项目的证据搜索。
+
+Today groups overdue, due-today, and later tasks. Add an original note while creating a follow-up, or create one from a record in a review. Review progress reflects live task status. Linked personal records open evidence search in the associated project.
 
 
 > **当前入口 / Current entry**：`memory-center-service` 独立常驻服务，管理页 `/admin/`、MCP `/mcp`、项目目录 API `/api/v1/workspaces`。服务生命周期、状态与错误合同、安装与关闭见 [5.0 服务运行指南](V5_SERVICE_GUIDE.md)；项目登记与管理见 [项目目录管理指南](V5_CATALOG_GUIDE.md)；17 个 MCP 工具与 4.x→5.0 迁移对照见 [MCP 接入指南](MCP_GUIDE.md)。
@@ -29,7 +33,9 @@ Open Today to add follow-up items and see what is due. Convert a saved personal 
 
 这份文档面向日常使用者：想安装、初始化、重建索引、查询上下文、做影响分析、维护 workspace 的开发者或 Agent 使用者。
 
-打开管理页后，可以直接写一条个人记录。想了解最近发生了什么，打开「日周回顾」。想找过去的做法，打开「查知识」。绑定源码目录只用于项目查询，添加后会自动准备索引。
+在「今天」直接填写并保存个人记录，或点击「回顾本周」查看本周记录与跟进进展。「查知识」和「项目」在主导航中。
+
+Save a note directly in Today or open This Week to review this week’s notes and follow-ups. Search Knowledge and Projects are available in the main navigation.
 
 「个人记录」默认每页 10 条，可切换为 20 或 50 条。列表顶部显示匹配总数和当前页码。搜索或切换「已归档」会回到第一页，翻页时可以继续编辑手上的草稿。
 

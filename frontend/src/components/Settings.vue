@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { confirmAction } from '../confirmation'
 import { action, api, type Workspace, type Item } from '../api'
 
@@ -26,32 +26,48 @@ const writable = ref(false)
 const personal = ref<''|'read'|'write'>('')
 const issued = ref<any>(null)
 const busy = ref(false)
-const host = ref<'magpie'|'codex'|'claude'|'stdio'>('magpie')
+const hostNames = {magpie:'Magpie',codex:'Codex',claude:'Claude Code',stdio:'stdio'}
+type ConnectionHost = keyof typeof hostNames
+const host = ref<ConnectionHost|''>('')
+try {
+  const saved = localStorage.getItem('mc:agent:client')
+  if (saved && Object.hasOwn(hostNames,saved)) host.value=saved as ConnectionHost
+} catch { /* The selector still works when browser storage is unavailable. */ }
+watch(host, value=>{
+  try { localStorage.setItem('mc:agent:client',value) } catch { /* Optional preference. */ }
+  checked.value=undefined
+  void testConnection()
+})
 const checking = ref(false)
+let checkSequence = 0
 const checked = ref<{ready:boolean; observed:boolean; traceAvailable:boolean}>()
 const connectionText = computed(()=>{
   const endpoint = serverOrigin + '/mcp'
+  if (!host.value) return ''
   if (host.value==='magpie') return endpoint
   if (host.value==='codex') return '[mcp_servers.memory-center]\nurl = ' + JSON.stringify(endpoint)
   if (host.value==='stdio') return localStdio
   return localHttp
 })
 async function testConnection() {
-  if (checking.value) return
+  const currentRequest = ++checkSequence
+  const selectedHost = host.value
   checking.value=true
   try {
     const service = await api('/service/status')
     let observed=false, traceAvailable=false
-    const selectedHost = host.value
     try {
       const rows = await api('/call-traces?status=succeeded&page_size=20&start='+encodeURIComponent(new Date(Date.now()-86400000).toISOString()))
       const matches:Record<string,RegExp> = {magpie:/magpie/i,codex:/codex/i,claude:/claude/i}
       observed = Boolean(matches[selectedHost] && rows.items.some((row:Item)=>matches[selectedHost].test(row.client)))
       traceAvailable=true
     } catch { /* 探测服务可达时，诊断权限不影响服务状态。 */ }
-    if (host.value===selectedHost) checked.value={ready:service.ready,observed,traceAvailable}
-  } catch { checked.value={ready:false,observed:false,traceAvailable:false} }
-  finally { checking.value=false }
+    if (currentRequest===checkSequence) checked.value={ready:service.ready,observed,traceAvailable}
+  } catch {
+    if (currentRequest===checkSequence) checked.value={ready:false,observed:false,traceAvailable:false}
+  } finally {
+    if (currentRequest===checkSequence) checking.value=false
+  }
 }
 function copyConnection() {
   return action(async()=>{
@@ -153,23 +169,24 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
     <section class="form-panel">
       <h2>选择客户端</h2>
       <label>你在用什么？
-        <select v-model="host" @change="checked=undefined;testConnection()">
+        <select v-model="host">
+          <option value="" disabled>选择客户端</option>
           <option value="magpie">Magpie</option><option value="codex">Codex</option>
           <option value="claude">Claude Code</option><option value="stdio">仅支持 stdio 的客户端</option>
         </select>
       </label>
       <p v-if="host==='magpie'">在 Magpie 的 MCP 资源库添加这个地址，再为目标 Agent 开启。</p>
       <p v-else-if="host==='codex'">如需直连，将此配置加到 Codex 的 MCP 配置中，再刷新会话。</p>
-      <p v-else>将这个配置添加到所选客户端，再刷新会话。</p>
+      <p v-else-if="host">将这个配置添加到所选客户端，再刷新会话。</p>
       <div class="actions">
-        <button class="primary" @click="copyConnection">复制连接配置</button>
-        <button :disabled="checking" @click="testConnection">{{checking?'正在检查…':'检查连接'}}</button>
+        <button v-if="host" class="primary" @click="copyConnection">复制 {{hostNames[host]}} 配置</button>
+        <button :disabled="checking" @click="testConnection">{{checking?'正在检查…':host?'刷新连接状态':'检查服务'}}</button>
       </div>
       <p v-if="checked" role="status">
-        {{checked.ready?'Memory Center 已就绪。':'服务暂未就绪，请检查是否已启动。'}}
-        {{checked.ready?(checked.observed?'近期记录中有这个客户端自报的成功调用。':checked.traceAvailable?'尚未观察到此客户端的调用；连接后请让它查询一次服务状态。':'尚未验证客户端调用。'):''}}
+        {{checked.ready?'服务可用。':'服务暂未就绪，请检查是否已启动。'}}
+        {{checked.ready&&host?(checked.observed?'已收到客户端自报的成功调用。':checked.traceAvailable?'还没收到此客户端的调用。连接后请让它查询一次服务状态。':'尚未验证客户端调用。'):''}}
       </p>
-      <details><summary>查看连接配置</summary><textarea readonly rows="6" aria-label="连接配置" :value="connectionText"></textarea></details>
+      <details v-if="host"><summary>查看连接配置</summary><textarea readonly rows="6" aria-label="连接配置" :value="connectionText"></textarea></details>
     </section>
   </template>
 

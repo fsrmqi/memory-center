@@ -4,7 +4,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { api, action, type Workspace } from '../api'
 import { confirmAction } from '../confirmation'
 import { readDraft, removeDraft, storeDraft } from '../drafts'
-import { leaveGuards, readRoute } from '../navigation'
+import { leaveGuards, readRoute, routeHash } from '../navigation'
 import Pagination from './Pagination.vue'
 import Today from './Today.vue'
 
@@ -12,15 +12,20 @@ type RecordItem = {id:string; content:string; revision:number; occurred_at:strin
 type RecordPage = {items:RecordItem[]; page:number; page_size:number; pages:number; total:number}
 type Candidate = {id:string; title:string; state:string; revision:number; content:string; applicability:string;sources?:{id:string;kind:string;revision:number}[]}
 type Review = {id:string; start:string; end:string; revision?:number; summary?:string; sources?:{id:string; revision:number; kind:string; changed?:boolean}[]}
+type ReviewTodo = {id:string; title:string; due_at:string; source:{id:string}|null}
+type FollowUps = {open:ReviewTodo[]; done:ReviewTodo[]; coverage:'partial'|'complete'}
 
 type PersonalView = 'today'|'records'|'reviews'|'candidates'
 const props = defineProps<{workspaces:Workspace[]; view:PersonalView}>()
 const emit = defineEmits<{ 'select-view': [view:PersonalView] }>()
-const headings = {today:'今天',records:'个人记录',reviews:'日周回顾',candidates:'待确认知识'}
+const headings = {today:'今天',records:'个人记录',reviews:'日周回顾',candidates:'待审核知识'}
 const todoSource = ref<RecordItem>()
 const recordPage = ref<RecordPage>({items:[], page:1, page_size:10, pages:1, total:0})
 const recordLoading = ref(false)
 const recordLoaded = ref(false)
+const recordRefreshFailed = ref(false)
+const recordRefreshPage = ref(1)
+const reviewRefreshFailed = ref(false)
 const selected = ref<RecordItem>()
 const draft = ref('')
 const tags = ref('')
@@ -32,6 +37,7 @@ const start = ref('')
 const end = ref('')
 const timezone = ref(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
 const materials = ref<RecordItem[]>([])
+const followUps = ref<FollowUps>()
 const coverage = ref('')
 const summary = ref('')
 const reviewItems = ref<Review[]>([])
@@ -123,6 +129,7 @@ async function load(page = recordPage.value.page, pageSize = recordPage.value.pa
     loadedFilters=filters
     recordPage.value=result
     recordLoaded.value=true
+    recordRefreshFailed.value=false
   } catch (error) {
     if (request!==recordPageRequest) return
     appliedQuery.value=loadedFilters.query
@@ -175,15 +182,26 @@ function save() {
       captureKey = crypto.randomUUID()
       rememberPersonal()
     }
-    await post('records', {
+    const saved:RecordItem = await post('records', {
       action: item ? 'update' : 'capture', record_id: item?.id, revision: item?.revision,
       content: draft.value, tags: tags.value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
       idempotency_key: item ? undefined : captureKey,
     })
     clear()
-    await load(item ? recordPage.value.page : 1)
+    if (props.view === 'records') {
+      if (item) recordPage.value.items = recordPage.value.items.map(entry=>entry.id===saved.id?saved:entry)
+      else if (!archived.value && !appliedQuery.value && recordPage.value.page===1) {
+        recordPage.value.items = [saved,...recordPage.value.items.filter(entry=>entry.id!==saved.id)].slice(0,recordPage.value.page_size)
+      }
+      await refreshRecordsAfterWrite(item ? recordPage.value.page : 1)
+    }
     recordField.value?.focus()
   }, '记录已保存')
+}
+async function refreshRecordsAfterWrite(page=recordPage.value.page) {
+  recordRefreshPage.value=page
+  try { await load(page) }
+  catch { recordRefreshFailed.value=true }
 }
 function mutate(kind:'archive'|'restore'|'link'|'unlink', workspaceId = '') {
   return write(async () => {
@@ -197,12 +215,12 @@ function mutate(kind:'archive'|'restore'|'link'|'unlink', workspaceId = '') {
     if(!item)return
     const result = await post('records', {action:kind,record_id:item.id,revision:item.revision,workspace_id:workspaceId})
     if (kind === 'link' || kind === 'unlink') {
-      selected.value = await post('records', {action:'read',record_id:result.id})
+      selected.value = result
     } else {
       archivedRecord.value = kind === 'archive' ? result : undefined
       clear()
     }
-    await load()
+    await refreshRecordsAfterWrite()
   }, {archive:'记录已归档',restore:'记录已恢复',link:'已关联项目',unlink:'已解除关联'}[kind])
 }
 function undoArchive() {
@@ -211,14 +229,13 @@ function undoArchive() {
   return write(async () => {
     await post('records',{action:'restore',record_id:item.id,revision:item.revision})
     archivedRecord.value = undefined
-    await load()
+    await refreshRecordsAfterWrite()
   },'已撤销归档')
 }
 function period() { return {start:start.value,end:end.value,timezone:timezone.value} }
 function collect() {
   return write(async () => {
-    const result = await post('reviews', {action:'collect', ...period()})
-    applyReview(result)
+    await collectReview(period())
   }, '')
 }
 function summarize() {
@@ -228,7 +245,26 @@ function summarize() {
   summary.value = [intro, ...items.map(item=>'- '+item.content.trim().split('\n')[0]?.slice(0,160)),
     ...(materials.value.length > items.length ? [`另有 ${materials.value.length-items.length} 条已加载记录，详见来源。`] : [])].join('\n')
 }
-function applyReview(result:{start:string;end:string;items:RecordItem[];coverage:string}) {
+type ReviewCollection = {start:string;end:string;timezone:string;items:RecordItem[];next_cursor:string;coverage:string;follow_ups?:FollowUps}
+async function collectReview(fields:{start:string;end:string;timezone:string}|{preset:'day'|'week';timezone:string}) {
+  const result:ReviewCollection = await post('reviews',{action:'collect',...fields,limit:20,include_follow_ups:true})
+  const items = [...result.items]
+  let cursor = result.next_cursor
+  while (cursor && items.length < 100) {
+    try {
+      const page:ReviewCollection = await post('reviews',{action:'collect',start:result.start,end:result.end,
+        timezone:result.timezone,cursor,limit:Math.min(100-items.length,100)})
+      items.push(...page.items)
+      if (page.next_cursor===cursor) break
+      cursor=page.next_cursor
+    } catch { break }
+  }
+  const formatter = new Intl.DateTimeFormat('sv-SE',{timeZone:result.timezone,year:'numeric',month:'2-digit',day:'2-digit'})
+  start.value=formatter.format(new Date(result.start))
+  end.value=formatter.format(new Date(result.end))
+  applyReview({...result,items,coverage:cursor?'partial':'complete'})
+}
+function applyReview(result:ReviewCollection) {
   const key=JSON.stringify([result.start,result.end,timezone.value])
   if(activeReviewKey.value!==key){
     if(activeReviewKey.value&&summary.value)storeDraft('mc:personal:review:'+activeReviewKey.value,summary.value)
@@ -236,18 +272,15 @@ function applyReview(result:{start:string;end:string;items:RecordItem[];coverage
     activeReviewKey.value=key
   }
   materials.value=result.items
+  followUps.value=result.follow_ups
   coverage.value=result.coverage
   reviewInputs.value=JSON.stringify(period())
   if(!summary.value)summarize()
 }
 function choosePeriod(kind:'day'|'week') {
   return write(async () => {
-    const result = await post('reviews', {action:'collect',preset:kind,timezone:timezone.value})
-    const formatter = new Intl.DateTimeFormat('sv-SE', {timeZone:timezone.value,year:'numeric',month:'2-digit',day:'2-digit'})
-    start.value = formatter.format(new Date(result.start))
-    end.value = formatter.format(new Date(result.end))
-    reviewPreset.value = kind
-    applyReview(result)
+    await collectReview({preset:kind,timezone:timezone.value})
+    reviewPreset.value=kind
   }, '')
 }
 function exportPersonal() {
@@ -261,7 +294,10 @@ function exportPersonal() {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }, '个人记录与回顾已导出')
 }
-async function loadReviews() { reviewItems.value = (await post('reviews', {action:'list'})).items }
+async function loadReviews() {
+  reviewItems.value = (await post('reviews',{action:'list'})).items
+  reviewRefreshFailed.value=false
+}
 function saveReview() {
   return write(async () => {
     if(!canSaveReview.value)return
@@ -269,7 +305,8 @@ function saveReview() {
       sources:materials.value.map(({id,revision})=>({id,revision}))})
     removeDraft('mc:personal:review:'+activeReviewKey.value)
     summary.value = ''
-    await loadReviews()
+    try { await loadReviews() }
+    catch { reviewRefreshFailed.value=true }
   }, '回顾已保存')
 }
 function openReview(item:Review) {
@@ -338,10 +375,8 @@ watch(() => props.view, view => {
   if (view === 'records') void action(() => load(), '')
   if (view === 'reviews') {
     void action(loadReviews, '')
-    if (!coverage.value) {
-      if (start.value && end.value) void collect()
-      else void choosePeriod('day')
-    }
+    if (reviewPreset.value!=='custom') void choosePeriod(reviewPreset.value)
+    else if (start.value && end.value) void collect()
   }
   if (view === 'candidates') void action(loadCandidates, '')
 }, {immediate:true})
@@ -355,16 +390,42 @@ watch(() => props.view, view => {
     </header>
     <p v-if="skippedDraft" class="muted" role="status">浏览器无法保留草稿，请先保存再离开。</p>
     <Today v-if="view==='today'" :source="todoSource" @clear-source="todoSource=undefined"
-      @open-record="openTodoRecord" @capture="switchRecord();emit('select-view','records')"/>
+      @open-record="openTodoRecord">
+      <form v-if="!selected" class="form-panel quick-note" @submit.prevent="save">
+        <h2>记一条</h2>
+        <textarea ref="recordField" v-model="draft" aria-label="快速记录"
+          placeholder="写下一个发现、判断或待验证的问题" maxlength="10000" rows="4" required :disabled="pending"></textarea>
+        <details>
+          <summary>标签<span v-if="tags"> · {{tags}}</span></summary>
+          <label>标签<input v-model="tags" placeholder="用逗号分隔" :disabled="pending"></label>
+        </details>
+        <button class="primary" :disabled="pending||!draft.trim()">{{pending?'正在保存…':'保存记录'}}</button>
+      </form>
+      <section v-else class="form-panel quick-note">
+        <h2>记一条</h2>
+        <div class="quick-links">
+          <button class="primary" :disabled="pending" @click="switchRecord()">新建记录</button>
+          <button @click="emit('select-view','records')">返回记录编辑</button>
+        </div>
+      </section>
+      <div class="quick-links">
+        <button @click="emit('select-view','records')">查个人记录</button>
+        <button @click="reviewPreset='week';emit('select-view','reviews')">回顾本周</button>
+      </div>
+    </Today>
     <template v-else-if="view==='records'">
       <div v-if="archivedRecord" class="toolbar" role="status">
         <span>已归档，可在归档中恢复。</span><button :disabled="pending" @click="undoArchive">撤销</button>
       </div>
-      <form class="toolbar" @submit.prevent="searchRecords">
+      <form v-if="recordPage.total||query||archived" class="toolbar" @submit.prevent="searchRecords">
         <input v-model="query" aria-label="搜索个人记录" placeholder="搜索个人记录" maxlength="200">
         <label class="check"><input v-model="archived" type="checkbox" @change="action(() => load(1),'')"> 已归档</label>
         <button>搜索</button>
       </form>
+      <button v-if="recordLoaded&&!recordPage.total&&!query&&!archived" class="link" @click="archived=true;action(()=>load(1),'')">查看已归档记录</button>
+      <div v-if="recordRefreshFailed" class="toolbar" role="status">
+        <span>记录已保存。列表暂未更新。</span><button @click="action(()=>load(recordRefreshPage),'')">刷新列表</button>
+      </div>
       <div class="personal-grid">
         <form class="form-panel" @submit.prevent="save">
           <h2 ref="recordHeading" tabindex="-1" v-arrive="selected?.id">{{selected ? '查看与修订' : '新建记录'}}</h2>
@@ -380,6 +441,7 @@ watch(() => props.view, view => {
           <div v-if="selected">
             <div v-for="project in selected.projects" :key="project.workspace_id" class="toolbar">
               {{workspaces.find(item=>item.workspace_id===project.workspace_id)?.name || project.workspace_id}}
+              <a :href="routeHash('document',{workspace:project.workspace_id})">查看项目证据</a>
               <button type="button" @click="mutate('unlink',project.workspace_id)">解除关联</button>
             </div>
             <div v-if="workspaces.length" class="toolbar">
@@ -396,7 +458,7 @@ watch(() => props.view, view => {
             :total="recordPage.total" :pages="recordPage.pages" :busy="recordLoading" label="个人记录"
             @change="action(() => load($event),'')" @size="action(() => load(1,$event),'')"/>
           <p v-if="recordLoading&&!recordPage.items.length" class="motion-pending" role="status">正在读取记录…</p>
-          <p v-else-if="recordLoaded&&!recordPage.items.length" class="muted" role="status">没有匹配的记录</p>
+          <p v-else-if="recordLoaded&&!recordPage.items.length" class="muted" role="status">{{appliedQuery?'没有匹配的记录':archived?'没有已归档的记录':'还没有记录'}}</p>
           <ul v-else class="personal-list">
             <li v-for="item in recordPage.items" :key="item.id">
               <button @click="open(item)" :aria-pressed="selected?.id===item.id">
@@ -418,24 +480,44 @@ watch(() => props.view, view => {
         <div v-if="reviewPreset==='custom'" class="toolbar">
           <label>开始日期<input v-model="start" type="date" :disabled="pending" required></label>
           <label>结束日期（不含）<input v-model="end" type="date" :disabled="pending" required></label>
-          <label>时区<input v-model="timezone" :disabled="pending" required></label>
+          <details><summary>时区 · {{timezone}}</summary><label>时区<input v-model="timezone" :disabled="pending" required></label></details>
         </div>
         <button v-if="reviewPreset==='custom'" class="primary" :disabled="pending">{{pending?'正在收集…':'查看回顾'}}</button>
-        <p v-else-if="pending" class="motion-pending" role="status">正在准备回顾…</p>
+        <button v-else type="button" :disabled="pending" @click="choosePeriod(reviewPreset)">{{pending?'正在准备回顾…':'刷新回顾'}}</button>
       </form>
-      <div v-if="coverage" class="form-panel">
-        <h2>回顾草稿</h2>
-        <p v-if="coverage==='partial'">当前仅显示部分素材，可缩小日期范围。</p>
-        <p v-if="!materials.length" class="muted">此日期范围没有记录</p>
+      <div v-if="canSaveReview&&coverage&&start&&end" class="toolbar muted">
+        <span>{{start}} 至 {{new Date(Date.parse(end)-86400000).toISOString().slice(0,10)}} · {{materials.length}} 条记录</span>
+      </div>
+      <section v-if="canSaveReview&&followUps&&(followUps.open.length||followUps.done.length)" class="form-panel">
+        <h2>跟进进展</h2>
+        <p v-if="followUps.coverage==='partial'" class="muted">这里只显示每组的前 20 条事项。</p>
+        <div v-for="group in [{label:'还没收尾',items:followUps.open},{label:'这段时间已完成',items:followUps.done}]" :key="group.label" v-show="group.items.length">
+          <h3>{{group.label}}</h3>
+          <ul v-if="group.items.length">
+            <li v-for="item in group.items" :key="item.id">
+              <span>{{item.title}}</span>
+              <span v-if="item.due_at" class="muted"> · {{new Date(item.due_at).toLocaleString(undefined,{timeZone:timezone})}}</span>
+              <button v-if="item.source" class="link" @click="openTodoRecord(item.source.id)">打开来源记录</button>
+            </li>
+          </ul>
+          <p v-else class="muted">暂无事项</p>
+        </div>
+      </section>
+      <div v-if="canSaveReview&&coverage&&!materials.length" class="toolbar">
+        <span>{{reviewPreset==='week'?'本周还没有记录':'这段时间还没有记录'}}</span>
+        <button class="link" @click="switchRecord();emit('select-view','today')">记一条</button>
+      </div>
+      <details v-if="coverage&&materials.length" class="form-panel">
+        <summary>编辑回顾草稿</summary>
+        <p v-if="coverage==='partial'">已收集 {{materials.length}} 条记录，最早到 {{new Date(materials[materials.length-1].occurred_at).toLocaleString(undefined,{timeZone:timezone})}}。此回顾仅引用已收集的内容。</p>
         <form v-if="materials.length" @submit.prevent="saveReview">
           <label>摘要<textarea v-model="summary" rows="4" maxlength="16000" required></textarea></label>
           <button class="primary" :disabled="pending||!canSaveReview">保存回顾</button>
           <p v-if="!canSaveReview" class="muted">日期已变化，请先更新回顾素材。</p>
         </form>
-      </div>
+      </details>
       <section v-if="canSaveReview && materials.length" class="form-panel">
-        <h2>待提炼的记录</h2>
-        <p class="muted">展开来源，选择一条值得复用的记录，再编辑并提交为知识候选。</p>
+        <h2>这段时间的记录</h2>
         <ul class="review-sources">
           <li v-for="item in materials" :key="item.id">
             <details>
@@ -443,12 +525,16 @@ watch(() => props.view, view => {
               <p class="muted">{{new Date(item.occurred_at).toLocaleDateString(undefined,{timeZone:timezone})}} · 修订 {{item.revision}}</p>
               <p class="personal-text">{{item.content}}</p>
               <button :disabled="pending" @click="draftFromReviewRecord(item)">起草候选</button>
+              <button :disabled="pending" @click="createTodoFromRecord(item)">补建待办</button>
             </details>
           </li>
         </ul>
       </section>
-      <div class="form-panel">
-        <h2>已保存的回顾</h2>
+      <div v-if="reviewRefreshFailed" class="toolbar" role="status">
+        <span>回顾已保存。列表暂未更新。</span><button @click="action(loadReviews,'')">刷新列表</button>
+      </div>
+      <details v-if="reviewItems.length||savedReview" class="form-panel" :open="Boolean(savedReview)">
+        <summary>已保存的回顾</summary>
         <ul class="personal-list"><li v-for="item in reviewItems" :key="item.id"><button @click="openReview(item)">{{item.start.slice(0,10)}} 至 {{item.end.slice(0,10)}}</button></li></ul>
         <p v-if="!reviewItems.length" class="muted">暂无回顾</p>
         <template v-if="savedReview">
@@ -463,7 +549,7 @@ watch(() => props.view, view => {
           </ul>
           <button :disabled="savedReview.sources?.some(item=>item.changed)" @click="useReview(savedReview)">提炼知识</button>
         </template>
-      </div>
+      </details>
     </template>
     <template v-else>
       <form v-if="candidateSource" class="form-panel" @submit.prevent="createCandidate">
@@ -494,6 +580,11 @@ watch(() => props.view, view => {
 </template>
 
 <style scoped>
+.quick-note { max-width: none; }
+.quick-note details { margin: 10px 0 14px; }
+.quick-note summary { margin-bottom: 8px; overflow-wrap: anywhere; }
+.quick-note label { margin-bottom: 0; }
+.quick-links { display: flex; flex-wrap: wrap; gap: 8px; }
 .personal-grid { display:grid; grid-template-columns:minmax(200px, 1fr) minmax(360px, 2fr); gap:24px; align-items:start; }
 .personal-grid > form { grid-column:2; grid-row:1; }
 .record-results { grid-column:1; grid-row:1; min-width:0; }

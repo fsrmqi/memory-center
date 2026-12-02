@@ -95,14 +95,17 @@ class PersonalRecords:
                 fingerprint TEXT NOT NULL, result TEXT NOT NULL,
                 PRIMARY KEY(space,actor,request_key))''')
 
-    def create_todo(self, actor, title, due_at, source, idempotency_key):
+    def create_todo(self, actor, title, due_at, source, idempotency_key, record_content=None):
         require_personal(actor, write=True)
         title = title.strip()
         if not title or len(title) > 160:
             raise CatalogError('PERSONAL_INVALID', '待办标题须为 1 至 160 个字符')
         due = timestamp(due_at) if due_at else ''
         key = (SPACE, actor.id, idempotency_key)
-        fingerprint = _digest([title, due, source])
+        if record_content is not None and source:
+            raise CatalogError('PERSONAL_INVALID', '新增原话与引用已有记录只能选择一种')
+        fields = self._text(record_content, [], '') if record_content is not None else None
+        fingerprint = _digest([title, due, source] if fields is None else [title, due, source, fields])
         with self.db.connection(write=True) as db:
             if idempotency_key:
                 saved = db.execute('''SELECT fingerprint,result FROM personal_todo_requests
@@ -111,13 +114,19 @@ class PersonalRecords:
                     if saved[0] != fingerprint:
                         raise CatalogError('IDEMPOTENCY_CONFLICT', '幂等键已用于另一条待办')
                     return json.loads(saved[1])
-            if source:
+            created = timestamp(now())
+            record = None
+            if fields is not None:
+                record = self._insert_record(db, actor, fields, '', created)
+                source = {'id': record['id'], 'revision': record['revision']}
+            elif source:
                 record = self._record(db, source['id'])
                 if record['revision'] != source['revision']:
                     raise CatalogError('REVISION_CONFLICT', '来源记录已更新，请重新读取')
-            created = timestamp(now())
             todo = dict(id=identity('todo'), title=title, due_at=due, source=source,
                         state='open', revision=1, created_at=created, updated_at=created, completed_at='')
+            if record:
+                todo['source_excerpt'] = record['content'].strip()[:240]
             payload = json.dumps(todo, ensure_ascii=False)
             db.execute('INSERT INTO personal_todos VALUES(?,?,?,?,?)',
                        (todo['id'], SPACE, todo['state'], '0' + due if due else '1', payload))
@@ -125,7 +134,7 @@ class PersonalRecords:
                 db.execute('INSERT INTO personal_todo_requests VALUES(?,?,?,?,?)', (*key, fingerprint, payload))
         return todo
 
-    def list_todos(self, actor, state, cursor, limit):
+    def list_todos(self, actor, state, cursor, limit, include_source=False):
         require_personal(actor)
         with self.db.connection() as db:
             after = ('', '')
@@ -138,8 +147,43 @@ class PersonalRecords:
             rows = db.execute('''SELECT payload FROM personal_todos WHERE space=? AND state=?
                 AND (sort_due,id)>(?,?) ORDER BY sort_due,id LIMIT ?''',
                               (SPACE, state, *after, limit + 1)).fetchall()
-        items = [json.loads(row[0]) for row in rows[:limit]]
+            items = [json.loads(row[0]) for row in rows[:limit]]
+            if include_source:
+                sources = {item['source']['id'] for item in items if item['source']}
+                if sources:
+                    placeholders = ','.join('?' for _ in sources)
+                    records = db.execute(
+                        f'SELECT id,payload FROM personal_records WHERE space=? AND id IN ({placeholders})',
+                        (SPACE, *sources)).fetchall()
+                    by_id = {row[0]: json.loads(row[1]) for row in records}
+                    for item in items:
+                        record = by_id.get(item['source']['id']) if item['source'] else None
+                        if record:
+                            item['source_changed'] = record['revision'] != item['source']['revision']
+                            if 'source_excerpt' not in item:
+                                item['source_excerpt'] = record['content'].strip()[:240]
         return {'items': items, 'next_cursor': items[-1]['id'] if len(rows) > limit else ''}
+
+    def review_todos(self, actor, start, end, zone, limit):
+        require_personal(actor)
+        first, last = period(start, end, zone)
+        # Both engines store canonical UTC strings in the to-do payload.
+        created = "CAST(payload AS jsonb)->>'created_at'" if self.db.url else "json_extract(payload,'$.created_at')"
+        completed = "CAST(payload AS jsonb)->>'completed_at'" if self.db.url else "json_extract(payload,'$.completed_at')"
+        with self.db.connection() as db:
+            if self.db.url:
+                db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            open_rows = db.execute(f'''SELECT payload FROM personal_todos
+                WHERE space=? AND state='open' AND (sort_due<? OR ({created}>=? AND {created}<?))
+                ORDER BY sort_due,id LIMIT ?''', (SPACE, '0' + last, first, last, limit + 1)).fetchall()
+            done_rows = db.execute(f'''SELECT payload FROM personal_todos
+                WHERE space=? AND state='done' AND {completed}>=? AND {completed}<?
+                ORDER BY {completed} DESC,id LIMIT ?''', (SPACE, first, last, limit + 1)).fetchall()
+        return {
+            'open': [json.loads(row[0]) for row in open_rows[:limit]],
+            'done': [json.loads(row[0]) for row in done_rows[:limit]],
+            'coverage': 'partial' if max(len(open_rows), len(done_rows)) > limit else 'complete',
+        }
 
     def change_todo(self, actor, action, todo_id, revision, due_at):
         require_personal(actor, write=True)
@@ -185,6 +229,16 @@ class PersonalRecords:
             raise CatalogError('PERSONAL_INVALID', '正文、标签或来源超出限制')
         return dict(content=content, tags=normalized, source=source)
 
+    @staticmethod
+    def _insert_record(db, actor, fields, occurred, recorded):
+        result = dict(fields, id=identity('personal'), personal_space_id=SPACE, author=actor.id,
+                      occurred_at=occurred or recorded, recorded_at=recorded, updated_at=recorded,
+                      revision=1, state='active')
+        db.execute('INSERT INTO personal_records VALUES(?,?,?,?,?,?)',
+                   (result['id'], SPACE, result['occurred_at'], result['state'], fields['content'],
+                    json.dumps(result, ensure_ascii=False)))
+        return result
+
     def capture(self, actor, content, tags, source, occurred_at, idempotency_key):
         require_personal(actor, write=True)
         if len(idempotency_key) > 200:
@@ -201,15 +255,10 @@ class PersonalRecords:
                     if saved[0] != fingerprint:
                         raise CatalogError('IDEMPOTENCY_CONFLICT', '幂等键已用于另一条请求')
                     return json.loads(saved[1])
-            recorded = timestamp(now())
-            result = dict(fields, id=identity('personal'), personal_space_id=SPACE, author=actor.id,
-                          occurred_at=occurred or recorded, recorded_at=recorded, updated_at=recorded,
-                          revision=1, state='active')
-            payload = json.dumps(result, ensure_ascii=False)
-            db.execute('INSERT INTO personal_records VALUES(?,?,?,?,?,?)',
-                       (result['id'], SPACE, result['occurred_at'], result['state'], content, payload))
+            result = self._insert_record(db, actor, fields, occurred, timestamp(now()))
             if idempotency_key:
-                db.execute('INSERT INTO personal_requests VALUES(?,?,?,?,?)', (*key, fingerprint, payload))
+                db.execute('INSERT INTO personal_requests VALUES(?,?,?,?,?)',
+                           (*key, fingerprint, json.dumps(result, ensure_ascii=False)))
         return result
 
     def read(self, actor, record_id):

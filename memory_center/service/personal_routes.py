@@ -56,6 +56,8 @@ class TodoInput(Input):
     title: str = Field(default='', max_length=160)
     due_at: str = Field(default='', max_length=64)
     source: ReviewSource | None = None
+    record_content: str | None = Field(default=None, max_length=10000)
+    include_source: bool = False
     idempotency_key: str = Field(default='', max_length=200)
     state: Literal['open', 'done'] = 'open'
     cursor: str = Field(default='', max_length=100)
@@ -82,6 +84,7 @@ class ReviewInput(Input):
     summary: str = ''
     sources: list[ReviewMaterial] = Field(default_factory=list, max_length=100)
     project_task_ids: list[str] = Field(default_factory=list, max_length=20)
+    include_follow_ups: bool = False
 
 
 class CandidateInput(Input):
@@ -124,7 +127,10 @@ def reviews(service, actor, value):
         start, end = calendar_period(value.preset, value.timezone)
     match value.action:
         case 'collect':
-            return service.collect(actor, start, end, value.timezone, value.cursor, value.limit, value.project_task_ids)
+            result = service.collect(actor, start, end, value.timezone, value.cursor, value.limit, value.project_task_ids)
+            if value.include_follow_ups:
+                result['follow_ups'] = service.review_todos(actor, start, end, value.timezone, value.limit)
+            return result
         case 'save':
             return service.save_review(actor, value.start, value.end, value.timezone, value.summary,
                                        [item.model_dump() for item in value.sources])
@@ -151,9 +157,10 @@ def todos(service, actor, value):
     match value.action:
         case 'create':
             return service.create_todo(actor, value.title, value.due_at,
-                                       value.source.model_dump() if value.source else None, value.idempotency_key)
+                                       value.source.model_dump() if value.source else None, value.idempotency_key,
+                                       value.record_content)
         case 'list':
-            return service.list_todos(actor, value.state, value.cursor, value.limit)
+            return service.list_todos(actor, value.state, value.cursor, value.limit, value.include_source)
         case _:
             return service.change_todo(actor, value.action, value.todo_id, value.revision, value.due_at)
 
@@ -176,7 +183,7 @@ def register_personal(mcp):
 
     @mcp.tool()
     def assistant_todo(request: TodoInput) -> dict[str, Any]:
-        """创建、查询、完成或调整个人待办。截止时间须带时区偏移，可引用个人记录及其修订。"""
+        """管理个人待办。创建时可用 record_content 同时保存用户原话，或用 source 引用已有记录及修订。截止时间须带时区偏移。"""
         return todos(mcp.platform.personal, mcp.actor(), request)
 
 
