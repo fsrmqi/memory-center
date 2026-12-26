@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { WorldDrawerTarget } from './world/biomes/types'
+const WorldShell = defineAsyncComponent(() => import('./world/WorldShell.vue'))
 import Confirmation from './components/Confirmation.vue'
 import SubmittedTask from './components/SubmittedTask.vue'
 import { activities } from './activity'
@@ -12,7 +14,7 @@ import CallTraces from './components/CallTraces.vue'
 import Knowledge from './components/Knowledge.vue'
 import WikiSources from './components/WikiSources.vue'
 import Settings from './components/Settings.vue'
-import { token, api, action, failure, notice, type Workspace } from './api'
+import { token, api, action, failure, notice, undoAction, type Workspace } from './api'
 import './theme.css'
 import './style.css'
 import './motion.css'
@@ -26,7 +28,7 @@ const personalMenu=[
 ] as const
 type PersonalView = typeof personalMenu[number]['id']
 const navigation=[{id:'projects',label:'项目'},{id:'jobs',label:'后台任务'},{id:'traces',label:'调用监控'},{id:'document',label:'查知识'},{id:'wiki',label:'Wiki'},{id:'wiki-sources',label:'Wiki 目录'},{id:'memory',label:'长期记忆'},{id:'governance',label:'知识治理'},{id:'skills',label:'Skill 管理'},{id:'models',label:'模型设置'},{id:'credentials',label:'连接 Agent'}] as const
-if(!window.location.hash)window.history.replaceState(null,'','#/personal')
+if(!window.location.hash)window.history.replaceState(null,'','#/world')
 const initialRoute=readRoute(),routeRevision=ref(0)
 const personalViewParam=ref(initialRoute.params.get('view') || '')
 const section=ref<string>(initialRoute.section),workspaces=ref<Workspace[]>([]),selected=ref(initialRoute.params.get('workspace')||''),authenticated=ref(false),status=ref<any>(null),pending=ref(''),busy=ref(false)
@@ -39,11 +41,37 @@ const sectionLabel = computed(() => section.value === 'personal'
   : navigation.find(item => item.id === section.value)?.label || '管理中心')
 const activityOpen=ref(false)
 const connectionState=ref<'checking'|'ready'|'failed'>('checking')
+const knowledgeTabs = [
+  { id: 'wiki', label: 'Wiki' },
+  { id: 'memory', label: '长期记忆' },
+  { id: 'wiki-sources', label: '外部目录' },
+  { id: 'skills', label: 'Skill' },
+] as const
+const isKnowledgeHub = computed(() => ['wiki', 'memory', 'wiki-sources', 'skills'].includes(section.value))
 const groups=[
-  {label:'项目与证据',ids:['document','projects'],advanced:false},
-  {label:'资料与审核',ids:['wiki','memory','wiki-sources','governance','skills'],advanced:true},
-  {label:'设置与诊断',ids:['credentials','models','jobs','traces'],advanced:true},
+  {label:'系统与工具',ids:['credentials','models','jobs','traces','governance'],advanced:true},
 ]
+const systemToolsOpen = ref(groups[0].ids.includes(initialRoute.section))
+watch(section, next => {
+  if (groups[0].ids.includes(next)) systemToolsOpen.value = true
+})
+function selectAdvanced(id: string) {
+  navigate(id)
+  if (window.matchMedia('(max-width: 700px)').matches) systemToolsOpen.value = false
+}
+function handleGlobalShortcut(event: KeyboardEvent) {
+  if (!authenticated.value || section.value === 'world') return
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    navigate('document')
+  }
+}
+async function runUndo() {
+  const current = undoAction.value
+  if (!current) return
+  undoAction.value = null
+  await current.run()
+}
 const icons:Record<string,string>={traces:'M3 12h4l3-8 4 16 3-8h4',projects:'M3 7h7l2-3h9v16H3z',jobs:'M5 4h14v16H5z M8 8h8M8 12h8M8 16h5',document:'M5 3h10l4 4v14H5z M14 3v5h5M8 12h8M8 16h6',wiki:'M3 5q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 6v15',memory:'M12 3a9 9 0 1 0 9 9M12 7v5l4 2', 'wiki-sources':'M3 7h7l2-3h9v16H3z M7 12h10M7 16h6',governance:'M12 3l8 4v6q0 5-8 8q-8-3-8-8V7z M8 12l3 3l5-6',skills:'M13 2L4 14h7l-1 8l10-13h-7z',models:'M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6',credentials:'M8 3v6M16 3v6M5 9h14v3a7 7 0 0 1-14 0z M12 19v3'}
 async function refresh(){const collected:Workspace[]=[];let cursor='';do{const value=await api('/workspaces?limit=100'+(cursor?'&after='+cursor:''));collected.push(...value.items);cursor=value.next_cursor||''}while(cursor);workspaces.value=collected;const desired=readRoute().params.get('workspace');if(desired&&collected.some(w=>w.workspace_id===desired))selected.value=desired;else if(!collected.some(w=>w.workspace_id===selected.value))selected.value=collected[0]?.workspace_id||''}
 let acceptedHash=window.location.hash
@@ -53,10 +81,25 @@ function navigate(id:string){navigateTo(id,{workspace:selected.value})}
 function navigatePersonal(view:PersonalView) {
   navigateTo('personal', {workspace:selected.value, view})
 }
+function enterWorld() {
+  navigateTo('world', {workspace:selected.value})
+}
+function exitWorld(target?: WorldDrawerTarget) {
+  if (!target) {
+    navigateTo('personal', {workspace:selected.value, view:personalView.value})
+    return
+  }
+  const ws = target.workspace || selected.value
+  if (target.section === 'personal') {
+    navigateTo('personal', {workspace:ws, view:target.personalView || 'today'})
+  } else {
+    navigateTo(target.section, {workspace:ws})
+  }
+}
 watch(selected,id=>{rememberRoute({workspace:id});acceptedHash=window.location.hash})
 function rememberAccepted(){acceptedHash=window.location.hash}
-onMounted(()=>{window.addEventListener('hashchange',restoreRoute);window.addEventListener('mc:route-state',rememberAccepted)})
-onUnmounted(()=>{window.removeEventListener('hashchange',restoreRoute);window.removeEventListener('mc:route-state',rememberAccepted)})
+onMounted(()=>{window.addEventListener('hashchange',restoreRoute);window.addEventListener('mc:route-state',rememberAccepted);window.addEventListener('keydown',handleGlobalShortcut)})
+onUnmounted(()=>{window.removeEventListener('hashchange',restoreRoute);window.removeEventListener('mc:route-state',rememberAccepted);window.removeEventListener('keydown',handleGlobalShortcut)})
 async function login(){busy.value=true;token.value=pending.value;await action(async()=>{await refresh();authenticated.value=true;pending.value=''},'已连接管理服务');if(!authenticated.value)token.value='';busy.value=false}
 function logout(){activities.value=[];token.value='';pending.value='';authenticated.value=false;workspaces.value=[];notice.value='';failure.value=''}
 async function connect() {
@@ -86,6 +129,10 @@ details.nav-group { display: block; margin: 0; }
 details.nav-group > summary { cursor: pointer; }
 details.nav-group button { width: 100%; }
 .nav-items { display: grid; gap: 4px; }
+.sub-strip { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+.sub-strip button { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-secondary); font-size: 13px; cursor: pointer; }
+.sub-strip button.current { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.shortcut-hint { margin-left: auto; font-size: 11px; opacity: 0.65; font-family: ui-monospace, SFMono-Regular, monospace; }
 .group-current > summary { color: var(--accent); }
 .recent-activities { position: relative; margin: 0; }
 .recent-activities > summary { cursor: pointer; }
@@ -94,7 +141,7 @@ details.nav-group button { width: 100%; }
   max-height: 70vh; overflow: auto; padding: 0 12px; background: var(--surface);
   border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px var(--overlay-shadow);
 }
-.message { pointer-events: none; }
+.message { pointer-events: none; z-index: 60; }
 .message button { pointer-events: auto; }
 @media (max-width: 700px) {
   aside { position: relative; z-index: 9; }
@@ -109,23 +156,35 @@ details.nav-group button { width: 100%; }
   }
 }
 </style>
-<template><Confirmation/><div class="shell"><aside><div class="brand"><span class="logo">M</span>Memory Center</div><nav aria-label="主导航">
-  <div class="nav-group" role="group" aria-label="个人空间">
-    <div class="nav-label">个人空间</div>
-    <button v-for="item in personalMenu" :key="item.id"
-      :class="{current:section==='personal'&&personalView===item.id}"
-      :aria-current="section==='personal'&&personalView===item.id?'page':undefined"
-      :disabled="!authenticated" @click="navigatePersonal(item.id)">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon"/></svg>{{item.label}}
+<template><Confirmation/>
+<WorldShell v-if="section==='world'&&authenticated" :workspaces="workspaces" :selected="selected" :local-auth="status?.auth_mode==='local'" @exit2d="exitWorld" @select-workspace="chooseProject($event)" @refresh-workspaces="action(refresh,'')"/>
+<div v-else class="shell"><aside><div class="brand"><span class="logo">M</span>Memory Center</div><nav aria-label="主导航">
+  <div class="nav-group" role="group" aria-label="常用空间">
+    <button :class="{current:section==='personal'}" :aria-current="section==='personal'?'page':undefined" :disabled="!authenticated" @click="navigatePersonal(personalView)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 15l2 2 5-5"/></svg>今天
+    </button>
+    <button :class="{current:section==='document'}" :aria-current="section==='document'?'page':undefined" :disabled="!authenticated" @click="navigate('document')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.document"/></svg>查知识<span class="shortcut-hint">⌘K</span>
+    </button>
+    <button :class="{current:section==='projects'}" :aria-current="section==='projects'?'page':undefined" :disabled="!authenticated" @click="navigate('projects')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.projects"/></svg>项目
+    </button>
+    <button :class="{current:isKnowledgeHub}" :aria-current="isKnowledgeHub?'page':undefined" :disabled="!authenticated" @click="navigate('wiki')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.wiki"/></svg>知识库
+    </button>
+    <button :disabled="!authenticated" @click="enterWorld">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 4.5-9 4.5-9-4.5z M3 12l9 4.5 9-4.5 M3 16.5l9 4.5 9-4.5"/></svg>3D 群岛
     </button>
   </div>
   <component v-for="group in groups" :key="group.label" :is="group.advanced?'details':'div'" class="nav-group"
-    :class="{ 'group-current': group.advanced&&group.ids.includes(section) }">
+    :open="group.advanced ? systemToolsOpen : undefined"
+    :class="{ 'group-current': group.advanced&&group.ids.includes(section) }"
+    @toggle="group.advanced && (systemToolsOpen = ($event.target as HTMLDetailsElement).open)">
     <component :is="group.advanced?'summary':'div'" class="nav-label">{{group.label}}</component>
     <div class="nav-items">
     <button v-for="id in group.ids" :key="id"
       :class="{current:section===id}" :aria-current="section===id?'page':undefined"
-      @click="navigate(id);($event.currentTarget as HTMLElement).closest('details')?.removeAttribute('open')" :disabled="!authenticated">
+      @click="selectAdvanced(id)" :disabled="!authenticated">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[id]"/></svg>{{navigation.find(item=>item.id===id)?.label}}
     </button>
     </div>
@@ -142,7 +201,13 @@ details.nav-group button { width: 100%; }
       <SubmittedTask v-for="item in activities" :key="item.type+item.task.id" :task="item.task" :type="item.type"
         dismissible @dismiss="activities=activities.filter(entry=>entry!==item)"/>
     </div>
-  </details></div><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="selected" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
+  </details></div><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div v-if="section==='personal'" class="sub-strip" role="tablist" aria-label="个人空间视图">
+  <button v-for="item in personalMenu" :key="item.id" role="tab" :aria-selected="personalView===item.id" :class="{current:personalView===item.id}" @click="navigatePersonal(item.id)">{{item.label}}</button>
+</div>
+<div v-else-if="isKnowledgeHub" class="sub-strip" role="tablist" aria-label="知识库视图">
+  <button v-for="tab in knowledgeTabs" :key="tab.id" role="tab" :aria-selected="section===tab.id" :class="{current:section===tab.id}" @click="navigate(tab.id)">{{tab.label}}</button>
+</div>
+<div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="selected" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
 <Transition name="feedback">
   <div v-if="failure||notice" :class="['message',failure?'error':'success']">
     <span class="message-icon" aria-hidden="true">
@@ -152,6 +217,14 @@ details.nav-group button { width: 100%; }
       </svg>
     </span>
     <span :role="failure?'alert':'status'" v-arrive:replace="failure||notice">{{failure||notice}}</span>
-    <button @click="failure='';notice=''" aria-label="关闭消息">关闭</button>
+    <button v-if="!failure&&undoAction" @click="runUndo">{{undoAction.label}}</button>
+    <button @click="failure='';notice='';undoAction=null" aria-label="关闭消息">关闭</button>
   </div>
-</Transition></main></div></template>
+</Transition></main></div>
+<Transition name="feedback">
+  <div v-if="section==='world'&&authenticated&&(failure||notice)" :class="['message',failure?'error':'success']" style="position:fixed;bottom:78px;left:50%;transform:translateX(-50%);">
+    <span :role="failure?'alert':'status'">{{failure||notice}}</span>
+    <button v-if="!failure&&undoAction" @click="runUndo">{{undoAction.label}}</button>
+    <button @click="failure='';notice='';undoAction=null" aria-label="关闭消息">关闭</button>
+  </div>
+</Transition></template>

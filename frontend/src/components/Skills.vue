@@ -56,7 +56,12 @@ async function run(p: any) {
 }
 function sourcePaths() { return paths.value.split('\n').map(s => s.trim()).filter(Boolean) }
 function evidenceRefs() { return evidence.value.split('\n').map(s => s.trim()).filter(Boolean) }
+function normalizeSlug(raw: string) {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+}
 async function create() {
+  const cleanName = normalizeSlug(name.value)
+  if (cleanName && cleanName !== name.value) name.value = cleanName
   await run({ action: 'create', name: name.value, description: description.value, body: body.value, source_paths: sourcePaths() })
 }
 async function publish(item: any) {
@@ -86,15 +91,17 @@ onMounted(() => action(load, ''))
   <SkillDiscovery v-if="tab==='discovery'"/>
   <div v-if="tab!=='discovery'" class="toolbar"><input v-model="filter" placeholder="筛选候选及已发布 Skill" aria-label="筛选受管 Skill"></div>
   <form v-if="creating&&tab==='candidates'" class="form-panel skill-panel" @submit.prevent="create">
-    <label>名称<input v-model="name" pattern="[a-z0-9]+(?:-[a-z0-9]+)*" required placeholder="例如 project-review"></label>
-    <label>适用场景<input v-model="description" required></label>
-    <label>来源文件或目录（每行一个）<textarea v-model="paths" required placeholder="已登记项目、Wiki 或受管知识目录的路径"></textarea></label>
+    <label>名称<input v-model="name" @blur="name=normalizeSlug(name)||name" required placeholder="例如 project-review（自动格式化为小写短横线）"></label>
+    <label>适用场景<input v-model="description" required placeholder="什么时候用这个 Skill"></label>
+    <label>参考来源（每行一个路径）<textarea v-model="paths" required placeholder="项目文件、Wiki 或知识目录路径"></textarea></label>
+    <details><summary>辅助提取工具</summary>
     <div class="actions">
       <button type="button" :disabled="busy" @click="run({action:'analyze',source_paths:sourcePaths()})">分析来源</button>
       <button type="button" :disabled="busy" @click="run({action:'extract',source_paths:sourcePaths()})">提取资料</button>
     </div>
+    </details>
     <label>Skill 正文<textarea v-model="body" rows="10" required placeholder="操作方法、决策规则、验证步骤与适用边界"></textarea></label>
-    <button class="primary" :disabled="busy">生成候选预览</button>
+    <div class="actions"><button type="button" :disabled="busy" @click="creating=false">取消</button><button class="primary" :disabled="busy">生成候选预览</button></div>
   </form>
   <p v-if="draftUnavailable" role="status">浏览器无法保留 Skill 草稿，请先保存再离开。</p>
   <section v-show="tab==='candidates'" class="form-panel skill-panel">

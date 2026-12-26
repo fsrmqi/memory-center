@@ -80,7 +80,8 @@ onMounted(() => {
   action(async()=>{await load();const id=route.params.get('task');if(id){const task=taskType.value==='knowledge'?await api('/knowledge-tasks/'+encodeURIComponent(id)):(await api('/jobs?q='+encodeURIComponent(id)+'&page_size=10')).items.find((i:Item)=>i.id===id);if(task)await inspect(task);else throw new Error('任务记录已不存在，请查看任务列表')}},'')
   timer = setInterval(async () => {
     clock.value=Date.now()
-    try { if(!loading.value)await load() } catch { /* 轮询失败不打断页面 */ }
+    const hasActive = items.value.some(active)
+    try { if(!loading.value && hasActive) await load() } catch { /* 轮询失败不打断页面 */ }
   }, 3000)
 })
 onUnmounted(() => {sequence++;clearInterval(timer)})

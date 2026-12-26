@@ -94,10 +94,26 @@ onMounted(() => action(async () => {
   try{runtime.value=await api('/service/status')}catch{runtime.value=null}
 }, ''))
 
-async function save() { await action(async () => { await api('/models', 'PUT', settings.value) }, '模型已保存，已有项目需重新索引') }
-async function test() { busy.value = true; await action(async () => { await api('/models/test', 'POST', settings.value) }, '模型连接与向量维度验证通过'); busy.value = false }
-async function saveChat(){await action(async()=>{await api('/chat-model','PUT',chat.value)},'普通模型已保存，无需重新索引')}
-async function testChat(){busy.value=true;await action(async()=>{await api('/chat-model/test','POST',chat.value)},'普通模型连接验证通过');busy.value=false}
+async function save() {
+  busy.value = true
+  await action(async () => {
+    if (settings.value.url.trim() && settings.value.model.trim()) {
+      await api('/models/test', 'POST', settings.value)
+    }
+    await api('/models', 'PUT', settings.value)
+  }, '模型验证通过并已保存')
+  busy.value = false
+}
+async function saveChat() {
+  busy.value = true
+  await action(async () => {
+    if (chat.value.url.trim() && chat.value.model.trim()) {
+      await api('/chat-model/test', 'POST', chat.value)
+    }
+    await api('/chat-model', 'PUT', chat.value)
+  }, '对话模型验证通过并已保存')
+  busy.value = false
+}
 async function saveJobs(){await action(async()=>{await api('/job-settings','PUT',jobSettings.value)},'并发设置已生效；已有任务继续执行')}
 async function issue() { await action(async () => { issued.value = await api('/credentials', 'POST', { name: name.value, workspace_ids: selected.value, writable: writable.value, personal: personal.value }); items.value = (await api('/credentials')).items }, '凭据已创建，请保存一次性令牌') }
 async function revoke(item: Item) { if(!await confirmAction(`使用“${item.name}”凭据的客户端将无法继续访问，重新连接需要创建新凭据。`,'撤销凭据',{title:'撤销这个连接凭据？',cancel:'保留凭据',destructive:true}))return; await action(async () => { await api('/credentials/' + item.id, 'DELETE'); items.value = (await api('/credentials')).items }, '凭据已撤销') }
@@ -128,8 +144,7 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
         <details><summary>高级参数</summary><label>向量维度<input type="number" v-model.number="settings.dimensions" min="1" max="4096"></label></details>
         <p class="muted">不填写模型时只启用关键词与代码事实检索。模型需预先安装；远程模型会接收待嵌入文本。密钥由服务环境变量 MEMORY_CENTER_MODEL_API_KEY 提供，不在页面保存。</p>
         <div class="actions">
-          <button type="button" @click="test" :disabled="busy">{{ busy ? '正在验证…' : '验证连接' }}</button>
-          <button class="primary">保存模型</button>
+          <button class="primary" :disabled="busy">{{ busy ? '正在验证并保存…' : '验证并保存' }}</button>
         </div>
       </form>
     </section>
@@ -139,23 +154,24 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
       <label>服务地址<input v-model="chat.url" placeholder="Ollama 根地址，或 OpenAI-compatible 的 /v1 地址"></label>
       <label>模型名称<input v-model="chat.model" placeholder="填写可用于对话的模型名称"></label>
       <details><summary>高级参数</summary><label>最大输出 Token<input type="number" v-model.number="chat.max_tokens" min="256" max="32768"></label></details>
-      <p class="muted">用于整理已保存的 Wiki 和记忆；结果先预览，再确认保存。远程模型会收到你选中的正文。密钥通过服务环境变量 MEMORY_CENTER_CHAT_API_KEY 提供。</p>
-      <div class="actions"><button type="button" @click="testChat" :disabled="busy">{{busy?'正在验证…':'验证普通模型'}}</button><button class="primary" :disabled="busy">保存普通模型</button></div>
+      <p class="muted">用于整理已保存的 Wiki 和记忆；结果先预览，再确认保存。</p>
+      <div class="actions"><button class="primary" :disabled="busy">{{busy?'正在验证并保存…':'验证并保存'}}</button></div>
     </form></section>
-    <details class="form-panel"><summary>检索排序设置</summary><form @submit.prevent="saveRerank"><label class="check"><input type="checkbox" v-model="rerank.enabled">启用重排</label><label>服务地址<input v-model="rerank.url" placeholder="提供 /rerank 的服务根地址"></label><label>重排模型<input v-model="rerank.model"></label><p class="muted">对已授权的召回候选重排；失败会注明降级并保留原排序。密钥由 MEMORY_CENTER_RERANK_API_KEY 提供。</p><button class="primary">保存重排配置</button></form></details>
+    <details class="form-panel"><summary>高级与运维设置（重排 / 并发 / 运行环境）</summary>
+    <details class="form-panel"><summary>检索排序设置</summary><form @submit.prevent="saveRerank"><label class="check"><input type="checkbox" v-model="rerank.enabled">启用重排</label><label>服务地址<input v-model="rerank.url" placeholder="提供 /rerank 的服务根地址"></label><label>重排模型<input v-model="rerank.model"></label><p class="muted">对已授权的召回候选重排；失败会注明降级并保留原排序。</p><button class="primary">保存重排配置</button></form></details>
     <details class="form-panel"><summary>后台任务性能设置</summary><form @submit.prevent="saveJobs">
       <label>同时索引的项目数<input type="number" v-model.number="jobSettings.max_projects" min="1" max="64"></label>
       <label>排队任务上限<input type="number" v-model.number="jobSettings.max_queued" min="0" max="100000"></label>
       <label>每项目解析进程数<input type="number" v-model.number="jobSettings.max_file_workers" min="0" max="64"></label>
-      <p class="muted">默认按运行环境 CPU 自动选择项目并发，排队上限 0 表示不限。每项目解析进程数 0 表示按配置的并发项目数预留同一份 CPU 预算（项目进程本身占一个槽位），填正数作为每项目上限，实际分配仍受全局 CPU 预算约束。降低并发不终止现有任务，新任务按新配置调度。</p>
+      <p class="muted">系统默认按硬件 CPU 自动调度，通常无需修改。</p>
       <button class="primary">保存并发设置</button>
     </form></details>
     <details class="form-panel" v-if="runtime">
       <summary>运行环境详情</summary>
-      <p class="muted">版本 {{ runtime.version }}（{{ runtime.stage === 'stable' ? '正式版' : '开发测试版' }}）。同一数据目录同时只允许一个服务实例，重复启动会在就绪前被拒绝。</p>
+      <p class="muted">版本 {{ runtime.version }}（{{ runtime.stage === 'stable' ? '正式版' : '开发测试版' }}）。</p>
       <p class="muted">存储后端：{{ runtime.storage.backend === 'postgresql' ? 'PostgreSQL + pgvector' : 'SQLite 轻量模式' }}。{{ runtime.storage.note }}</p>
-      <p class="muted">索引软上限：文件 {{ runtime.index_limits.max_files || '不限' }} 个 / 累计 {{ runtime.index_limits.max_total_mib || '不限' }} MiB / 单文件 {{ runtime.index_limits.max_file_mib || '不限' }} MiB。{{ runtime.index_limits.allow_large_index ? '当前已允许超限索引。' : '默认不限制；显式配置上限后超限会失败，可设置 MEMORY_CENTER_ALLOW_LARGE_INDEX=1 后重新索引。' }}</p>
-      <p class="muted">索引内存上限 {{ runtime.index_limits.memory_limit_mib ? runtime.index_limits.memory_limit_mib + ' MiB' : '未设置' }}；索引超时 {{ runtime.index_limits.timeout_seconds ? runtime.index_limits.timeout_seconds + ' 秒' : '未设置' }}。</p>
+      <p class="muted">索引软上限：文件 {{ runtime.index_limits.max_files || '不限' }} 个 / 累计 {{ runtime.index_limits.max_total_mib || '不限' }} MiB / 单文件 {{ runtime.index_limits.max_file_mib || '不限' }} MiB。</p>
+    </details>
     </details>
   </template>
 

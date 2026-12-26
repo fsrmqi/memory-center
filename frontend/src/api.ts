@@ -2,6 +2,7 @@ import { ref } from 'vue'
 export const token = ref('')
 export const notice = ref('')
 export const failure = ref('')
+export const undoAction = ref<{ label: string; run: () => Promise<void> } | null>(null)
 let feedbackVersion = 0
 export type Item = { id: string; revision: number; title?: string; content?: string; status?: string; [key: string]: any }
 export type Workspace = { workspace_id: string; name: string; root: string; status: string; revision: number; index_status?: string; generation?: string; services: {service_id:string;name:string;path:string;type:string}[] }
@@ -15,15 +16,23 @@ export async function api(path: string, method = 'GET', body?: unknown) {
   if (!response.ok) throw new Error(value.error?.message || '请求失败，请重试')
   return value
 }
-export async function action(task: () => Promise<void>, message = '操作完成') {
+export async function action(
+  task: () => Promise<void>,
+  message = '操作完成',
+  undo?: { label?: string; run: () => Promise<void> }
+) {
   const version = message ? ++feedbackVersion : feedbackVersion
-  if (message) { failure.value = ''; notice.value = '' }
+  if (message) { failure.value = ''; notice.value = ''; undoAction.value = null }
   try {
     await task()
-    if (message && version === feedbackVersion) notice.value = message
+    if (message && version === feedbackVersion) {
+      notice.value = message
+      undoAction.value = undo ? { label: undo.label || '撤销', run: undo.run } : null
+    }
   } catch (error) {
     if (version === feedbackVersion) {
       notice.value = ''
+      undoAction.value = null
       failure.value = error instanceof Error ? error.message : '操作失败'
     }
   }
