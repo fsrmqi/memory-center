@@ -1,5 +1,20 @@
 # Changelog / 更新日志
 
+## 6.0.0b13 — 知识复用与工作交接 / Knowledge reuse and handoffs
+
+- 来源按原始事件归组。反馈反例、来源修订和发布文件变化会暂停知识复用，管理员可复核、撤回或指定替代知识。
+- 新增项目工具 `mc_project_handoff` 和桌面工作交接面板，支持接手、交回、历史及外部操作回执。现有凭据保留原工具授权。
+- Group evidence by reported event and check freshness before reuse. Review, withdraw or supersede published knowledge. Use project handoffs to claim work and reconcile operations without sharing private sessions.
+
+## 6.0.0b12 — 少做选择 / Fewer Decisions
+
+- 知识治理保留读取、简报、晋升、归档和结构分析。知识索引与知识库校验改到后台任务的「知识库维护」。
+- 成功的索引任务只保留「详情」。删除收进「更多操作」，只对失败、已取消和已中断的记录出现。
+- 查知识、Wiki 和长期记忆的查找都叫「查知识」。长期记忆为空时提示添加第一条内容；拒绝待确认事实前会先确认。
+- Knowledge governance keeps reading, briefs, promotion, archiving, and structure analysis. Index refresh and validation move to background-task maintenance.
+- Successful index jobs keep Details only. Delete sits under More actions for failed, cancelled, and interrupted records.
+- Search uses one label. An empty memory library asks for the first entry, and rejecting a pending fact asks first.
+
 ## 6.0.0b11 — 更可靠的日常操作 / More Reliable Daily Work
 
 - 待办草稿随页面切换恢复，完成后可撤销。写入与列表刷新分别反馈。

@@ -14,6 +14,7 @@ from memory_center.core.foundation.continuation import (
 from memory_center.platform.code_graph import query_code_graph, symbol_fresh
 from memory_center.platform.embeddings import Embedder
 from memory_center.platform.governance import ASSISTANT_TOOLS, Governance
+from memory_center.platform.handoff import Handoffs
 from memory_center.platform.jobs import Jobs
 from memory_center.platform.knowledge import Knowledge
 from memory_center.platform.knowledge_tasks import KnowledgeTasks
@@ -32,8 +33,11 @@ class Platform:
         self.wiki_sources = WikiSources(self.store, catalog)
         self.governance = Governance(self.store, catalog, self.wiki_sources, database.data_dir)
         self.access = Access(self.store, catalog)
+        self.handoffs = Handoffs(database, self.access)
         self.personal = PersonalRecords(database, self.access)
         self.personal_candidates = PersonalCandidates(self.personal, self.governance)
+        self.governance.check_publications = lambda result: self.personal_candidates.check_publications(
+            self.administrator(), result)
         self.retrieval = Retrieval(self.store, self.knowledge)
         self.jobs = Jobs(self.store, catalog, database.data_dir, database.url)
         self.knowledge_tasks = KnowledgeTasks(self)

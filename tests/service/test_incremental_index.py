@@ -32,7 +32,19 @@ def test_cold_warm_delta_and_delete(service, monkeypatch):
     monkeypatch.setattr(jobs, 'reindex_workspace', track)
     cold, first = build(platform, space)
     assert cold['incremental']['mode'] == 'full' and len(calls) == 1
-    snapshot = (first/'graph/graph.db').read_bytes()
+
+    def stable_snapshot():
+        import sqlite3
+        from contextlib import closing
+
+        # 两次都先写回已提交的 WAL 页，避免连接回收时的检查点被误判成旧代际被改写。
+        graph = first / 'graph/graph.db'
+        with closing(sqlite3.connect(graph.as_uri() + '?mode=rw', uri=True)) as connection:
+            busy, pages, flushed = connection.execute('PRAGMA wal_checkpoint(FULL)').fetchone()
+            assert not busy and pages == flushed
+            return graph.read_bytes()
+
+    snapshot = stable_snapshot()
     warm, second = build(platform, space)
     assert warm['incremental']['mode'] == 'unchanged' and len(calls) == 1
     assert (first/'graph/graph.db').stat().st_ino != (second/'graph/graph.db').stat().st_ino
@@ -50,7 +62,7 @@ def test_cold_warm_delta_and_delete(service, monkeypatch):
     assert deleted['incremental']['deleted_files'] == 1
     assert WorkspaceStore(fourth/'workspace.yaml').read_json_prefer_backend('java-symbol-index.json', []) == []
     assert not any(row['path'].endswith('Entry.java') for row in WorkspaceStore(fourth/'workspace.yaml').read_json_prefer_backend('index-coverage.json', {})['files'])
-    assert (first/'graph/graph.db').read_bytes() == snapshot
+    assert stable_snapshot() == snapshot
 
 
 def test_manifest_scope_and_config_invalidation():

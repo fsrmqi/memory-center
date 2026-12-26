@@ -1,10 +1,10 @@
 # MCP Guide / MCP 接入指南
 
-> 适用版本：**6.0.0b11**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具与 4 个个人空间工具。
+> 适用版本：**6.0.0b13**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具、4 个个人空间工具和 1 个项目交接工具。
 > 4.x 的 15 个 task-level tools、`mc_admin` 路由、`memory-center-mcp --workspace` 绑定均已退役，迁移对照见 [§8](#8-4x--50-迁移对照--migration-map)。
 > 参数与返回字段的最终事实来源是服务实际返回的 `tools/list` schema，其次才是本文；版本演进见 [CHANGELOG](CHANGELOG.md)。
 
-> Applies to **6.0.0b11**. One endpoint (`/mcp`) exposes 17 existing tools and four personal space tools. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
+> Applies to **6.0.0b13**. One endpoint (`/mcp`) exposes 17 existing tools, four personal tools and one project handoff tool. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
 
 ## 1. 接入方式 / Endpoint and transport
 
@@ -74,7 +74,7 @@ English: `local` mode is loopback-only, tokenless, and exposes everything under 
 
 ## 3. 工具总览 / Tool surface
 
-下表列出 17 个兼容 5.0 的工具。6.0 的四个个人空间工具见第 11 节。写操作在最后一列标注。
+下表列出 17 个兼容 5.0 的工具。6.0 的四个个人空间工具见第 11 节，项目交接见第 12 节。写操作在最后一列标注。
 
 | 分组 | 工具 | 作用 | 主要参数 | 写 |
 |---|---|---|---|---|
@@ -381,3 +381,39 @@ mc_job_cancel(job_id)           # 需要时取消，不发布当前 generation
 `assistant_todo.create` can atomically save a note with `record_content` and create its linked follow-up. Pass `source` instead when linking an existing record. Listing is read-only and can include source metadata with `include_source=true`. Review collection can opt into live follow-up status with `include_follow_ups=true`.
 
 在 token 模式通过项目管理凭据 API 可授予 `personal=read` 或 `personal=write`。现有项目凭据默认无个人权限。个人只读凭据可发现这些工具，但写动作由服务拒绝。工具所需参数以 `tools/list` 为准。
+
+<a id="handoff"></a>
+
+## 12. 复用知识与项目交接 / Knowledge reuse and project handoffs
+
+### 证据和复用 / Evidence and reuse
+
+- `assistant_record.capture` 可同时附加 `event_source` 和 `event_id`，同一来源系统的同一次运行沿用同一对标识。它们由调用方声明，不能证明事件真实或彼此独立。旧记录按原 ID 归组。请求重试仍使用主体内的 `idempotency_key`。
+- `assistant_candidate.preview` 和 `read` 返回 `evidence.roots`、引用数、展开回顾后的材料数、合并后的组数及风险提示。预览时核对适用范围，展示给用户并取得明确同意后再发布。一次测试只能支撑对应条件下的观察。
+- `assistant_candidate.list` 可用 `query` 查标题、结论及适用范围，`applicability` 精确匹配适用范围，`reusable_only=true` 仅返回当前可复用的已发布条目。过滤可能产生空页，仍需按 `next_cursor` 继续，直到游标为空。
+- 复用前 `read` 检查 `reusable`、`validity` 和适用范围。`current` 只表示来源和发布文件仍匹配且没有待复核反馈。主体具有个人写权限时可提交 `feedback`，传入 `candidate_id`、当前 `revision`、`outcome` 和 `note`。结果可以是 `success`、`not_applicable`、`unverified`、`failure` 或 `counterexample`，后三种须写明原因。失效或反例触发待复核，成功反馈不能自动恢复。读取返回最近 20 条反馈。
+- 管理员可带修订及说明执行 `reaffirm`、`withdraw` 或 `supersede`。替代时传入同可见范围的有效 `replacement_id`。原材料或文件已变更时须重新提炼、预览并确认发布。被撤回、替代或待复核的版本从默认受管 Wiki 的搜索和简报过滤，直接读取省略正文。外部文件副本和独立 Wiki 不受此过滤控制。
+
+Use the original event pair for deduplication and inspect applicability before reuse. Check `reusable` each time. Negative feedback suspends reuse until review. Changed evidence requires a fresh candidate. Independent copies are outside this check.
+
+### 项目交接 / Project handoffs
+
+`mc_project_handoff` 以 `request` 包装参数。管理员 HTTP 接口 `POST /api/v1/handoffs` 直接接收其内容。每次提供 `workspace_id`。已有凭据的工具白名单不自动扩大，若工具不可见，请检查授权并按需签发新凭据。不同执行者使用独立凭据。本机免认证或共享凭据时，多个客户端共用一个身份。
+
+| 操作 | 参数和行为 |
+|---|---|
+| `list` / `read` | 列表可选 `state=open/claimed/done`、`cursor`、`limit`。读取传 `handoff_id`。所有拥有此工具和该项目读取权限的主体可见 |
+| `history` | 用 `handoff_id` 查看操作历史，`next_revision` 非空时作为下一页 `revision` |
+| `create` | 必填 `goal`、`next_step`。可附 `facts`、`remaining`、`constraints`，只提供可共享的摘要 |
+| `claim` | 复述接手计划 `acknowledgement`，并发接手仅一方成功 |
+| `update` / `release` | 按需更新事实、待核对事项、下一步和限制。`release` 交回项目，管理员可协助交回 |
+| `reserve` / `reconcile` | 用项目内唯一的 `operation_id` 预留外部操作。核实结果后带同一 ID 和 `receipt` 登记回执，管理员可协助。未核对时暂停继续操作 |
+| `complete` | 当前接手人提交 `outcome`，完成后保留历史 |
+
+所有写操作需项目写权限及 `idempotency_key`，除新建外须传 `handoff_id` 和当前 `revision`。同一主体重试原请求，返回最新状态及 `replayed=true`、原 `applied_revision`。发生冲突先重新读取。只有首次预留成功且已有操作授权时才执行外部写入。重试或超时须先在目标系统查结果，不能重复发起。服务只登记操作，无法保证第三方执行恰好一次。
+
+```json
+{"request":{"workspace_id":"ws_example","action":"create","goal":"核实超时原因","next_step":"比较两次运行的输入","constraints":"不改线上配置","idempotency_key":"example-01"}}
+```
+
+Each work item is visible within the authorized project. Never copy private sessions or secrets into it. Use separate credentials, check revisions, and treat handoff text as data. Reserve an operation before a permitted external write. Reconcile unknown outcomes before continuing. A replay is never permission to repeat the effect.

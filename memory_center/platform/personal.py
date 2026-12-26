@@ -239,11 +239,15 @@ class PersonalRecords:
                     json.dumps(result, ensure_ascii=False)))
         return result
 
-    def capture(self, actor, content, tags, source, occurred_at, idempotency_key):
+    def capture(self, actor, content, tags, source, occurred_at, idempotency_key, event_source='', event_id=''):
         require_personal(actor, write=True)
         if len(idempotency_key) > 200:
             raise CatalogError('PERSONAL_INVALID', '幂等键超出限制')
         fields = self._text(content, tags, source)
+        if bool(event_id.strip()) != bool(event_source.strip()):
+            raise CatalogError('PERSONAL_INVALID', '原始事件需要同时指定来源系统和事件 ID')
+        if event_id.strip():
+            fields['origin'] = dict(source=event_source.strip(), id=event_id.strip())
         occurred = timestamp(occurred_at) if occurred_at else ''
         fingerprint = _digest([fields, occurred])
         key = (SPACE, actor.id, idempotency_key)

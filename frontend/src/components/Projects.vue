@@ -8,6 +8,7 @@ import { routeHash } from '../navigation'
 import Pagination from './Pagination.vue'
 import StorageUsage from './StorageUsage.vue'
 import ProjectSync from './ProjectSync.vue'
+import HandoffPanel from './HandoffPanel.vue'
 import { usePagination } from '../pagination'
 const props = defineProps<{ workspaces: Workspace[]; selected: string }>()
 const emit = defineEmits<{ refresh: []; select: [id:string] }>()
@@ -209,6 +210,7 @@ async function index(item:Workspace) {
       </details></td></tr></tbody></table></div>
   <Pagination v-if="projectPager.pages.value>1" :page="projectPager.page.value" :page-size="projectPager.pageSize.value" :total="projectPager.total.value" :pages="projectPager.pages.value" label="项目列表" @change="projectPager.page.value=$event" @size="projectPager.pageSize.value=$event;projectPager.reset()"/>
   <p v-if="!projectPager.total.value" class="empty">{{workspaces.length?'没有匹配的项目，请调整筛选条件。':'添加一个源码目录，即可准备项目查询。'}}</p>
+  <HandoffPanel v-if="workspaces.some(w=>w.workspace_id===selected&&w.status==='active')" :key="selected" :workspace="selected" :name="workspaces.find(w=>w.workspace_id===selected)!.name"/>
   <details v-if="selected&&workspaces.some(w=>w.workspace_id===selected)" class="project-details">
   <summary>项目详情和高级设置</summary>
   <ProjectSync v-if="selected&&workspaces.find(w=>w.workspace_id===selected)" :key="selected" :workspace="selected" @checked="loadFreshness"/>

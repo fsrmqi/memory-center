@@ -7,10 +7,11 @@ import { readDraft, removeDraft, storeDraft } from '../drafts'
 import { leaveGuards, readRoute, routeHash } from '../navigation'
 import Pagination from './Pagination.vue'
 import Today from './Today.vue'
+import CandidateStatus from './CandidateStatus.vue'
 
 type RecordItem = {id:string; content:string; revision:number; occurred_at:string; state:string; tags:string[]; projects?:{workspace_id:string; status:string}[]}
 type RecordPage = {items:RecordItem[]; page:number; page_size:number; pages:number; total:number}
-type Candidate = {id:string; title:string; state:string; revision:number; content:string; applicability:string;sources?:{id:string;kind:string;revision:number}[]}
+type Candidate = {validity:string;reusable:boolean;evidence:{root_count:number;changed:boolean;warnings:string[]};id:string; title:string; state:string; revision:number; content:string; applicability:string;sources?:{id:string;kind:string;revision:number}[]}
 type Review = {id:string; start:string; end:string; revision?:number; summary?:string; sources?:{id:string; revision:number; kind:string; changed?:boolean}[]}
 type ReviewTodo = {id:string; title:string; due_at:string; source:{id:string}|null}
 type FollowUps = {open:ReviewTodo[]; done:ReviewTodo[]; coverage:'partial'|'complete'}
@@ -18,7 +19,7 @@ type FollowUps = {open:ReviewTodo[]; done:ReviewTodo[]; coverage:'partial'|'comp
 type PersonalView = 'today'|'records'|'reviews'|'candidates'
 const props = defineProps<{workspaces:Workspace[]; view:PersonalView}>()
 const emit = defineEmits<{ 'select-view': [view:PersonalView] }>()
-const headings = {today:'今天',records:'个人记录',reviews:'日周回顾',candidates:'待审核知识'}
+const headings = {today:'今天',records:'个人记录',reviews:'日周回顾',candidates:'知识审核与复用'}
 const todoSource = ref<RecordItem>()
 const recordPage = ref<RecordPage>({items:[], page:1, page_size:10, pages:1, total:0})
 const recordLoading = ref(false)
@@ -312,7 +313,20 @@ function saveReview() {
 function openReview(item:Review) {
   return action(async () => { savedReview.value = await post('reviews', {action:'read',review_id:item.id}) }, '')
 }
-async function loadCandidates() { candidateItems.value = (await post('candidates', {action:'list'})).items }
+const candidateCursor = ref('')
+const candidateQuery = ref('')
+const onlyReusable = ref(false)
+let appliedCandidates = {query:'',reusable_only:false}
+let candidateRequest = 0
+async function loadCandidates(append=false) {
+  const request = ++candidateRequest
+  const filters = append?appliedCandidates:{query:candidateQuery.value.trim(),reusable_only:onlyReusable.value}
+  const page = await post('candidates', {action:'list',...filters,cursor:append?candidateCursor.value:''})
+  if(request!==candidateRequest)return
+  appliedCandidates=filters
+  candidateItems.value = append?[...candidateItems.value,...page.items]:page.items
+  candidateCursor.value = page.next_cursor
+}
 function useRecord(item:RecordItem) {
   candidateSource.value = {id:item.id,revision:item.revision,kind:'record'}
   conclusion.value = item.content
@@ -352,15 +366,23 @@ function createCandidate() {
     title.value = ''
     conclusion.value = ''
     applicability.value = ''
+    candidateQuery.value=''
+    onlyReusable.value=false
     await loadCandidates()
   }, '候选已提交')
+}
+function updateCandidate(item:Candidate,entry:Partial<Candidate>){
+  Object.assign(item,entry)
+  if(appliedCandidates.reusable_only&&!item.reusable){
+    candidateItems.value=candidateItems.value.filter(row=>row.id!==item.id)
+  }
 }
 function decide(item:Candidate, kind:'publish'|'reject') {
   return action(async () => {
     const fields = {candidate_id:item.id,revision:item.revision}
     if (kind === 'publish') {
       const preview = await post('candidates', {action:'preview',...fields})
-      if (!await confirmAction(`将新增一篇知识，保留 ${item.sources?.length||0} 条来源。位置为 ${preview.publication_preview.path}，可见范围随该 Wiki 的设置。`,'发布到 Wiki',
+      if (!await confirmAction(`将新增一篇知识，${preview.evidence.citations} 条引用归并为 ${preview.evidence.root_count} 组原始材料。${preview.evidence.warnings.join(' ')}位置为 ${preview.publication_preview.path}，可见范围随该 Wiki 的设置。`,'发布到 Wiki',
         {title:'发布这条知识？',cancel:'返回审核'})) return
       await post('candidates', {action:'publish',...fields,confirmation_token:preview.confirmation_token})
     } else {
@@ -560,21 +582,32 @@ watch(() => props.view, view => {
         <label>适用范围<textarea v-model="applicability" maxlength="2000" required rows="2"></textarea></label>
         <button class="primary" :disabled="pending">提交候选</button>
       </form>
+      <form class="toolbar" @submit.prevent="action(()=>loadCandidates(),'')">
+        <input type="search" v-model="candidateQuery" maxlength="200" placeholder="搜索标题、结论或适用范围" aria-label="查找候选知识">
+        <label class="check"><input type="checkbox" v-model="onlyReusable">仅可复用</label>
+        <button :disabled="pending">查知识</button>
+      </form>
       <div v-for="item in candidateItems" :key="item.id" class="form-panel">
         <h2>{{item.title}}</h2>
         <p class="personal-text">{{item.content}}</p>
         <p class="muted">适用范围 · {{item.applicability}}</p>
+        <p v-if="item.state!=='rejected'" class="muted">{{item.sources?.length}} 条引用 · {{item.evidence.root_count}} 组原始材料，独立性需核实</p>
+        <p v-for="warning in item.evidence.warnings" :key="warning">{{warning}}</p>
         <details v-if="item.sources?.length">
           <summary>查看 {{item.sources.length}} 条来源</summary>
           <ul><li v-for="source in item.sources" :key="source.id">{{source.id}} · 修订 {{source.revision}}</li></ul>
         </details>
         <div v-if="item.state==='pending'" class="toolbar">
-          <button class="primary" :disabled="pending" @click="decide(item,'publish')">预览发布</button>
+          <button class="primary" :disabled="pending||item.evidence.changed" @click="decide(item,'publish')">预览发布</button>
           <button :disabled="pending" @click="decide(item,'reject')">拒绝</button>
         </div>
-        <p v-else>{{item.state==='published'?'已晋升':'已拒绝'}}</p>
+        <CandidateStatus v-else-if="item.state==='published'" :item="item"
+          :alternatives="candidateItems.filter(other=>other.id!==item.id&&other.reusable)"
+          @updated="entry=>updateCandidate(item,entry)"/>
+        <p v-else>已拒绝</p>
       </div>
-      <p v-if="!candidateSource&&!candidateItems.length" class="muted">暂无候选。可从一条个人记录提炼知识。</p>
+      <button v-if="candidateCursor" @click="action(()=>loadCandidates(true),'')">加载更多知识</button>
+      <p v-if="!candidateSource&&!candidateItems.length" class="muted">没有匹配的知识。可调整筛选，或从一条个人记录提炼。</p>
     </template>
   </section>
 </template>

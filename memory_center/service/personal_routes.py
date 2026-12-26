@@ -6,11 +6,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.personal import calendar_period, require_personal
+from memory_center.platform.personal_evidence import feedback
 from memory_center.service.admin import require_admin
 
 RecordAction = Literal['capture', 'search', 'read', 'update', 'archive', 'restore', 'link', 'unlink']
 ReviewAction = Literal['collect', 'save', 'read', 'list']
-CandidateAction = Literal['create', 'list', 'read', 'reject', 'preview', 'publish']
+CandidateAction = Literal['create', 'list', 'read', 'reject', 'preview', 'publish',
+                          'feedback', 'withdraw', 'supersede', 'reaffirm']
 
 
 class Input(BaseModel):
@@ -24,6 +26,8 @@ class RecordInput(Input):
     content: str | None = None
     tags: list[str] | None = None
     source: str | None = None
+    event_source: str = Field(default='', max_length=160)
+    event_id: str = Field(default='', max_length=200)
     occurred_at: str = ''
     idempotency_key: str = ''
     start: str = ''
@@ -90,6 +94,11 @@ class ReviewInput(Input):
 class CandidateInput(Input):
     action: CandidateAction
     candidate_id: str = ''
+    query: str = Field(default='', max_length=200)
+    reusable_only: bool = False
+    outcome: Literal['', 'success', 'failure', 'counterexample', 'not_applicable', 'unverified'] = ''
+    note: str = Field(default='', max_length=2000)
+    replacement_id: str = Field(default='', max_length=100)
     revision: int = 0
     title: str = ''
     content: str = ''
@@ -105,7 +114,7 @@ def records(platform, actor, value):
     match value.action:
         case 'capture':
             return service.capture(actor, value.content or '', value.tags or [], value.source or '',
-                                   value.occurred_at, value.idempotency_key)
+                                   value.occurred_at, value.idempotency_key, value.event_source, value.event_id)
         case 'read':
             return service.read(actor, value.record_id)
         case 'search':
@@ -148,7 +157,10 @@ def candidates(service, actor, value):
         case 'read':
             return service.read(actor, value.candidate_id)
         case 'list':
-            return service.list(actor, value.cursor, value.limit)
+            return service.list(actor, value.cursor, value.limit, query=value.query,
+                                reusable_only=value.reusable_only, applicability=value.applicability)
+        case 'feedback' | 'withdraw' | 'supersede' | 'reaffirm':
+            return feedback(service, actor, value)
         case _:
             return service.decide(actor, value.action, value.candidate_id, value.revision, value.confirmation_token)
 
@@ -178,7 +190,7 @@ def register_personal(mcp):
 
     @mcp.tool()
     def assistant_candidate(request: CandidateInput) -> dict[str, Any]:
-        """从个人记录生成待审候选；管理员预览并确认后写入长期知识区。"""
+        """从个人记录提炼知识。预览后由管理员确认发布。list 可按 query、applicability、reusable_only 查找，复用前 read 核对状态与适用范围，feedback 记录结果。"""
         return candidates(mcp.platform.personal_candidates, mcp.actor(), request)
 
     @mcp.tool()

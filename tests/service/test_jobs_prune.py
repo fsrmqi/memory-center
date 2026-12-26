@@ -32,6 +32,8 @@ def test_remove_terminal_job_deletes_record(service):
 
 def test_remove_active_job_rejected(service):
     client, admin, platform, spaces = service
+    # 在服务事件循环中停下调度，避免模拟的 queued 记录在两次删除断言之间被消费。
+    client.portal.call(setattr, platform.jobs, 'stopping', True)
     a = spaces[0]['workspace_id']
     for status in ['queued', 'running']:
         job = platform.store.create('job', {'workspace_id': a, 'owner': 'admin', 'status': status, 'progress': 0})
@@ -42,6 +44,7 @@ def test_remove_active_job_rejected(service):
         assert platform.store.get('job', job['id'])['status'] == status
         rejected = client.delete('/api/v1/jobs/' + job['id'], headers=admin)
         assert rejected.status_code == 422 and rejected.json()['error']['code'] == 'JOB_STATE'
+        assert platform.store.get('job', job['id'])['status'] == status
 
 
 def test_remove_active_generation_rejected(service):

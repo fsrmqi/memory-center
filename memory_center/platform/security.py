@@ -8,7 +8,7 @@ from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.personal import PERSONAL_TOOLS
 from memory_center.platform.store import identity, now
 
-READ_TOOLS = {'mc_service_status', 'mc_workspaces', 'mc_lookup', 'mc_analyze', 'mc_ref', 'mc_resume', 'mc_job_status'}
+READ_TOOLS = {'mc_service_status', 'mc_workspaces', 'mc_lookup', 'mc_analyze', 'mc_ref', 'mc_resume', 'mc_job_status', 'mc_project_handoff'}
 WRITE_TOOLS = READ_TOOLS | {'mc_start', 'mc_close', 'mc_memory_write', 'mc_wiki_write', 'mc_index', 'mc_job_cancel'}
 
 

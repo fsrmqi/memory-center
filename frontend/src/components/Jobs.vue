@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {vArrive} from '../motion'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, action, states, type Item } from '../api'
+import { api, action, failure, notice, states, type Item } from '../api'
 import Pagination from './Pagination.vue'
 import {readDraft,storeDraft,removeDraft} from '../drafts'
 import {confirmAction} from '../confirmation'
@@ -14,6 +14,7 @@ const taskType=ref(route.params.get('type')==='knowledge'?'knowledge':'index'),d
 const fixes:Record<string,string>={manual_retry:'处理原因后手动重试',check_model:'检查模型连接与配置',inspect_storage:'检查图数据库及磁盘',inspect_resources:'检查目录权限和可用内存'}
 const previewPage=ref(1),previewPages=computed(()=>Math.max(1,Math.ceil((detail.value?.preview_ids?.length||0)/10))),visiblePreviews=computed(()=>(detail.value?.preview_ids||[]).slice((previewPage.value-1)*10,previewPage.value*10))
 const clock=ref(Date.now()),pending=ref(new Set<string>())
+const maintenanceBusy=ref(''),maintenanceNote=ref('')
 const active=(item:any)=>['queued','running'].includes(item.status)
 function timestamp(value:string){const date=new Date(value);return value&&Number.isFinite(date.getTime())?date.toLocaleString('zh-CN',{hour12:false}):'—'}
 function duration(item:any){if(!item.started_at)return '未开始';const start=Date.parse(item.started_at),end=item.finished_at?Date.parse(item.finished_at):active(item)?clock.value:NaN;if(!Number.isFinite(start)||!Number.isFinite(end))return '结束时间未记录';const seconds=Math.max(0,Math.floor((end-start)/1000));return `${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds%3600/60)} 分 ${seconds%60} 秒`}
@@ -55,6 +56,25 @@ async function remove(item: Item) {
 function prune() {
   emit('storage')
 }
+async function maintain(kind:'initialize'|'validate') {
+  if(maintenanceBusy.value)return
+  maintenanceBusy.value=kind
+  maintenanceNote.value=''
+  failure.value=''
+  notice.value=''
+  const tool=kind==='validate'?'assistant_admin':'assistant_knowledge'
+  try{
+    const result=await api('/governance/'+tool,'POST',{parameters:{action:kind}})
+    if(kind==='validate'){
+      const issues=(result.broken_count||0)+(result.frontmatter_issue_count||0)+(result.boundary_issue_count||0)+(result.governance_issue_count||0)
+      maintenanceNote.value=result.ok?'知识库校验通过。':`校验发现 ${issues} 个问题。页面内容没有改动。`
+    }else maintenanceNote.value='知识索引已更新。'
+    notice.value=maintenanceNote.value
+  }catch(error){
+    notice.value=''
+    failure.value=error instanceof Error?error.message:'操作失败'
+  }finally{maintenanceBusy.value=''}
+}
 let timer: ReturnType<typeof setInterval>
 onMounted(() => {
   action(async()=>{await load();const id=route.params.get('task');if(id){const task=taskType.value==='knowledge'?await api('/knowledge-tasks/'+encodeURIComponent(id)):(await api('/jobs?q='+encodeURIComponent(id)+'&page_size=10')).items.find((i:Item)=>i.id===id);if(task)await inspect(task);else throw new Error('任务记录已不存在，请查看任务列表')}},'')
@@ -82,6 +102,15 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
       <button @click="prune">项目存储治理</button>
     </div>
   </div>
+  <details class="form-panel maintenance">
+    <summary>知识库维护</summary>
+    <p class="muted">更新受管 Wiki 的全文索引，或检查链接和文首信息。只在这里做，不改页面内容。</p>
+    <div class="actions">
+      <button :disabled="!!maintenanceBusy" @click="maintain('initialize')">{{maintenanceBusy==='initialize'?'正在更新知识索引…':'更新知识索引'}}</button>
+      <button :disabled="!!maintenanceBusy" @click="maintain('validate')">{{maintenanceBusy==='validate'?'正在校验知识库…':'校验知识库'}}</button>
+    </div>
+    <p v-if="maintenanceNote" role="status">{{maintenanceNote}}</p>
+  </details>
   <label>任务类型<select :value="taskType" @change="switchTaskType"><option value="index">项目索引</option><option value="knowledge">知识任务</option></select></label>
   <form v-if="items.length||appliedFilter||appliedStatus" class="toolbar" @submit.prevent="applyFilter"><input v-model="filter" aria-label="筛选任务" placeholder="搜索任务或项目 ID"><select v-model="status" aria-label="任务状态" @change="applyFilter"><option value="">全部状态</option><option v-for="s in ['queued','running','succeeded','failed','cancelled','interrupted']" :key="s" :value="s">{{states[s]}}</option></select><button>筛选</button></form>
   <div v-if="items.length" class="table-wrap">
@@ -99,7 +128,10 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
           <td class="actions"><button :aria-expanded="detail?.id===item.id" @click="inspect(item)">详情</button>
             <button v-if="['queued','running'].includes(item.status||'')" :disabled="pending.has(item.id)" @click="operation(item,'cancel')">取消</button>
             <button v-if="['failed','cancelled','interrupted'].includes(item.status||'')" :disabled="pending.has(item.id)" @click="operation(item,'retry')">重试</button>
-            <button v-if="taskType==='index'&&['failed','cancelled','interrupted','succeeded'].includes(item.status||'')" class="danger" :disabled="pending.has(item.id)" @click="remove(item)">删除</button>
+            <details v-if="taskType==='index'&&['failed','cancelled','interrupted'].includes(item.status||'')" class="row-more">
+              <summary>更多操作</summary>
+              <button class="danger" :disabled="pending.has(item.id)" @click="remove(item)">删除</button>
+            </details>
           </td>
         </tr>
       </tbody>
@@ -112,5 +144,5 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
 </template>
 
 <style scoped>
-.task-project small{display:block;margin-top:6px;color:var(--muted)}.actions button{white-space:nowrap;flex-shrink:0}td.actions{min-width:150px}.form-panel{max-width:none;width:100%;box-sizing:border-box}.task-time{min-width:225px;white-space:nowrap}.task-time small{display:block;line-height:1.8}.task-time strong{font-size:12px}.task-summary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;background:var(--surface-alt,var(--surface-alt));padding:12px 20px;border-radius:12px}.task-summary p{margin:6px 0}
+.task-project small{display:block;margin-top:6px;color:var(--muted)}.actions button{white-space:nowrap;flex-shrink:0}td.actions{min-width:150px}.row-more{display:inline-block}.row-more[open]{display:grid;gap:4px}.row-more summary{cursor:pointer}.maintenance{margin:0 0 18px}.form-panel{max-width:none;width:100%;box-sizing:border-box}.task-time{min-width:225px;white-space:nowrap}.task-time small{display:block;line-height:1.8}.task-time strong{font-size:12px}.task-summary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;background:var(--surface-alt,var(--surface-alt));padding:12px 20px;border-radius:12px}.task-summary p{margin:6px 0}
 </style>

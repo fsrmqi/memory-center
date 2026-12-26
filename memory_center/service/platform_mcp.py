@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse
 
 from memory_center import __version__
 from memory_center.core.foundation.catalog import CatalogError
-from memory_center.platform.call_traces import observe_mcp_call, observe_transport, current_trace, span
+from memory_center.platform.call_traces import current_trace, observe_mcp_call, observe_transport, span
 
 
 class ScopedMCP(FastMCP):
@@ -55,7 +55,8 @@ class ScopedMCP(FastMCP):
                 actor=self.actor()
                 record=current_trace.get()
                 if record:
-                    record['actor']=actor.id;record['caller']['actor']=actor.id
+                    record['actor'] = actor.id
+                    record['caller']['actor'] = actor.id
                     record['caller']['identity_assurance']='local_unverified' if self.service_config.auth_mode=='local' else 'anonymous' if actor.id=='anonymous' else 'credential'
                 if name not in actor.tools:
                     raise CatalogError('FORBIDDEN','工具不在当前凭据授权范围内')
@@ -78,6 +79,8 @@ def register_tools(mcp):
     from memory_center.service.personal_routes import register_personal
     register_governance(mcp)
     register_personal(mcp)
+    from memory_center.service.handoff_routes import register_handoff
+    register_handoff(mcp)
 
     def service():
         return mcp.platform

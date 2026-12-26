@@ -10,6 +10,7 @@ from pathlib import Path
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.assistant import core
 from memory_center.platform.personal import SPACE, require_personal
+from memory_center.platform.personal_evidence import assess, evidence
 from memory_center.platform.store import identity, now
 
 
@@ -24,6 +25,12 @@ class PersonalCandidates:
                 id TEXT PRIMARY KEY, space TEXT NOT NULL, created_at TEXT NOT NULL,
                 restricted_to TEXT NOT NULL, payload TEXT NOT NULL)''')
             db.execute('CREATE INDEX IF NOT EXISTS personal_candidate_timeline ON personal_candidates(space,created_at,id)')
+            db.execute("""CREATE TABLE IF NOT EXISTS personal_feedback(
+                candidate_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(candidate_id,revision))""")
+            self.path_sql = ("(payload::jsonb->'publication'->>'path')" if self.db.url
+                             else "json_extract(payload,'$.publication.path')")
+            db.execute(f'CREATE INDEX IF NOT EXISTS personal_candidate_path ON personal_candidates({self.path_sql})')
 
     @staticmethod
     def _load(db, actor, candidate_id):
@@ -82,11 +89,30 @@ class PersonalCandidates:
     def read(self, actor, candidate_id):
         require_personal(actor)
         with self.db.connection() as db:
-            return self._public(self._load(db, actor, candidate_id))
+            result = assess(self, db, actor, self._load(db, actor, candidate_id), detail=True)
+            rows = db.execute("""SELECT payload FROM personal_feedback WHERE candidate_id=?
+                ORDER BY revision DESC LIMIT 21""", (candidate_id,)).fetchall()
+            result['feedback'] = [json.loads(row[0]) for row in rows[:20]]
+            result['more_feedback'] = len(rows) > 20
+            return result
 
-    def list(self, actor, cursor, limit):
+    def list(self, actor, cursor, limit, *, query="", reusable_only=False, applicability=""):
         require_personal(actor)
         where, args = 'space=? AND restricted_to IN (?,?)', [SPACE, '', actor.id]
+
+        def field(name):
+            return f"(payload::jsonb->>'{name}')" if self.db.url else f"json_extract(payload,'$.{name}')"
+
+        if reusable_only:
+            where += f" AND {field('state')}='published'"
+        if applicability.strip():
+            where += f" AND {field('applicability')}=?"
+            args.append(applicability.strip())
+        if query.strip():
+            escaped = query.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            columns = ('title', 'content', 'applicability')
+            where += ' AND (' + ' OR '.join(f"LOWER({field(k)}) LIKE ? ESCAPE '!'" for k in columns) + ')'
+            args.extend(['%' + escaped + '%'] * len(columns))
         with self.db.connection() as db:
             if cursor:
                 item = self._load(db, actor, cursor)
@@ -94,8 +120,19 @@ class PersonalCandidates:
                 args.extend([item['created_at'], item['created_at'], cursor])
             rows = db.execute('SELECT payload FROM personal_candidates WHERE ' + where +
                               ' ORDER BY created_at DESC,id DESC LIMIT ?', (*args, limit + 1)).fetchall()
-        items = [self._public(json.loads(row[0])) for row in rows[:limit]]
-        return {'items': items, 'next_cursor': items[-1]['id'] if len(rows) > limit else ''}
+            items = []
+            for row in rows[:limit]:
+                candidate = json.loads(row[0])
+                try:
+                    item = assess(self, db, actor, candidate)
+                except CatalogError as exc:
+                    if exc.code not in {'RECORD_NOT_FOUND', 'WORKSPACE_NOT_FOUND', 'WORKSPACE_PAUSED', 'FORBIDDEN'}:
+                        raise
+                    continue
+                if not reusable_only or item['reusable']:
+                    items.append(item)
+        # A filtered page can be empty. Always advance by the last scanned row.
+        return {'items': items, 'next_cursor': candidate['id'] if len(rows) > limit else ''}
 
     def _promote(self, item, confirm=False):
         try:
@@ -112,8 +149,10 @@ class PersonalCandidates:
             raise CatalogError('FORBIDDEN', '知识确认及发布要求管理员身份')
         with self.governance.lock, self.db.connection(write=True) as db:
             item = self._load(db, actor, candidate_id)
-            if item['state'] == 'published' and action == 'publish' and revision in {item['revision'], item['revision'] - 1}:
-                return self._public(item)
+            published = item.get('published_revision', 2)
+            if (item['state'] == 'published' and action == 'publish'
+                    and revision in {item['revision'], published, published - 1}):
+                return assess(self, db, actor, item)
             if item['revision'] != revision or item['state'] != 'pending':
                 raise CatalogError('REVISION_CONFLICT', '候选已变更或完成审阅')
             if action == 'reject':
@@ -126,7 +165,8 @@ class PersonalCandidates:
                                        root_hash=hashlib.sha256(str(self.root.resolve()).encode()).hexdigest(),
                                        expires_at=int(time.time()) + 900, result=result)
                 self._update(db, item)
-                return dict(self._public(item), publication_preview=result, confirmation_token=token)
+                return dict(self._public(item), publication_preview=result, confirmation_token=token,
+                            evidence=evidence(self.personal, db, actor, item, detail=True))
             elif action == 'publish':
                 preview = item.get('preview', {})
                 if (preview.get('token_hash') != hashlib.sha256(token.encode()).hexdigest()
@@ -146,7 +186,52 @@ class PersonalCandidates:
                     if self._promote(item) != expected:
                         raise CatalogError('PREVIEW_EXPIRED', '发布目标或内容已改变，请重新预览')
                     receipt = self._promote(item, confirm=True)
-                item.update(state='published', revision=revision + 1, publication=receipt)
+                item.update(state='published', revision=revision + 1, published_revision=revision + 1, publication=receipt)
             item.pop('preview', None)
             self._update(db, item)
-            return self._public(item)
+            return assess(self, db, actor, item) if action == 'publish' else self._public(item)
+
+    def check_publications(self, actor, result):
+        """Overlay live status on managed Wiki results, including pre-upgrade publications."""
+        with self.db.connection() as db:
+            def usable(hit):
+                path = hit.get('path')
+                if not path:
+                    return True
+                row = db.execute(f"""SELECT payload FROM personal_candidates
+                    WHERE space=? AND {self.path_sql}=? ORDER BY created_at DESC LIMIT 1""",
+                                 (SPACE, path)).fetchone()
+                if not row:
+                    return True
+                candidate = json.loads(row[0])
+                try:
+                    state = assess(self, db, actor, candidate)
+                    if self.root.resolve() != self.governance.root.resolve():
+                        state.update(validity='needs_review', reusable=False)
+                except CatalogError:
+                    return False
+                hit['knowledge_status'] = {key: state[key] for key in ('id', 'revision', 'validity', 'reusable')}
+                return state['reusable']
+
+            if 'path' in result and not usable(result):
+                if 'knowledge_status' not in result:
+                    raise CatalogError('RECORD_NOT_FOUND', '来源不可访问')
+                result.update(content='', next_start_line=None, truncated=False,
+                              warning='该版本需复核、已撤回或被替代，已省略正文。请检查候选的当前状态。')
+            excluded = 0
+            for key in ('hits', 'doc_hits', 'dir_hits'):
+                if key in result:
+                    hits = result[key]
+                    result[key] = [hit for hit in hits if usable(hit)]
+                    removed = len(hits) - len(result[key])
+                    excluded += removed
+                    if removed:
+                        result['total_' + key] = len(result[key])
+            for group, hits in result.get('context', {}).items():
+                kept = [hit for hit in hits if usable(hit)]
+                result['context'][group] = kept
+                excluded += len(hits) - len(kept)
+            if 'context' in result:
+                result['source_count'] = sum(map(len, result['context'].values()))
+            if excluded:
+                result.update(excluded_unavailable=excluded, negative_claim_allowed=False)

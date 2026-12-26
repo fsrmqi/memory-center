@@ -1,6 +1,12 @@
 # Memory Center 当前系统架构 / Current System Architecture
 
-> **当前实现：6.0.0b11（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
+> **当前实现：6.0.0b13（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
+
+候选来源与项目交接 / Evidence and handoffs
+
+- `platform/personal_evidence.py` 在读取时按来源修订、事件标识及发布文件摘要判定复用状态，`personal_feedback` 按候选修订保留操作历史。受管 Wiki 的读取、搜索和简报通过发布路径索引检查状态。历史文档原件保留。
+- `platform/handoff.py` 使用 `project_handoffs` 保存当前状态，`handoff_receipts` 保存逐次快照与请求键，`handoff_operations` 保存项目内的外部操作标识与回执。三者共用一次平台写事务。交接内容由提交者显式提供，不迁移会话所有权。
+- Published knowledge is checked at read time. Project handoff state, revision history and operation reservations share one write transaction. External effects require reconciliation by the caller.
 
 项目空间统计由 `platform/storage_usage.py` 在只读数据库快照中聚合项目行载荷，再扫描 `workspaces/{workspace_id}` 内的普通文件，区分当前／其他索引代际和两类缓存。管理 API 使用同步端点，由 FastAPI 线程池处理文件扫描；管理页按项目选择或手动刷新请求，不随列表轮询反复扫描。共享数据库文件与物理页不作项目归属，口径见平台指南。
 
@@ -125,7 +131,7 @@ Memory Center 不要求中心化服务。默认形态是每个 workspace 自带�
 | 入口 | 命令 / 路径 | 代码位置 | 职责 |
 |---|---|---|---|
 | Service | `memory-center-service`（`memory-center` 同入口，`127.0.0.1:8765`） | `memory_center/service/main.py`、`app.py` | 进程生命周期、管理页 `/admin/`、统一 MCP `/mcp`、HTTP API |
-| 统一 MCP | `POST /mcp`（Streamable HTTP） | `memory_center/service/platform_mcp.py`、`governance_mcp.py`、`personal_routes.py` | 17 个兼容工具与 4 个个人空间工具，按凭据过滤并在调用时再授权 |
+| 统一 MCP | `POST /mcp`（Streamable HTTP） | `memory_center/service/platform_mcp.py`、`governance_mcp.py`、`personal_routes.py` | 17 个兼容工具、4 个个人空间工具和 `mc_project_handoff`，按凭据过滤并在调用时再授权 |
 | stdio 代理 | `memory-center-mcp` | `memory_center/service/proxy.py` | 无状态转发到 `MEMORY_CENTER_URL`，供只支持 stdio 的宿主使用 |
 | HTTP API | workspace / platform / governance 路由 | `memory_center/service/*_routes.py` | 管理 API 与 JSON 读模型；不托管 SPA 构建产物 |
 | 维护 | `memory-center-maintenance` | `memory_center/service/maintenance.py` | 备份、恢复、迁移 |

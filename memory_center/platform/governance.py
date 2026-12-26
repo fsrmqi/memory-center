@@ -75,6 +75,9 @@ class Governance:
                 raise CatalogError('GOVERNANCE_INVALID', '存在未知参数')
             try:
                 result = fn(**parameters)
+                if tool == 'assistant_knowledge' and parameters.get('action') in {'read', 'search', 'brief'}:
+                    if getattr(self, 'check_publications', None):
+                        self.check_publications(result)
                 if parameters.get('confirm') and tool == 'assistant_memory' and not indexing:
                     core.indexer.build_index(self.root)
                 self.store.audit('admin', tool + '.' + str(parameters.get('action', '')))
