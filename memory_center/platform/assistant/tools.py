@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from memory_center.platform.assistant import core, skill_catalog
+from memory_center.platform.assistant import core
 
 PROFILE_TOOLS = {
     "assistant": frozenset({"assistant_knowledge", "assistant_memory", "assistant_skill"}),
@@ -40,6 +40,22 @@ def create_server(
     # 否则每次启动都会产生 lifespan forward-reference 警告。
     Settings.model_rebuild()
 
+    mcp = FastMCP(f"Personal Assistant Wiki ({profile})")
+    for name, fn in build_actions(knowledge_root, allowed_source_roots, profile,
+                                  candidate_skill_root, published_skill_root).items():
+        mcp.add_tool(fn, name=name)
+    return mcp
+
+
+def build_actions(
+    knowledge_root: str,
+    allowed_source_roots: tuple[str, ...] = (),
+    profile: str = "full",
+    candidate_skill_root: str = "~/.agents/skill-candidates",
+    published_skill_root: str = "~/.agents/skills",
+):
+    """Bind ordinary Python operations once per request without an MCP transport."""
+    actions = {}
     root = Path(knowledge_root).expanduser()
     if not root.is_dir():
         raise RuntimeError(f"个人助手知识库不存在：{root}")
@@ -51,11 +67,10 @@ def create_server(
     published_dir = Path(published_skill_root).expanduser()
     enabled_tools = PROFILE_TOOLS[profile]
     watcher = {"mode": "query_incremental", "managed_by": "Memory Center"}
-    mcp = FastMCP(f"Personal Assistant Wiki ({profile})")
+
 
     if "assistant_knowledge" in enabled_tools:
 
-        @mcp.tool()
         def assistant_knowledge(
             action: str,
             query: str = "",
@@ -102,10 +117,10 @@ def create_server(
             if action == "status":
                 return {"watcher": core.indexer.watcher_status(root), "startup_watcher": watcher}
             raise core.WikiError("assistant_knowledge action 仅支持 search、read、brief、analyze、initialize 或 status")
+        actions["assistant_knowledge"] = assistant_knowledge
 
     if "assistant_memory" in enabled_tools:
 
-        @mcp.tool()
         def assistant_memory(
             action: str,
             title: str = "",
@@ -151,10 +166,10 @@ def create_server(
                     allowed_source_roots=allowed_roots,
                 )
             raise core.WikiError("assistant_memory action 仅支持 promote 或 archive")
+        actions["assistant_memory"] = assistant_memory
 
     if "assistant_skill" in enabled_tools:
 
-        @mcp.tool()
         def assistant_skill(
             action: str,
             source_paths: list[str] | None = None,
@@ -191,6 +206,7 @@ def create_server(
                 published: read/remove 时是否作用于已发布 Skill；默认 false 指候选目录
                 confirm: create 时二次确认，默认仅预检
             """
+            from memory_center.platform.assistant import skill_catalog
             if action == "analyze":
                 return skill_catalog.analyze_sources(root, source_paths or [], allowed_roots)
             if action == "extract":
@@ -209,10 +225,10 @@ def create_server(
             if action == "publish":
                 return skill_catalog.publish_candidate(candidates, published_dir, name, evidence_refs, confirm)
             raise core.WikiError("assistant_skill action 仅支持 analyze、extract、create、list、inspect、validate 或 publish")
+        actions["assistant_skill"] = assistant_skill
 
     if "assistant_admin" in enabled_tools:
 
-        @mcp.tool()
         def assistant_admin(action: str, scope: str = "business", force: bool = False) -> dict:
             """校验知识库契约、扫描编译垃圾或维护底层索引；扫描只报告，不删除。
 
@@ -229,4 +245,5 @@ def create_server(
                 return core.indexer.build_index(root, force=force)
             raise core.WikiError("assistant_admin action 仅支持 validate、scan 或 index")
 
-    return mcp
+        actions["assistant_admin"] = assistant_admin
+    return actions

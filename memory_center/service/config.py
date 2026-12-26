@@ -1,6 +1,7 @@
 """Explicit service configuration; never discovers a legacy workspace."""
 import ipaddress
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -14,8 +15,11 @@ class ServiceConfig:
     database_url: str = ""
     auth_mode: str = "local"
     container_local: bool = False
+    profile: str = field(default_factory=lambda: os.environ.get('MEMORY_CENTER_SERVICE_PROFILE', 'full'))
 
     def __post_init__(self):
+        if self.profile not in {'full', 'personal'}:
+            raise ValueError('MEMORY_CENTER_SERVICE_PROFILE 仅支持 full、personal')
         if not 1 <= self.port <= 65535:
             raise ValueError("端口必须介于 1 和 65535 之间")
         if not self.host:

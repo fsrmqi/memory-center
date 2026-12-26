@@ -1,5 +1,24 @@
 # Changelog / 更新日志
 
+## 6.0.0b16 — 知识与工作接续 / Knowledge and continuity
+
+- 个人模式新增 `assistant_knowledge`。两种模式共用知识草稿、预览、确认、复核和反馈。支持待办作为直接来源。已有候选 ID 和 Wiki 读取方式继续有效。
+- `assistant_record.context` 汇总标签下的记录、待办与相关知识。full 模式支持项目主题和进度保存。旧版只读恢复参数不变。详见[使用示例](MCP_GUIDE.md#continuity)。
+- Both profiles now share a knowledge lifecycle. Continue personal work by tag or project work by owner and topic. Saving progress requires write access and a current revision.
+
+## 6.0.0b15 — 本机多 Agent 共享 / Local agent sharing
+
+- **不兼容变更**　所有服务模式移除 `mc_project_handoff`、`POST /api/v1/handoffs` 和团队交接流程。原 `drain` 配置改为 `full` 或 `personal`。旧客户端应停止调用交接接口。
+- 升级前请备份并在旧服务中核对尚未登记回执的外部操作。旧表原样保留，不自动重放操作、转换成个人记录或创建新交接表。
+- 多个本机客户端通过同一服务读写个人记录、待办和回顾，见[示例](MCP_GUIDE.md#handoff)。
+- **Breaking change** All profiles retire the project handoff tool and HTTP route. Replace drain with full or personal. Back up and reconcile outstanding operations on the old release before upgrading. Historical rows remain untouched.
+
+## 6.0.0b14 — 个人后端与统一检索 / Personal backend and unified search
+
+- 支持待办独立作为回顾来源、跟进分页和跨来源搜索。旧凭据不自动增加搜索权限。
+- 可选 personal 模式只注册四个个人工具和服务状态，drain 模式用于存量交接收尾。默认 full 保持旧合同。
+- Review to-dos directly, page through follow-ups and search authorized sources. Select personal or drain explicitly. Existing deployments keep full mode.
+
 ## 6.0.0b13 — 知识复用与工作交接 / Knowledge reuse and handoffs
 
 - 来源按原始事件归组。反馈反例、来源修订和发布文件变化会暂停知识复用，管理员可复核、撤回或指定替代知识。

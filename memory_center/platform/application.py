@@ -14,7 +14,6 @@ from memory_center.core.foundation.continuation import (
 from memory_center.platform.code_graph import query_code_graph, symbol_fresh
 from memory_center.platform.embeddings import Embedder
 from memory_center.platform.governance import ASSISTANT_TOOLS, Governance
-from memory_center.platform.handoff import Handoffs
 from memory_center.platform.jobs import Jobs
 from memory_center.platform.knowledge import Knowledge
 from memory_center.platform.knowledge_tasks import KnowledgeTasks
@@ -26,14 +25,29 @@ from memory_center.platform.store import PlatformStore
 from memory_center.platform.wiki_sources import WikiSources
 
 
+def _check_personal_switch(database):
+    """Do not strand obligations or silently restart retired work after a rollback."""
+    with database.connection() as db:
+        def field(name):
+            return f"(payload::jsonb->>'{name}')" if database.url else f"json_extract(payload,'$.{name}')"
+        pending = db.execute(f"""SELECT 1 FROM records WHERE kind='knowledge_task'
+            AND {field('kind')}!='refresh' AND {field('status')} IN ('queued','running') LIMIT 1""").fetchone()
+        if pending:
+            raise RuntimeError('仍有批量整理任务，请先在 full 模式完成或取消')
+
+
 class Platform:
-    def __init__(self, database, catalog):
+    def __init__(self, database, catalog, *, profile='full'):
+        if profile == 'personal':
+            _check_personal_switch(database)
+        self.profile = profile
         self.store, self.catalog = PlatformStore(database), catalog
         self.knowledge = Knowledge(self.store, database.data_dir)
         self.wiki_sources = WikiSources(self.store, catalog)
         self.governance = Governance(self.store, catalog, self.wiki_sources, database.data_dir)
         self.access = Access(self.store, catalog)
-        self.handoffs = Handoffs(database, self.access)
+        self.governance.skills_enabled = profile != 'personal'
+        self.access.personal_only = profile == 'personal'
         self.personal = PersonalRecords(database, self.access)
         self.personal_candidates = PersonalCandidates(self.personal, self.governance)
         self.governance.check_publications = lambda result: self.personal_candidates.check_publications(
@@ -150,11 +164,13 @@ class Platform:
             must_read=[session_id],
         )
         boundary = content_boundary(
-            data=['session.intent', 'session.outcome'],
+            data=['session.intent', 'session.outcome', 'progress', 'next_step', 'topic', 'context'],
             instruction=['continuation.next_action'],
             metadata=['session.id', 'session.status', 'continuation'],
         )
-        return {**session, 'continuation': continuation, 'content_boundary': boundary}
+        from memory_center.platform.continuity import project_context
+        context = project_context(self, actor, workspace_id, session.get('topic', ''), session_id)
+        return {**session, 'continuation': continuation, 'content_boundary': boundary, 'context': context}
 
     def index_state(self, workspace_id):
         """索引可用性：fresh / stale / missing；不抛错，交给调用方决定下一步。"""

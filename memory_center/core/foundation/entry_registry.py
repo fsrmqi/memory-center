@@ -1,6 +1,6 @@
 """5.0 入口注册表 / 5.0 entry-point registry.
 
-当前服务包含 22 个 MCP 工具、``/mcp`` 传输端点、
+完整模式包含 22 个 MCP 工具、``/mcp`` 传输端点、
 ``/admin/`` 管理页、``/api/v1/*`` HTTP 路由与 5 个命令行启动器。
 
 本模块位于 ``core.foundation``（系统最低层），因此**只保存纯数据，不导入
@@ -79,11 +79,11 @@ MCP_TOOLS: tuple[EntryPoint, ...] = (
     _tool("mc_index"),
     _tool("mc_job_status"),
     _tool("mc_job_cancel"),
-    _tool("mc_project_handoff", "memory_center/service/handoff_routes.py"),
     _tool("assistant_admin", _GOVERNANCE_MCP, "只支持 validate / scan / index，不是 4.x mc_admin 的替代品"),
     _tool("assistant_knowledge", _GOVERNANCE_MCP),
     _tool("assistant_memory", _GOVERNANCE_MCP),
     _tool("assistant_skill", _GOVERNANCE_MCP),
+    _tool("assistant_search", "memory_center/service/personal_routes.py"),
     _tool("assistant_todo", "memory_center/service/personal_routes.py"),
     _tool("assistant_record", "memory_center/service/personal_routes.py"),
     _tool("assistant_review", "memory_center/service/personal_routes.py"),
@@ -131,10 +131,11 @@ HTTP_ENDPOINTS: tuple[EntryPoint, ...] = (
     _http("POST", "/api/v1/workspaces/{workspace_id}/analyze", _PLATFORM_ROUTES),
     _http("GET", "/api/v1/governance/skill-sources", _GOVERNANCE_ROUTES),
     _http("GET", "/api/v1/governance/discovered-skills", _GOVERNANCE_ROUTES),
-    _http("POST", "/api/v1/handoffs", "memory_center/service/handoff_routes.py"),
+    _http("POST", "/api/v1/personal/search", "memory_center/service/personal_routes.py"),
     _http("POST", "/api/v1/personal/todos", "memory_center/service/personal_routes.py"),
     _http("POST", "/api/v1/personal/records", "memory_center/service/personal_routes.py"),
     _http("POST", "/api/v1/personal/reviews", "memory_center/service/personal_routes.py"),
+    _http("POST", "/api/v1/personal/knowledge", "memory_center/service/personal_routes.py"),
     _http("POST", "/api/v1/personal/candidates", "memory_center/service/personal_routes.py"),
     _http("GET", "/api/v1/personal/export", "memory_center/service/personal_routes.py"),
 )

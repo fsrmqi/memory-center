@@ -36,6 +36,7 @@ def release_stage(version: str) -> str:
 
 
 class ServiceStatus(TypedDict):
+    profile: str
     schema_version: str
     version: str
     stage: str
@@ -104,13 +105,15 @@ def create_service_app(config: ServiceConfig, *, static_dir: Path | None = None)
 
     def status() -> ServiceStatus:
         return {
+            "profile": config.profile,
             "schema_version": "5.0",
             "version": __version__,
             "stage": release_stage(__version__),
             "ready": ready,
-            "capabilities": ["service_status", "workspace_catalog", "scoped_mcp", "background_index", "knowledge", "wiki", "memory", "knowledge_governance", "skill_management",
+            "capabilities": ["service_status", "workspace_catalog", "scoped_mcp", "background_index", "knowledge", "wiki", "memory", "personal_search",
                              "personal_records", "personal_reviews", "personal_candidates", "personal_todos",
-                             "knowledge_feedback", "project_handoffs"],
+                             "knowledge_feedback", *([] if config.profile == "personal" else
+                             ["knowledge_governance", "skill_management"])],
             "project_management": "ready",
             "auth_mode": config.auth_mode,
             "single_instance": True,
@@ -143,7 +146,7 @@ def create_service_app(config: ServiceConfig, *, static_dir: Path | None = None)
             app.state.workspace_catalog = WorkspaceCatalog(catalog)
             database = Database(config.data_dir, config.database_url)
             database.initialize()
-            platform = Platform(database, catalog)
+            platform = Platform(database, catalog, profile=config.profile)
             catalog.index_store = platform.store
             app.state.platform = mcp.platform = platform
             await platform.jobs.start()
@@ -167,13 +170,11 @@ def create_service_app(config: ServiceConfig, *, static_dir: Path | None = None)
     app.state.service_config = config
     register_catalog_errors(app)
     app.include_router(workspace_router())
-    app.include_router(platform_router())
+    app.include_router(platform_router(personal=config.profile == "personal"))
     from memory_center.service.personal_routes import personal_router
     app.include_router(personal_router())
-    from memory_center.service.handoff_routes import router as handoff_router
-    app.include_router(handoff_router)
     from memory_center.service.governance_routes import governance_router
-    app.include_router(governance_router())
+    app.include_router(governance_router(personal=config.profile == "personal"))
 
     @app.get("/health/live")
     def live():

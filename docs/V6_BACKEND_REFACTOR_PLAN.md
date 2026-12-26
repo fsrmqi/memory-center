@@ -1,8 +1,8 @@
 # Memory Center 6.0 后端精简与重构方案 / Backend simplification plan
 
-> **决策提案 · 待评审 · 未实施**　基线为 `test-6.0` 的 `bc45d89`，后端 6.0.0b13。仅讨论后端、MCP、HTTP、存储与运维。本文不改变线上合同，不授权删除数据，不涉及前端。本次为独立方案评审，不发版。
+> **6.0.0b16 实施进度**　按最新决定移除团队交接，以下涉及交接收尾的设计已被[本机共享](MCP_GUIDE.md#handoff)取代。已实现待办回顾、统一搜索、统一知识入口、按标签和项目主题接续、可选个人模式。批量治理和 Skill 在 full 下保留，尚未独立迁出。
 >
-> **Proposal only.** Keep personal capture, recall and review at the center. Consolidate knowledge decisions, keep code intelligence optional, and retire team coordination and bulk curation from the personal product. Preserve existing IDs, access boundaries and recovery paths.
+> **Partial rollout.** Local sharing replaces team handoffs. Historical data stays in place.
 
 ## 1. 建议拍板的五件事 / Decisions
 

@@ -1,12 +1,14 @@
 # User Guide / 使用指南
 
-> **适用版本 / Version**：6.0.0b13。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
+> 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
+
+> **适用版本 / Version**：6.0.0b16。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
 >
-> **Version**: 6.0.0b13. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+> **Version**: 6.0.0b16. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
 
-在「项目」选择项目后展开「工作交接」，填写目标和下一步即可交给拥有该项目权限的 Agent。外部操作结果不明时先查原系统再登记回执。个人空间的「知识审核与复用」可查看归并后的材料数量、复用反馈和复核状态。详见[复用知识与项目交接](MCP_GUIDE.md#handoff)。
+本机多个 Agent 各自连接同一服务即可。用标签归集同一件事的记录和回复，用待办跟进，按需查询进展。见[本机共享示例](MCP_GUIDE.md#handoff)。
 
-Open a project's handoffs to share the goal and next step. Check pending operations before recording receipts. Review evidence and reuse feedback in the personal knowledge queue.
+Connect each local agent to the same service. Append replies with a shared tag and check to-dos for progress.
 
 在个人空间的「日周回顾」选择「本周」，展开「待提炼的记录」，点击「起草候选」。标题与结论以当前记录为起点，编辑后填写适用范围，再提交审核。候选保留对应记录的修订号。
 

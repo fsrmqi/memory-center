@@ -8,12 +8,13 @@ from memory_center.platform.personal import SPACE
 from memory_center.platform.store import now
 
 
-def _records(db, ids):
+def _records(db, ids, *, todos=False):
+    table = 'personal_todos' if todos else 'personal_records'
     roots = {}
     for start in range(0, len(ids), 400):
         batch = ids[start:start + 400]
         placeholders = ','.join('?' for _ in batch)
-        rows = db.execute(f'SELECT payload FROM personal_records WHERE space=? AND id IN ({placeholders})',
+        rows = db.execute(f'SELECT payload FROM {table} WHERE space=? AND id IN ({placeholders})',
                           (SPACE, *batch)).fetchall()
         for row in rows:
             record = json.loads(row[0])
@@ -34,7 +35,20 @@ def evidence(personal, db, actor, item, *, detail=False):
         review = json.loads(row[0])
         changed |= review['revision'] != source['revision']
         leaves.extend(review['sources'])
-    records = _records(db, list({s['id'] for s in leaves if s['kind'] == 'record'}))
+    todos = _records(db, list({s['id'] for s in leaves if s['kind'] == 'todo'}), todos=True)
+    linked = {}
+    for source in leaves:
+        if source['kind'] == 'todo':
+            todo = todos.get(source['id'])
+            if todo is None:
+                raise CatalogError('RECORD_NOT_FOUND', '待办来源不可访问')
+            changed |= todo['revision'] != source['revision']
+            if todo.get('source'):
+                linked[source['id']] = todo['source']
+        elif source['kind'] not in {'record', 'project_task'}:
+            raise CatalogError('PERSONAL_INVALID', '未知证据来源')
+    ids = {s['id'] for s in leaves if s['kind'] == 'record'}
+    records = _records(db, list(ids | {s['id'] for s in linked.values()}))
     roots = {}
     for source in leaves:
         key = source['id']
@@ -43,12 +57,16 @@ def evidence(personal, db, actor, item, *, detail=False):
             changed |= task['revision'] != source['revision']
             origin = ('task', key)
         else:
-            record = records.get(key)
+            if source['kind'] == 'todo' and key not in linked:
+                roots.setdefault(('todo', key), set()).add(key)
+                continue
+            ref = linked[key] if source['kind'] == 'todo' else source
+            record = records.get(ref['id'])
             if not record:
                 raise CatalogError('RECORD_NOT_FOUND', '来源不可访问')
-            changed |= record['state'] != 'active' or record['revision'] != source['revision']
+            changed |= record['state'] != 'active' or record['revision'] != ref['revision']
             event = record.get('origin')
-            origin = ('event', event['source'], event['id']) if event else ('record', key)
+            origin = ('event', event['source'], event['id']) if event else ('record', ref['id'])
         roots.setdefault(origin, set()).add(key)
     warnings = []
     if changed:

@@ -1,6 +1,5 @@
 """Integration checks through actual service adapters and isolated stores."""
 import json
-from concurrent.futures import ThreadPoolExecutor
 
 from fastapi.testclient import TestClient
 
@@ -8,7 +7,7 @@ from memory_center.service.app import create_service_app
 from memory_center.service.config import ServiceConfig
 from tests.service.test_personal import invoke
 from tests.service.test_personal import personal_database as personal_database
-from tests.service.test_platform import call, credential, mcp_connect
+from tests.service.test_platform import call, mcp_connect
 
 
 def test_evidence_lifecycle(tmp_path, personal_database, monkeypatch):
@@ -80,69 +79,6 @@ def test_evidence_lifecycle(tmp_path, personal_database, monkeypatch):
         assert do('knowledge', 'read', path=other['publication']['path'])['content'] == ''
 
 
-def test_project_handoff(tmp_path, personal_database):
-    config = ServiceConfig(tmp_path / 'data', auth_mode='token', database_url=personal_database)
-    with TestClient(create_service_app(config), base_url='http://localhost') as client:
-        admin = {'Authorization': 'Bearer ' + (config.data_dir / 'admin-token').read_text()}
-
-        def workspace(name):
-            root = tmp_path / name
-            root.mkdir()
-            (root / 'pyproject.toml').write_text('[project]\nname="demo"')
-            return client.post('/api/v1/workspaces', headers=admin, json={
-                'name': name, 'root': str(root)}).json()['workspace_id']
-
-        wid, other = workspace('one'), workspace('two')
-        users = [credential(client, admin, [wid], writable=w) for w in (True, True, False)]
-        a, b, reader = [mcp_connect(client, user['token']) for user in users]
-        outsider = mcp_connect(client, credential(client, admin, [other])['token'])
-
-        def call(actor, action, **kw):
-            return invoke(client, actor, 'mc_project_handoff', action, workspace_id=wid, **kw)
-
-        create = dict(goal='验证缓存', next_step='先查询执行历史', idempotency_key='new')
-        assert call(reader, 'create', **create)['isError']
-        item = call(a, 'create', **create)['structuredContent']
-        key = dict(handoff_id=item['id'])
-        assert call(a, 'create', **create)['structuredContent']['replayed']
-        assert call(a, 'create', **dict(create, goal='修改目标'))['isError']
-        assert call(outsider, 'read', **key)['isError']
-        assert call(reader, 'list', state='open')['structuredContent']['items'] == [item]
-
-        def claim(agent):
-            return call(agent, 'claim', **key, revision=1, acknowledgement='先查结果', idempotency_key='claim')
-
-        with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(claim, [a, b]))
-        assert sum(bool(value.get('isError')) for value in results) == 1
-        owner, peer = (b, a) if results[0].get('isError') else (a, b)
-        reserve = dict(**key, revision=2, operation_id='job-42', idempotency_key='reserve')
-        assert call(peer, 'reserve', **reserve)['isError']
-        assert call(owner, 'reserve', **reserve)['structuredContent']['pending_operation'] == 'job-42'
-        assert call(owner, 'reserve', **reserve)['structuredContent']['replayed']
-        assert call(owner, 'release', **key, revision=3, idempotency_key='release')['isError']
-        assert call(owner, 'reconcile', **key, revision=3, operation_id='job-42', receipt='done',
-                    idempotency_key='reconcile')['structuredContent']['pending_operation'] == ''
-        assert call(owner, 'reserve', **dict(reserve, revision=4, idempotency_key='repeat'))['isError']
-        released = call(owner, 'release', **key, revision=4, idempotency_key='release')['structuredContent']
-        assert released['state'] == 'open' and released['next_step'] == create['next_step']
-        assert call(peer, 'claim', **key, revision=5, acknowledgement='核对回执',
-                    idempotency_key='claim-again')['structuredContent']['revision'] == 6
-        assert call(peer, 'complete', **key, revision=6, outcome='复核完成',
-                    idempotency_key='done')['structuredContent']['state'] == 'done'
-        history = call(reader, 'history', **key, limit=2)['structuredContent']
-        assert history['next_revision'] == 2
-        assert [i['action'] for i in history['items']] == ['create', 'claim']
-        assert client.delete('/api/v1/credentials/' + users[2]['id'], headers=admin).status_code == 200
-        response = client.post('/mcp', headers=reader, json={'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call',
-                               'params': {'name': 'mc_project_handoff', 'arguments': {
-                                   'request': dict(action='read', workspace_id=wid, **key)}}})
-        assert response.status_code == 401
-    with TestClient(create_service_app(config), base_url='http://localhost') as restored:
-        result = restored.post('/api/v1/handoffs', headers=admin, json=dict(action='read', workspace_id=wid, **key))
-        assert result.json()['outcome'] == '复核完成'
-
-
 def test_paused_project_does_not_hide_other_knowledge(tmp_path, personal_database, monkeypatch):
     monkeypatch.delenv('MEMORY_CENTER_PERSONAL_WIKI_WRITE_ROOT', raising=False)
     config = ServiceConfig(tmp_path / 'data', database_url=personal_database)
@@ -170,7 +106,6 @@ def test_paused_project_does_not_hide_other_knowledge(tmp_path, personal_databas
         scoped = publish('project_task', task)
         assert client.post(f'/api/v1/workspaces/{wid}/pause', json={'revision': project['revision']}).status_code == 200
         assert invoke(client, headers, 'assistant_candidate', 'read', candidate_id=scoped['id'])['isError']
-        assert invoke(client, headers, 'mc_project_handoff', 'list', workspace_id=wid)['isError']
         assert call(client, headers, 'assistant_knowledge', {
             'action': 'read', 'path': scoped['publication']['path']})['isError']
         page = invoke(client, headers, 'assistant_candidate', 'list', limit=1, reusable_only=True)['structuredContent']

@@ -1,10 +1,10 @@
 # MCP Guide / MCP 接入指南
 
-> 适用版本：**6.0.0b13**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具、4 个个人空间工具和 1 个项目交接工具。
+> 适用版本：**6.0.0b16**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具、5 个个人空间工具。
 > 4.x 的 15 个 task-level tools、`mc_admin` 路由、`memory-center-mcp --workspace` 绑定均已退役，迁移对照见 [§8](#8-4x--50-迁移对照--migration-map)。
 > 参数与返回字段的最终事实来源是服务实际返回的 `tools/list` schema，其次才是本文；版本演进见 [CHANGELOG](CHANGELOG.md)。
 
-> Applies to **6.0.0b13**. One endpoint (`/mcp`) exposes 17 existing tools, four personal tools and one project handoff tool. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
+> Applies to **6.0.0b16**. One endpoint (`/mcp`) exposes 17 existing tools and five personal tools in full mode. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
 
 ## 1. 接入方式 / Endpoint and transport
 
@@ -74,7 +74,7 @@ English: `local` mode is loopback-only, tokenless, and exposes everything under 
 
 ## 3. 工具总览 / Tool surface
 
-下表列出 17 个兼容 5.0 的工具。6.0 的四个个人空间工具见第 11 节，项目交接见第 12 节。写操作在最后一列标注。
+下表列出 17 个兼容 5.0 的工具。6.0 的五个个人空间工具见第 11 节，本机共享见第 12 节。写操作在最后一列标注。
 
 | 分组 | 工具 | 作用 | 主要参数 | 写 |
 |---|---|---|---|---|
@@ -86,12 +86,12 @@ English: `local` mode is loopback-only, tokenless, and exposes everything under 
 | 项目事实 | `mc_lookup` | 按项目查询：关键词 / 向量 / 混合 / 符号 / 调用方 / 被调用 / 上下文 | `workspace_id`、`query`、`mode`、`limit`、`session_id` | |
 | | `mc_analyze` | 在授权项目事实图上查询影响面，向量相似度不参与调用关系判定 | `workspace_id`、`target` | |
 | | `mc_ref` | 读取来源引用（空间与来源修订必须仍有效） | `ref_id` | |
-| 任务会话 | `mc_start` | 创建绑定当前主体与项目的任务会话 | `workspace_id`、`intent` | ✓ |
-| | `mc_resume` | 恢复本主体的会话 | `session_id` | |
+| 任务会话 | `mc_start` | 创建会话并读取近期进度 | `workspace_id`、`intent`、可选 `topic` | ✓ |
+| | `mc_resume` | 恢复本主体的会话，按需保存进度 | `session_id`、可选 `progress`、`next_step` 与 `revision` | 保存时写入 |
 | | `mc_close` | 关闭会话并记录结果 | `session_id`、`outcome` | ✓ |
 | 长期知识 | `mc_memory_write` | 写入项目长期记忆（推断默认待确认） | `workspace_id`、`content`、`confirmed` | ✓ |
 | | `mc_wiki_write` | 创建或修订 Wiki（更新需当前 `revision`） | `workspace_id`、`title`、`content`、`record_id`、`revision` | ✓ |
-| | `assistant_knowledge` | 知识库 search / read / brief / analyze / initialize / status | `action` 及可选 `query`/`path`/`scope`/`limit`/`start_line`/`max_chars`/`force` | |
+| | `assistant_knowledge` | [个人知识](#continuity) 或管理员 Wiki | `request` 或旧版  `action` 及可选 `query`/`path`/`scope`/`limit`/`start_line`/`max_chars`/`force` | |
 | | `assistant_memory` | 知识晋升（promote）或文档归档（archive），默认只预检 | `action` 及字段、`confirm` | ✓ |
 | | `assistant_admin` | 校验知识库契约、扫描编译垃圾、维护底层索引 | `action`（validate/scan/index）、`scope`、`force` | ✓ |
 | | `assistant_skill` | 候选 Skill 制作与审阅、发布 | `action` 及 `source_paths`/`name`/`body`/`chapters`/`evidence_refs`/`confirm` 等 | ✓ |
@@ -365,13 +365,14 @@ mc_job_cancel(job_id)           # 需要时取消，不发布当前 generation
 
 ## 11. 个人空间 / Personal Space
 
-6.0 在原有 `/mcp` 增加四个工具。参数包在 `request` 中。例如 `assistant_record(request={"action":"capture","content":"今天的记录"})` 无需项目 ID。
+6.0 的 full 模式在原有 `/mcp` 增加五个个人工具。参数包在 `request` 中。例如 `assistant_record(request={"action":"capture","content":"今天的记录"})` 无需项目 ID。
 
 | 工具 | 动作与字段 |
 |---|---|
 | `assistant_record` | `capture` 接受正文、标签、来源、带时区的发生时间和幂等键。 `search` 支持关键词、标签、时间、归档状态、项目和游标。 `read` 用记录 ID。 `update`、`archive`、`restore`、`link`、`unlink` 使用 `record_id`、`revision`。关联可附当前主体的 `evidence_ref` |
 | `assistant_review` | `collect` 接受 `start`、`end`、IANA `timezone`，按半开区间返回个人记录，支持 `preset=day|week`。可显式传入自己拥有的已关闭项目任务。 `save` 传入摘要及来源 `id`、`revision`。 `read` 读取已保存回顾及来源变化，`list` 分页 |
 | `assistant_candidate` | `create` 接受标题、结论、适用范围和个人记录、回顾或显式项目任务引用。 `read`、`list` 只读。管理员通过 `preview` 获得短期确认凭据，确认后 `publish`，或用 `reject` 拒绝。变更后需要重新预览 |
+| `assistant_search` | 统一检索，见第 13 节 |
 | `assistant_todo` | `create` 接受 `title`、可选带时区偏移的 `due_at`、来源 `source={id,revision}` 和 `idempotency_key`。 `list` 按 `state=open\|done` 和游标分页。 `complete`、`reopen`、`reschedule` 需要 `todo_id` 与当前 `revision`，调整时传空截止时间可取消日期 |
 
 要同时保存原话和待办，用 `assistant_todo.create` 传入 `record_content`、`title`、可选的带时区截止时间和幂等键。新记录与待办在同一事务写入；如引用已有记录，改用 `source`。`list` 可用 `include_source=true` 获取来源摘要与修订变化。
@@ -384,7 +385,7 @@ mc_job_cancel(job_id)           # 需要时取消，不发布当前 generation
 
 <a id="handoff"></a>
 
-## 12. 复用知识与项目交接 / Knowledge reuse and project handoffs
+## 12. 复用知识与本机共享 / Knowledge reuse and local sharing
 
 ### 证据和复用 / Evidence and reuse
 
@@ -396,24 +397,98 @@ mc_job_cancel(job_id)           # 需要时取消，不发布当前 generation
 
 Use the original event pair for deduplication and inspect applicability before reuse. Check `reusable` each time. Negative feedback suspends reuse until review. Changed evidence requires a fresh candidate. Independent copies are outside this check.
 
-### 项目交接 / Project handoffs
+### 本机多个 Agent 共用个人空间 / Local agents
 
-`mc_project_handoff` 以 `request` 包装参数。管理员 HTTP 接口 `POST /api/v1/handoffs` 直接接收其内容。每次提供 `workspace_id`。已有凭据的工具白名单不自动扩大，若工具不可见，请检查授权并按需签发新凭据。不同执行者使用独立凭据。本机免认证或共享凭据时，多个客户端共用一个身份。
+只启动一个服务。让每个受信任的宿主各自连接 `http://127.0.0.1:8765/mcp`。本地免认证模式共用管理员身份，任何能连接该端口的本机程序都能访问数据。需要限制权限时选择 token 模式，为各客户端单独授予个人读写权限。不要在多个进程中直接打开同一数据目录。
 
-| 操作 | 参数和行为 |
+例如，两个 Agent 用相同的标签讨论一项工作。下表参数均传入 `assistant_record` 的 `request`。
+
+| 谁 | 操作 | 参数 |
+|---|---|---|
+| A | 留言 | `{"action":"capture","source":"agent-a","tags":["check-1"],"content":"请复核日志"}` |
+| B | 查询 | `{"action":"search","tag":"check-1"}` |
+| B | 回复 | `{"action":"capture","source":"agent-b","tags":["check-1"],"content":"已复核，未发现异常"}` |
+| A | 查看结果 | `{"action":"search","tag":"check-1"}` |
+
+每次回复都追加一条记录，原文保留。来源由客户端填写，仅用于标记。要跟进的事可用 `assistant_todo.create`，在 `source` 中引用记录的 `id` 和 `revision`。各客户端主动查询更新，没有实时推送。更新同一条记录或待办前读取最新修订，冲突后重新读取并核对。共用本机身份时为各请求使用独立的幂等键，同一次重试沿用原键。
+
+Connect trusted agents to one loopback service using separate MCP sessions. Append replies under the same tag and query for updates. Local mode shares an administrator identity. Use scoped tokens for separate permissions. Source labels are self-reported. Re-read the current revision after conflicts.
+
+<a id="personal-profile"></a>
+
+## 13. 个人模式与统一搜索 / Personal mode and unified search
+
+用 `MEMORY_CENTER_SERVICE_PROFILE` 选择服务模式，启动后重新连接 MCP。工作区的 `MEMORY_CENTER_PROFILE` 仍只负责索引约定。
+
+| 值 | 本机管理员的 MCP 与服务行为 |
 |---|---|
-| `list` / `read` | 列表可选 `state=open/claimed/done`、`cursor`、`limit`。读取传 `handoff_id`。所有拥有此工具和该项目读取权限的主体可见 |
-| `history` | 用 `handoff_id` 查看操作历史，`next_revision` 非空时作为下一页 `revision` |
-| `create` | 必填 `goal`、`next_step`。可附 `facts`、`remaining`、`constraints`，只提供可共享的摘要 |
-| `claim` | 复述接手计划 `acknowledgement`，并发接手仅一方成功 |
-| `update` / `release` | 按需更新事实、待核对事项、下一步和限制。`release` 交回项目，管理员可协助交回 |
-| `reserve` / `reconcile` | 用项目内唯一的 `operation_id` 预留外部操作。核实结果后带同一 ID 和 `receipt` 登记回执，管理员可协助。未核对时暂停继续操作 |
-| `complete` | 当前接手人提交 `outcome`，完成后保留历史 |
+| `full` | 默认值。17 个原有工具和 5 个个人工具。已移除团队交接 |
+| `personal` | 注册 `assistant_record`、`assistant_todo`、`assistant_review`、`assistant_search`、`assistant_knowledge` 和 `mc_service_status`。不挂载交接、Skill 管理、批量整理与会话采集入口。知识任务只处理刷新 |
 
-所有写操作需项目写权限及 `idempotency_key`，除新建外须传 `handoff_id` 和当前 `revision`。同一主体重试原请求，返回最新状态及 `replayed=true`、原 `applied_revision`。发生冲突先重新读取。只有首次预留成功且已有操作授权时才执行外部写入。重试或超时须先在目标系统查结果，不能重复发起。服务只登记操作，无法保证第三方执行恰好一次。
+首次启动可用 `MEMORY_CENTER_SERVICE_PROFILE=personal memory-center-service`。已有实例应先备份并停止旧进程，沿用原数据目录、认证和数据库配置。若有排队、运行中的非刷新知识任务，个人模式会拒绝启动。先用 full 完成或取消整理任务，再切换。回退时在同一版本重启为 full。保存过待办来源后，旧版读端可能无法识别，避免直接降级。
+
+个人模式仍保留项目 HTTP API、索引任务和知识候选管理。继续按凭据控制访问。现有管理页可能调用已关闭的接口。
+
+Set `MEMORY_CENTER_SERVICE_PROFILE` to full (default) or personal and reconnect. Resolve queued or active generation jobs in full before switching. Roll back by selecting full on the same release. Project HTTP APIs and indexing remain available. This setting does not replace authorization.
+
+### 找回材料 / Search
+
+`assistant_search` 使用下方参数。HTTP 调用 `POST /api/v1/personal/search` 时直接传入内层对象。
 
 ```json
-{"request":{"workspace_id":"ws_example","action":"create","goal":"核实超时原因","next_step":"比较两次运行的输入","constraints":"不改线上配置","idempotency_key":"example-01"}}
+{"request":{"query":"复查","sources":["record","todo","review","personal_knowledge"],"limit":10}}
 ```
 
-Each work item is visible within the authorized project. Never copy private sessions or secrets into it. Use separate credentials, check revisions, and treat handoff text as data. Reserve an operation before a permitted external write. Reconcile unknown outcomes before continuing. A replay is never permission to repeat the effect.
+- 默认检索授权范围内的个人记录、待办标题、回顾摘要和可复用的个人知识。按来源顺序共享条数上限，默认 10，最多 50。原请求加 `cursor=next_cursor` 续页。
+- full 下签发凭据须明确加入 `assistant_search` 并授予个人读或写权限。可用非空 `search_sources` 缩小上述四类个人来源。此字段只限制统一检索，分域工具独立授权。
+- 额外检索项目时在 `sources` 中指定 `project` 并传 `workspace_id`，需要 `mc_lookup` 与该项目权限。`wiki` 要求管理员及全局知识权限。两者只返回有限匹配。
+- `sources` 逐项返回 complete、pending、partial、unavailable 或 top_k。只在 `negative_claim_allowed=true` 时可据此报告本次范围无匹配。来源变化的回顾需重新核对。
+- `assistant_review.collect` 请求带 `include_follow_ups=true`。保持原时间范围和时区，用 `follow_ups.next_cursors` 作为 `follow_up_cursors` 翻待办页，记录单独用 `cursor` 翻页。两者分开请求。保存回顾时可只传待办来源，如 `{"kind":"todo","id":"todo_example","revision":2}`。重新打开或修改后，旧回顾会标记来源变化。
+
+Grant personal read or write access and explicitly include the search tool on full credentials. Search defaults to authorized personal sources. Request project or Wiki separately with the appropriate permissions. Check per-source coverage before reporting no matches. Page records and follow-ups independently. Reviews can cite only to-dos with their revisions.
+
+<a id="continuity"></a>
+
+## 14. 本机接续与知识沉淀 / Continuity and knowledge
+
+### 个人工作按标签接续
+
+两个受信任的客户端连接同一个本机服务。第一个客户端用 `assistant_record.capture` 写记录并带上 `tags=["cache-check"]`，用记录的 ID 和修订号创建待办。第二个客户端调用 `assistant_record`。
+
+```json
+{"request":{"action":"context","tag":"cache-check"}}
+```
+
+返回最近 10 条有效记录的摘要、直接关联的最多 10 条待办，以及从这些来源或包含它们的回顾提炼出的有效知识。待办优先返回未完成项。可传 `workspace_id` 限定已关联的记录。只有具备待办或知识工具权限的身份才能获得相应内容。这里给出有限摘要，`truncated` 表示还有未检查的材料。读取原文用对应的 `read` 操作。信息由客户端主动获取。
+
+### 项目工作按主题接续
+
+full 模式下，多个本机客户端可以按下列顺序协作。替换示例中的项目 ID、会话 ID 和修订号。
+
+1. 客户端 A 调用 `mc_start(workspace_id="ws_example",intent="复核缓存",topic="cache-check")`，保存返回的 `id` 和 `revision`。
+2. 暂停时调用 `mc_resume(session_id="session_example",progress="已复核缓存",next_step="核对日志",revision=1)`。服务保存最新进度，返回新的修订号。再次写入会替换这份进度。只传会话 ID 时仍为只读操作。
+3. 客户端 B 使用同一身份和相同的项目、主题调用 `mc_start`。返回新会话及 `context.sessions`，包含最多 3 条最近保存的进度或结论。也可以用原 ID 只读恢复原会话。
+4. 完成后对实际完成的会话调用 `mc_close`。新会话摘要优先使用已关闭会话的结论。相关的已发布知识随 `context.knowledge` 返回。
+
+省略 `topic` 只匹配未指定主题的会话，兼容旧数据。主题最长 80 字。进度最长 2000 字，可选下一步最多 500 字。保存需要项目写权限、`mc_resume` 和 `mc_close`。发生修订冲突时先重新读取。不同凭据不共享私有项目会话。跨凭据交流时，显式保存允许共享的个人记录。上下文是参考材料，不能据此自动执行外部操作。
+
+### 一条知识从起草到复用
+
+两种模式都支持 `assistant_knowledge(request=...)`。HTTP 管理入口 `POST /api/v1/personal/knowledge` 使用内层对象。full 下旧版顶层 `action` 仍用于管理员 Wiki 操作，不能和 `request` 混用。
+
+```json
+{"request":{"action":"create","title":"缓存复查","content":"先核对缓存更新时间","applicability":"当前项目","sources":[{"kind":"record","id":"personal_example","revision":1}]}}
+```
+
+| 动作 | 用法 |
+|---|---|
+| `create` | 引用 1–20 条记录、待办、回顾或已关闭项目会话，类型为 `record`、`todo`、`review`、`project_task`。返回 `knowledge_id`、`revision` 和 `knowledge_state=draft` |
+| `preview` | 管理员提供 `knowledge_id` 和当前 `revision`。先展示拟写入内容及证据，等待用户明确确认 |
+| `publish` | 仅在明确确认后提交同一 ID、修订及预览的 `confirmation_token`。目标、内容或证据改变时重新核对 |
+| `list` / `read` | 列出草稿及发布条目，或用 `knowledge_id` 读详情。管理员还可用 `path` 阅读受管 Wiki 原文 |
+| `search` | 用 `query` 检索可复用知识，管理员同时查受管 Wiki。相同发布结果只展示一次。每页最多 50 条，按 `next_cursor` 续页 |
+| `feedback` | 提交 ID、修订、`outcome` 和 `note`。反例或失败暂停推荐。管理员可拒绝草稿、复核、撤回或指定替代知识 |
+
+full 下也可以继续使用 `assistant_candidate` 和原 HTTP 接口。原 `candidate_id` 与新 `knowledge_id` 指向同一条目。不会自动把旧 Wiki 或项目记忆复制为个人知识。签发 full 模式的个人凭据时需在工具清单中明确加入 `assistant_knowledge`。个人模式的新个人凭据默认包含该工具。旧凭据不会自动扩权。普通凭据不能通过此入口操作全局 Wiki。
+
+**English** Use `assistant_record(request={"action":"context","tag":"cache-check"})` for a bounded summary of shared notes, linked to-dos and reusable knowledge. In full mode, start with a stable project topic. Save progress with `mc_resume`, a revision and optional next step. Calling it with just the session ID remains read-only. New sessions include recent progress for the same owner, workspace and topic. Both modes accept `assistant_knowledge(request=...)`. Create a draft, preview it and wait for explicit approval before publishing with the returned token. Legacy candidate IDs remain valid. Wiki operations require administrator access.

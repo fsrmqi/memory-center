@@ -11,13 +11,15 @@ from pathlib import Path
 from filelock import FileLock
 
 from memory_center.core.foundation.catalog import CatalogError
-from memory_center.platform.assistant import core, skill_catalog
-from memory_center.platform.assistant.tools import create_server
+from memory_center.platform.assistant import core
+from memory_center.platform.assistant.tools import build_actions
 
 ASSISTANT_TOOLS = {'assistant_knowledge', 'assistant_memory', 'assistant_skill', 'assistant_admin'}
 
 
 class Governance:
+    skills_enabled = True
+
     def __init__(self, store, catalog, wiki_sources, data_dir):
         self.store, self.catalog, self.wiki_sources = store, catalog, wiki_sources
         self.base = Path(data_dir) / 'governance'
@@ -41,9 +43,24 @@ class Governance:
         return tuple([self.root, *[Path(w['root']) for w in self.catalog.list(1000)['items'] if w['status'] == 'active'],
                       *[Path(s['root']) for s in self.wiki_sources.sources() if s['status'] == 'active']])
 
+    def refresh_publication(self, root):
+        # The file is already durable. Failed indexing must not cause a second write.
+        if root.resolve() != self.root.resolve():
+            return 'external'
+        with self.lock:
+            try:
+                if self.index_job.exists() and json.loads(self.index_job.read_text()).get('state') in {'queued', 'running'}:
+                    return 'pending'
+                core.indexer.build_index(root)
+                return 'ready'
+            except Exception:
+                return 'pending'
+
     def call(self, tool, parameters, administrator=True):
         if not administrator:
             raise CatalogError('FORBIDDEN', '全局知识与 Skill 管理仅供管理员使用')
+        if tool == 'assistant_skill' and not self.skills_enabled:
+            raise CatalogError('FORBIDDEN', '个人模式未启用 Skill 管理')
         if tool not in ASSISTANT_TOOLS or len(json.dumps(parameters, ensure_ascii=False)) > 1_000_000:
             raise CatalogError('GOVERNANCE_INVALID', '工具或参数预算无效')
         if tool == 'assistant_skill' and parameters.get('action') in {'discovered', 'discovered_read'}:
@@ -68,9 +85,9 @@ class Governance:
         if parameters.get('workdir'):
             raise CatalogError('GOVERNANCE_INVALID', '提取工作目录由服务管理，请留空')
         with self.lock:
-            server = create_server(str(self.root), tuple(str(p) for p in self.allowed_roots()), 'full',
+            actions = build_actions(str(self.root), tuple(str(p) for p in self.allowed_roots()), 'full',
                                    str(self.candidates), str(self.published))
-            fn = server._tool_manager.get_tool(tool).fn
+            fn = actions[tool]
             if set(parameters) - set(inspect.signature(fn).parameters):
                 raise CatalogError('GOVERNANCE_INVALID', '存在未知参数')
             try:
@@ -78,19 +95,26 @@ class Governance:
                 if tool == 'assistant_knowledge' and parameters.get('action') in {'read', 'search', 'brief'}:
                     if getattr(self, 'check_publications', None):
                         self.check_publications(result)
-                if parameters.get('confirm') and tool == 'assistant_memory' and not indexing:
-                    core.indexer.build_index(self.root)
+                if parameters.get('confirm') and tool == 'assistant_memory':
+                    status = self.refresh_publication(self.root)
+                    if status != 'ready':
+                        result['index_status'] = status
                 self.store.audit('admin', tool + '.' + str(parameters.get('action', '')))
                 return result
             except (core.WikiError, TypeError, ValueError, OSError) as exc:
                 raise CatalogError('GOVERNANCE_INVALID', str(exc)) from exc
 
     def state(self):
-        return {'knowledge': core.analyze(self.root), 'skills': skill_catalog.list_candidates(self.candidates),
-                'published': self.skill_lifecycle({'action': 'published'}),
+        skills, published = [], []
+        if self.skills_enabled:
+            from memory_center.platform.assistant import skill_catalog
+            skills = skill_catalog.list_candidates(self.candidates)
+            published = self.skill_lifecycle({'action': 'published'})
+        return {'knowledge': core.analyze(self.root), 'skills': skills, 'published': published,
                 'storage': 'managed_service_data', 'index_job': json.loads(self.index_job.read_text()) if self.index_job.exists() else {'state': 'idle'}, 'source_roots': [str(p) for p in self.allowed_roots()]}
 
     def skill_lifecycle(self, parameters):
+        from memory_center.platform.assistant import skill_catalog
         action, name = parameters['action'], parameters.get('name', '')
         with self.lock:
             if action == 'published':

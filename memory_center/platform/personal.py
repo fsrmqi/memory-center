@@ -8,8 +8,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.store import identity, now
 
-PERSONAL_TOOLS = {'assistant_record', 'assistant_review', 'assistant_candidate', 'assistant_todo'}
+PERSONAL_TOOLS = {'assistant_search', 'assistant_record', 'assistant_review', 'assistant_candidate', 'assistant_todo'}
 SPACE = 'personal'
+SEARCH_SOURCES = ('record', 'todo', 'review', 'personal_knowledge')
 
 
 def require_personal(actor, write=False):
@@ -164,26 +165,55 @@ class PersonalRecords:
                                 item['source_excerpt'] = record['content'].strip()[:240]
         return {'items': items, 'next_cursor': items[-1]['id'] if len(rows) > limit else ''}
 
-    def review_todos(self, actor, start, end, zone, limit):
+    @staticmethod
+    def review_todo(db, ident):
+        row = db.execute('SELECT payload FROM personal_todos WHERE space=? AND id=?',
+                         (SPACE, ident)).fetchone()
+        if not row:
+            raise CatalogError('RECORD_NOT_FOUND', '待办来源不可访问')
+        return json.loads(row[0])
+
+    def review_todos(self, actor, start, end, zone, limit, cursors=None):
         require_personal(actor)
         first, last = period(start, end, zone)
-        # Both engines store canonical UTC strings in the to-do payload.
-        created = "CAST(payload AS jsonb)->>'created_at'" if self.db.url else "json_extract(payload,'$.created_at')"
-        completed = "CAST(payload AS jsonb)->>'completed_at'" if self.db.url else "json_extract(payload,'$.completed_at')"
+        def field(key):
+            return f"(payload::jsonb->>'{key}')" if self.db.url else f"json_extract(payload,'$.{key}')"
+        created, completed = field('created_at'), field('completed_at')
+        groups = {
+            'open': ('sort_due', 'ASC', f'(sort_due<? OR ({created}>=? AND {created}<?))',
+                     ('0' + last, first, last)),
+            'done': (completed, 'DESC', f'{completed}>=? AND {completed}<?', (first, last)),
+        }
+        result = {'open': [], 'done': [], 'coverage': 'complete'}
+        following = {}
         with self.db.connection() as db:
             if self.db.url:
                 db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-            open_rows = db.execute(f'''SELECT payload FROM personal_todos
-                WHERE space=? AND state='open' AND (sort_due<? OR ({created}>=? AND {created}<?))
-                ORDER BY sort_due,id LIMIT ?''', (SPACE, '0' + last, first, last, limit + 1)).fetchall()
-            done_rows = db.execute(f'''SELECT payload FROM personal_todos
-                WHERE space=? AND state='done' AND {completed}>=? AND {completed}<?
-                ORDER BY {completed} DESC,id LIMIT ?''', (SPACE, first, last, limit + 1)).fetchall()
-        return {
-            'open': [json.loads(row[0]) for row in open_rows[:limit]],
-            'done': [json.loads(row[0]) for row in done_rows[:limit]],
-            'coverage': 'partial' if max(len(open_rows), len(done_rows)) > limit else 'complete',
-        }
+            for state, (order, direction, condition, bounds) in groups.items():
+                if cursors and state not in cursors:
+                    continue
+                args = [SPACE, state, *bounds]
+                if cursors:
+                    ident, sep, proof = cursors[state].partition(':')
+                    anchor = self.review_todo(db, ident)
+                    expected = _digest([SPACE, actor.id, first, last, zone, state, ident, anchor['revision']])
+                    if not sep or proof != expected or anchor['state'] != state:
+                        raise CatalogError('PERSONAL_INVALID', '待办游标失效，请重新收集')
+                    key = ('0' + anchor['due_at'] if anchor['due_at'] else '1') if state == 'open' else anchor['completed_at']
+                    comparison = '>' if direction == 'ASC' else '<'
+                    condition += f' AND ({order}{comparison}? OR ({order}=? AND id>?))'
+                    args.extend([key, key, ident])
+                rows = db.execute(f'''SELECT payload FROM personal_todos
+                    WHERE space=? AND state=? AND {condition}
+                    ORDER BY {order} {direction},id LIMIT ?''', (*args, limit + 1)).fetchall()
+                result[state] = [json.loads(row[0]) for row in rows[:limit]]
+                if len(rows) > limit:
+                    tail = result[state][-1]
+                    following[state] = tail['id'] + ':' + _digest(
+                        [SPACE, actor.id, first, last, zone, state, tail['id'], tail['revision']])
+        if following:
+            result.update(coverage='partial', next_cursors=following)
+        return result
 
     def change_todo(self, actor, action, todo_id, revision, due_at):
         require_personal(actor, write=True)
@@ -420,6 +450,17 @@ class PersonalRecords:
                       sources=sources, revision=1, created_at=now(), author=actor.id)
         with self.db.connection(write=True) as db:
             for source in sources:
+                if source['kind'] == 'todo':
+                    todo = self.review_todo(db, source['id'])
+                    if todo['state'] == 'done':
+                        included = first <= todo['completed_at'] < last
+                    else:
+                        included = (first <= todo['created_at'] < last or
+                                    bool(todo['due_at'] and todo['due_at'] < last))
+                    if todo['revision'] != source['revision'] or not included:
+                        raise CatalogError('REVISION_CONFLICT', '待办已改变或超出回顾范围')
+                    source.update(state=todo['state'], completed_at=todo['completed_at'], due_at=todo['due_at'])
+                    continue
                 if source['kind'] != 'record':
                     continue
                 record = self._record(db, source['id'])
@@ -441,6 +482,11 @@ class PersonalRecords:
                 if source['kind'] == 'record':
                     record = self._record(db, source['id'])
                     source['changed'] = record['revision'] != source['revision']
+                elif source['kind'] == 'todo':
+                    todo = self.review_todo(db, source['id'])
+                    source['changed'] = todo['revision'] != source['revision']
+                elif source['kind'] != 'project_task':
+                    raise CatalogError('PERSONAL_INVALID', '未知回顾来源')
         for source in result['sources']:
             if source['kind'] == 'project_task':
                 try:

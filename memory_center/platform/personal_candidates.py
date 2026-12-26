@@ -10,7 +10,7 @@ from pathlib import Path
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.assistant import core
 from memory_center.platform.personal import SPACE, require_personal
-from memory_center.platform.personal_evidence import assess, evidence
+from memory_center.platform.personal_evidence import assess, evidence, published_file_matches
 from memory_center.platform.store import identity, now
 
 
@@ -28,6 +28,9 @@ class PersonalCandidates:
             db.execute("""CREATE TABLE IF NOT EXISTS personal_feedback(
                 candidate_id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
                 PRIMARY KEY(candidate_id,revision))""")
+            self.preview_path_sql = ("(payload::jsonb->'preview'->'result'->>'path')" if self.db.url
+                                     else "json_extract(payload,'$.preview.result.path')")
+            db.execute(f'CREATE INDEX IF NOT EXISTS personal_preview_path ON personal_candidates({self.preview_path_sql})')
             self.path_sql = ("(payload::jsonb->'publication'->>'path')" if self.db.url
                              else "json_extract(payload,'$.publication.path')")
             db.execute(f'CREATE INDEX IF NOT EXISTS personal_candidate_path ON personal_candidates({self.path_sql})')
@@ -55,6 +58,12 @@ class PersonalCandidates:
             if source['kind'] == 'record':
                 record = self.personal._record(db, source['id'])
                 valid = record['revision'] == source['revision'] and record['state'] == 'active'
+            elif source['kind'] == 'todo':
+                todo = self.personal.review_todo(db, source['id'])
+                valid = todo['revision'] == source['revision']
+                if todo.get('source'):
+                    record = self.personal._record(db, todo['source']['id'])
+                    valid &= record['revision'] == todo['source']['revision'] and record['state'] == 'active'
             elif source['kind'] == 'review':
                 review = self.personal.read_review(actor, source['id'])
                 restricted |= any(ref['kind'] == 'project_task' for ref in review['sources'])
@@ -96,13 +105,30 @@ class PersonalCandidates:
             result['more_feedback'] = len(rows) > 20
             return result
 
-    def list(self, actor, cursor, limit, *, query="", reusable_only=False, applicability=""):
+    def list(self, actor, cursor, limit, *, query="", reusable_only=False, applicability="", source_ids=()):
         require_personal(actor)
         where, args = 'space=? AND restricted_to IN (?,?)', [SPACE, '', actor.id]
 
         def field(name):
             return f"(payload::jsonb->>'{name}')" if self.db.url else f"json_extract(payload,'$.{name}')"
 
+        if source_ids:
+            marks = ','.join('?' for _ in source_ids)
+            def sources(table, alias):
+                if self.db.url:
+                    return f"jsonb_array_elements({table}.payload::jsonb->'sources') AS {alias}(value)"
+                return f"json_each({table}.payload, '$.sources') AS {alias}"
+
+            def key(alias):
+                return f"{alias}.value->>'id'" if self.db.url else f"json_extract({alias}.value, '$.id')"
+
+            # A review may itself cite the selected record, to-do or closed session.
+            where += f""" AND EXISTS (SELECT 1 FROM {sources('personal_candidates', 'ref')}
+                WHERE {key('ref')} IN ({marks}) OR EXISTS (
+                    SELECT 1 FROM personal_reviews r, {sources('r', 'leaf')}
+                    WHERE r.id={key('ref')} AND r.space=? AND r.restricted_to IN (?,?)
+                    AND {key('leaf')} IN ({marks})))"""
+            args.extend([*source_ids, SPACE, '', actor.id, *source_ids])
         if reusable_only:
             where += f" AND {field('state')}='published'"
         if applicability.strip():
@@ -189,7 +215,12 @@ class PersonalCandidates:
                 item.update(state='published', revision=revision + 1, published_revision=revision + 1, publication=receipt)
             item.pop('preview', None)
             self._update(db, item)
-            return assess(self, db, actor, item) if action == 'publish' else self._public(item)
+            result = assess(self, db, actor, item) if action == 'publish' else self._public(item)
+        if action == 'publish':
+            status = self.governance.refresh_publication(self.root)
+            if status != 'ready':
+                result['index_status'] = status
+        return result
 
     def check_publications(self, actor, result):
         """Overlay live status on managed Wiki results, including pre-upgrade publications."""
@@ -202,6 +233,15 @@ class PersonalCandidates:
                     WHERE space=? AND {self.path_sql}=? ORDER BY created_at DESC LIMIT 1""",
                                  (SPACE, path)).fetchone()
                 if not row:
+                    # A process may have stopped after writing a file but before committing its receipt.
+                    if self.root.resolve() == self.governance.root.resolve():
+                        pending = db.execute(f"""SELECT payload FROM personal_candidates
+                            WHERE space=? AND {self.preview_path_sql}=?""", (SPACE, path)).fetchall()
+                        for entry in pending:
+                            preview = json.loads(entry[0])['preview']
+                            if (preview['root_hash'] == hashlib.sha256(str(self.root.resolve()).encode()).hexdigest()
+                                    and published_file_matches(self.root, preview['result'])):
+                                return False
                     return True
                 candidate = json.loads(row[0])
                 try:

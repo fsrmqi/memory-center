@@ -6,7 +6,6 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from memory_center.service.admin import require_admin
-from memory_center.platform.skill_discovery import SkillDiscovery
 
 
 class Operation(BaseModel):
@@ -35,10 +34,11 @@ class SkillEnabled(BaseModel):
     revision: int = Field(ge=1)
 
 
-def governance_router():
+def governance_router(*, personal=False):
     router = APIRouter(prefix='/api/v1/governance', dependencies=[Depends(require_admin)], tags=['governance'])
 
     def discovery(request):
+        from memory_center.platform.skill_discovery import SkillDiscovery
         manager = request.app.state.platform.governance
         return SkillDiscovery(manager.store, manager.base)
 
@@ -94,4 +94,7 @@ def governance_router():
         manager = request.app.state.platform.governance
         return await anyio.to_thread.run_sync(lambda: manager.call(tool, body.parameters))
 
+    if personal:
+        router.routes[:] = [r for r in router.routes if not r.path.startswith(
+            ('/api/v1/governance/skill-sources', '/api/v1/governance/discovered-skills'))]
     return router

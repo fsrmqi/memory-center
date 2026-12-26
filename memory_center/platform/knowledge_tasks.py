@@ -24,6 +24,8 @@ class KnowledgeTasks:
             if operation != 'organize':
                 raise CatalogError('CONTENT_KIND_INVALID', '知识刷新不支持智能治理')
             return self.enqueue_refresh(workspace_id)
+        if self.platform.profile == 'personal':
+            raise CatalogError('FORBIDDEN', '个人模式只支持知识刷新')
         if kind not in {'wiki', 'memory'}:
             raise CatalogError('CONTENT_KIND_INVALID', '请选择 Wiki 或记忆')
         with self.lock:
@@ -174,6 +176,8 @@ class KnowledgeTasks:
         task = self.store.get('knowledge_task', task_id)
         if task['kind'] == 'refresh':
             return self.run_refresh(task_id)
+        if self.platform.profile == 'personal':
+            raise CatalogError('FORBIDDEN', '个人模式不执行批量整理')
         if task.get('operation') == 'governance':
             from memory_center.platform.knowledge_governance import KnowledgeGovernance
             return KnowledgeGovernance(self.platform).run(task_id)
@@ -246,8 +250,12 @@ class KnowledgeTasks:
     async def loop(self):
         while not self.stopping:
             field = "payload::jsonb->>'status'" if self.store.db.url else "json_extract(payload,'$.status')"
+            extra = ''
+            if self.platform.profile == 'personal':
+                kind = "payload::jsonb->>'kind'" if self.store.db.url else "json_extract(payload,'$.kind')"
+                extra = f" AND {kind}='refresh'"
             with self.store.db.connection() as connection:
-                row = connection.execute(f"SELECT id FROM records WHERE kind='knowledge_task' AND {field}='queued' ORDER BY updated_at LIMIT 1").fetchone()
+                row = connection.execute(f"SELECT id FROM records WHERE kind='knowledge_task' AND {field}='queued'{extra} ORDER BY updated_at LIMIT 1").fetchone()
             if row:
                 await asyncio.to_thread(self.run, row[0])
             else:
@@ -261,6 +269,8 @@ class KnowledgeTasks:
             self.store.update('knowledge_task', task['id'], {'status': 'interrupted', 'finished_at': now()})
 
     def capture(self, workspace_id, source_id, content):
+        if self.platform.profile == 'personal':
+            raise CatalogError('FORBIDDEN', '个人模式不采集会话')
         self.platform.catalog.get(workspace_id)
         controls = self.store.list('capture_settings', workspace_id, limit=1)
         if not controls or not controls[0].get('enabled'):

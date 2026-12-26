@@ -49,6 +49,7 @@ class CredentialInput(Input):
     personal: Literal['', 'read', 'write'] = ''
     writable: bool = False
     tools: list[str] | None = None
+    search_sources: list[Literal['record', 'todo', 'review', 'personal_knowledge']] | None = None
     rate: int = Field(default=60, ge=1, le=600)
 
 
@@ -186,7 +187,7 @@ class DraftInput(Input):
     query: str = Field(min_length=1, max_length=1000)
 
 
-def platform_router():
+def platform_router(*, personal=False):
     router = APIRouter(prefix='/api/v1', dependencies=[Depends(require_admin)], tags=['platform'])
 
     def platform(request):
@@ -280,7 +281,8 @@ def platform_router():
 
     @router.post('/credentials', status_code=201)
     def issue(body: CredentialInput, request: Request):
-        return platform(request).access.issue(body.name, body.workspace_ids, body.writable, body.tools, body.rate, body.personal)
+        return platform(request).access.issue(body.name, body.workspace_ids, body.writable, body.tools, body.rate,
+                                              body.personal, body.search_sources)
 
     @router.delete('/credentials/{record_id}')
     def revoke(record_id: str, request: Request):
@@ -622,4 +624,7 @@ def platform_router():
     def audit(request: Request):
         return {'items': platform(request).store.list('audit', limit=200)}
 
+    if personal:
+        retired = {'knowledge-governance', 'organize', 'chat-model', 'capture-settings', 'session-candidates'}
+        router.routes[:] = [r for r in router.routes if not retired.intersection(r.path.split('/'))]
     return router
