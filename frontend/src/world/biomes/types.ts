@@ -1,5 +1,3 @@
-import type * as THREE from 'three'
-
 export type BiomeId =
   | 'study-courtyard'
   | 'qingming-scroll'
@@ -83,28 +81,4 @@ export interface ProjectedLabel {
   badgeCount?: number
   status?: string
   hovered?: boolean
-}
-
-export interface PickableAnchor {
-  id: string
-  name: string
-  subtitle: string
-  accent: string
-  labelTheme: 'light' | 'dark'
-  badgeCount?: number
-  status?: string
-  object: THREE.Object3D
-  labelOffsetY: number
-  onSelect: () => void
-}
-
-export interface BiomeTheme {
-  id: BiomeId
-  name: string
-  shortName: string
-  tagline: string
-  palette: BiomePalette
-  buildIslandMiniature(spec: IslandSpec): THREE.Group
-  buildContinentTerrain(spec: IslandSpec): THREE.Group
-  buildStructure(building: ContinentBuildingSpec): THREE.Group
 }

@@ -35,7 +35,7 @@ export const activeTraceTargets = ref<string[]>([])
 export async function refreshWorldEcosystem(workspaces: Workspace[]) {
   // 1. Running background index jobs
   try {
-    const jobsRes = await api('/jobs?limit=25')
+    const jobsRes = await api('/jobs?page=1&page_size=25')
     const runSet = new Set<string>()
     for (const j of jobsRes?.items || []) {
       if ((j.status === 'running' || j.status === 'queued') && j.workspace_id) {

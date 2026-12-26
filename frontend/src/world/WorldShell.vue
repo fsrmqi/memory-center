@@ -14,9 +14,8 @@ import {
   vitalityByWorkspace,
   type SearchHit,
 } from './data/worldStore'
-import { WorldEngine } from './engine/WorldEngine'
-import { mountContinentScene } from './scenes/ContinentBuilder'
-import { mountOverworldScene } from './scenes/OverworldBuilder'
+import { ScrollWorldEngine } from './engine/ScrollWorldEngine'
+import { astralMode, toggleAstralTheme } from './themeMode'
 import WorldDrawer from './WorldDrawer.vue'
 
 const props = defineProps<{
@@ -35,10 +34,8 @@ const stageEl = ref<HTMLElement | null>(null)
 const omniInput = ref<HTMLInputElement | null>(null)
 const labels = ref<ProjectedLabel[]>([])
 const activeIslandId = ref<string>(readRoute().params.get('island') || '')
-const astralMode = ref(false)
 const drawerTarget = ref<WorldDrawerTarget | null>(null)
 const inboxOpen = ref(false)
-const webglLost = ref(false)
 
 // Omnibar state (寻脉搜索 / 随手记)
 const omniMode = ref<'search' | 'note'>('search')
@@ -47,7 +44,7 @@ const omniBusy = ref(false)
 const searchHits = ref<SearchHit[] | null>(null)
 const highlightedIslandId = ref<string>('')
 
-let engine: WorldEngine | null = null
+let engine: ScrollWorldEngine | null = null
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const islands = computed<IslandSpec[]>(() =>
@@ -62,8 +59,7 @@ const activeIsland = computed<IslandSpec | null>(() => {
 function syncScene(keepCamera = false) {
   if (!engine) return
   if (activeIsland.value) {
-    mountContinentScene(
-      engine,
+    engine.mountContinent(
       {
         island: activeIsland.value,
         fallbackWorkspaceId: props.selected,
@@ -77,8 +73,7 @@ function syncScene(keepCamera = false) {
       keepCamera
     )
   } else {
-    mountOverworldScene(
-      engine,
+    engine.mountOverworld(
       {
         islands: islands.value,
         astralMode: astralMode.value,
@@ -91,9 +86,12 @@ function syncScene(keepCamera = false) {
 }
 
 function toggleAstralMode() {
-  astralMode.value = !astralMode.value
+  toggleAstralTheme()
   engine?.setAstralMode(astralMode.value)
 }
+watch(astralMode, val => {
+  engine?.setAstralMode(val)
+})
 
 function enterIsland(id: string) {
   drawerTarget.value = null
@@ -111,7 +109,7 @@ function enterIsland(id: string) {
 function returnToOverworld() {
   drawerTarget.value = null
   activeIslandId.value = ''
-  rememberRoute({ island: '' })
+  rememberRoute({ island: '', page: '', size: '', q: '', status: '', item: '', task: '', type: '' })
 }
 
 function handleLabelClick(labelId: string) {
@@ -177,6 +175,7 @@ function openSearchHit(hit: SearchHit) {
 }
 
 function handleKeydown(e: KeyboardEvent) {
+  if (document.querySelector('dialog[open]')) return
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     omniMode.value = 'search'
@@ -203,9 +202,7 @@ function handleKeydown(e: KeyboardEvent) {
     else if (drawerTarget.value) drawerTarget.value = null
     else if (activeIsland.value) returnToOverworld()
   } else if (e.key === 'r' || e.key === 'R') {
-    if (!engine) return
-    if (activeIsland.value) engine.flyTo([0, 11.8, 16.2], [0, 0.6, 0.4], 0.55)
-    else engine.flyTo([0, 15.2, 22.8], [0, 0.2, 0.5], 0.55)
+    engine?.resetCamera()
   }
 }
 
@@ -221,14 +218,11 @@ function syncRouteFromHash() {
 
 onMounted(() => {
   if (stageEl.value) {
-    engine = new WorldEngine(stageEl.value, {
+    engine = new ScrollWorldEngine(stageEl.value, {
       onLabels: next => {
         labels.value = next
       },
       onHover: () => {},
-      onContextLost: () => {
-        webglLost.value = true
-      },
       onBackgroundClick: () => {
         drawerTarget.value = null
         inboxOpen.value = false
@@ -269,7 +263,7 @@ watch(
     <div ref="stageEl" class="world-stage" />
 
     <!-- Projected Labels -->
-    <div class="world-labels" aria-hidden="true">
+    <div class="world-labels" role="region" aria-label="洲岛与建筑导览">
       <button
         v-for="lbl in labels"
         v-show="lbl.visible"
@@ -318,7 +312,7 @@ watch(
           <button
             type="button"
             class="world-hud-btn"
-            :class="{ 'has-letters': pendingLetters.length > 0 }"
+            :class="{ 'has-letters': pendingLetters.length > 0, 'popover-open': inboxOpen }"
             @click="inboxOpen = !inboxOpen; searchHits = null"
           >
             信笺匣
@@ -406,12 +400,6 @@ watch(
       </form>
     </div>
 
-    <!-- WebGL Fallback -->
-    <div v-if="webglLost" class="world-fallback">
-      <p>WebGL 渲染上下文已断开，可刷新或切至 2D 视图。</p>
-      <button type="button" class="world-hud-btn switch-2d" @click="emit('exit2d')">切至 2D 视图</button>
-    </div>
-
     <!-- Focused Scroll Drawer -->
     <WorldDrawer
       :target="drawerTarget"
@@ -433,11 +421,15 @@ watch(
   overflow: hidden;
   user-select: none;
   background: #dfd6c1;
-  transition: background 420ms ease;
+  color: #1f2d2a;
+  color-scheme: light;
+  transition: background 420ms ease, color 280ms ease;
 }
 
 .world-shell.astral {
   background: #060b14;
+  color: #f1f5f9;
+  color-scheme: dark;
 }
 
 .world-stage {
@@ -532,7 +524,7 @@ watch(
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   color: #1f2d2a;
-  z-index: 15;
+  z-index: 25;
   transition: background 280ms ease, color 280ms ease, border-color 280ms ease;
 }
 
@@ -577,9 +569,9 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  border: 1px solid rgba(82, 102, 92, 0.25);
-  background: rgba(255, 255, 255, 0.45);
-  color: inherit;
+  border: 1px solid rgba(82, 102, 92, 0.3);
+  background: rgba(255, 252, 244, 0.72);
+  color: #1f2d2a;
   border-radius: 999px;
   padding: 5px 12px;
   font-size: 12px;
@@ -588,9 +580,22 @@ watch(
   transition: all 160ms ease;
 }
 
+.world-hud-btn.popover-open {
+  background: #275950;
+  border-color: #275950;
+  color: #f8f5ec;
+}
+
 .world-shell.astral .world-hud-btn {
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #f1f5f9;
+}
+
+.world-shell.astral .world-hud-btn.popover-open {
+  background: #d97706;
+  border-color: #d97706;
+  color: #0b1220;
 }
 
 .world-hud-btn:hover {
@@ -636,16 +641,16 @@ watch(
   overflow-y: auto;
   padding: 14px;
   border-radius: 16px;
-  background: rgba(251, 246, 235, 0.96);
-  border: 1px solid rgba(92, 110, 98, 0.28);
+  background: #fbf6eb;
+  border: 1px solid rgba(92, 110, 98, 0.34);
   color: #1f2d2a;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.26);
   z-index: 30;
 }
 
 .world-shell.astral .inbox-popover {
-  background: rgba(13, 23, 38, 0.95);
-  border-color: rgba(251, 191, 36, 0.28);
+  background: #0d1726;
+  border-color: rgba(251, 191, 36, 0.32);
   color: #f1f5f9;
 }
 
@@ -740,43 +745,51 @@ watch(
   gap: 8px;
   padding: 6px 8px;
   border-radius: 999px;
-  background: rgba(251, 246, 235, 0.88);
-  border: 1px solid rgba(82, 102, 92, 0.3);
+  background: rgba(251, 246, 235, 0.94);
+  border: 1px solid rgba(82, 102, 92, 0.34);
+  color: #1f2d2a;
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   box-shadow: 0 12px 34px rgba(25, 38, 34, 0.18);
 }
 
 .world-shell.astral .omnibar {
-  background: rgba(10, 18, 32, 0.86);
-  border-color: rgba(251, 191, 36, 0.32);
+  background: rgba(10, 18, 32, 0.9);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #f1f5f9;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
 }
 
 .omni-modes {
   display: inline-flex;
-  background: rgba(128, 128, 128, 0.12);
+  background: rgba(39, 89, 80, 0.1);
   border-radius: 999px;
   padding: 2px;
   flex-shrink: 0;
 }
 
+.world-shell.astral .omni-modes {
+  background: rgba(255, 255, 255, 0.08);
+}
+
 .omni-modes button {
   border: none;
   background: transparent;
-  color: inherit;
+  color: #2c3e39;
   font-size: 12px;
   font-weight: 600;
   padding: 5px 10px;
   border-radius: 999px;
   cursor: pointer;
-  opacity: 0.7;
+}
+
+.world-shell.astral .omni-modes button {
+  color: #cbd5e1;
 }
 
 .omni-modes button.active {
   background: #275950;
-  color: #fff;
-  opacity: 1;
+  color: #ffffff;
 }
 
 .world-shell.astral .omni-modes button.active {
@@ -790,9 +803,21 @@ watch(
   border: none;
   outline: none;
   background: transparent;
-  color: inherit;
+  color: #1f2d2a;
   font-size: 13px;
   padding: 4px 6px;
+}
+
+.omnibar input::placeholder {
+  color: rgba(31, 45, 42, 0.58);
+}
+
+.world-shell.astral .omnibar input {
+  color: #f8fafc;
+}
+
+.world-shell.astral .omnibar input::placeholder {
+  color: rgba(226, 232, 240, 0.55);
 }
 
 .omni-submit {

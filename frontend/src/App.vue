@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WorldDrawerTarget } from './world/biomes/types'
+import { astralMode, toggleAstralTheme } from './world/themeMode'
 const WorldShell = defineAsyncComponent(() => import('./world/WorldShell.vue'))
 import Confirmation from './components/Confirmation.vue'
 import SubmittedTask from './components/SubmittedTask.vue'
@@ -130,8 +131,11 @@ details.nav-group > summary { cursor: pointer; }
 details.nav-group button { width: 100%; }
 .nav-items { display: grid; gap: 4px; }
 .sub-strip { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
-.sub-strip button { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-secondary); font-size: 13px; cursor: pointer; }
-.sub-strip button.current { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.sub-strip button { padding: 6px 13px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-secondary); font-size: 13px; cursor: pointer; }
+.sub-strip button.current { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; font-weight: 600; }
+.header-controls { display: flex; align-items: center; gap: 8px; }
+.theme-pill { border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 600; border: 1px solid var(--line-control); background: var(--surface); color: var(--ink-secondary); }
+.theme-pill.world-jump { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
 .shortcut-hint { margin-left: auto; font-size: 11px; opacity: 0.65; font-family: ui-monospace, SFMono-Regular, monospace; }
 .group-current > summary { color: var(--accent); }
 .recent-activities { position: relative; margin: 0; }
@@ -143,6 +147,7 @@ details.nav-group button { width: 100%; }
 }
 .message { pointer-events: none; z-index: 60; }
 .message button { pointer-events: auto; }
+.world-connecting { position: fixed; inset: 0; display: grid; place-items: center; background: #e6dcc5; color: #263e36; font-size: 14px; letter-spacing: 0.04em; }
 @media (max-width: 700px) {
   aside { position: relative; z-index: 9; }
   aside > nav { flex-wrap: wrap; overflow: visible; }
@@ -157,7 +162,8 @@ details.nav-group button { width: 100%; }
 }
 </style>
 <template><Confirmation/>
-<WorldShell v-if="section==='world'&&authenticated" :workspaces="workspaces" :selected="selected" :local-auth="status?.auth_mode==='local'" @exit2d="exitWorld" @select-workspace="chooseProject($event)" @refresh-workspaces="action(refresh,'')"/>
+<div v-if="section==='world'&&connectionState==='checking'" class="world-connecting" role="status">正在展卷连接…</div>
+<WorldShell v-else-if="section==='world'&&authenticated" :workspaces="workspaces" :selected="selected" :local-auth="status?.auth_mode==='local'" @exit2d="exitWorld" @select-workspace="chooseProject($event)" @refresh-workspaces="action(refresh,'')"/>
 <div v-else class="shell"><aside><div class="brand"><span class="logo">M</span>Memory Center</div><nav aria-label="主导航">
   <div class="nav-group" role="group" aria-label="常用空间">
     <button :class="{current:section==='personal'}" :aria-current="section==='personal'?'page':undefined" :disabled="!authenticated" @click="navigatePersonal(personalView)">
@@ -194,20 +200,21 @@ details.nav-group button { width: 100%; }
   <div><h1>无法连接 Memory Center</h1><p>请检查服务是否已启动。</p></div>
   <button class="primary" @click="connect">重新连接</button>
 </section>
-<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">管理中心</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':'全局管理'}}</span>
+<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">山水书院</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><div class="header-controls"><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':'全局管理'}}</span><button type="button" class="theme-pill" @click="toggleAstralTheme">{{astralMode?'✦ 星宿宣墨':'⛰ 青绿宣纸'}}</button><button type="button" class="theme-pill world-jump" @click="enterWorld">返回 3D 山水</button>
   <details class="recent-activities" v-if="activities.length" @toggle="activityOpen=($event.target as HTMLDetailsElement).open">
     <summary>后台活动 · {{activities.length}}</summary>
     <div v-if="activityOpen" class="activity-panel">
       <SubmittedTask v-for="item in activities" :key="item.type+item.task.id" :task="item.task" :type="item.type"
         dismissible @dismiss="activities=activities.filter(entry=>entry!==item)"/>
     </div>
-  </details></div><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div v-if="section==='personal'" class="sub-strip" role="tablist" aria-label="个人空间视图">
+  </details></div></div><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div v-if="section==='personal'" class="sub-strip" role="tablist" aria-label="个人空间视图">
   <button v-for="item in personalMenu" :key="item.id" role="tab" :aria-selected="personalView===item.id" :class="{current:personalView===item.id}" @click="navigatePersonal(item.id)">{{item.label}}</button>
 </div>
 <div v-else-if="isKnowledgeHub" class="sub-strip" role="tablist" aria-label="知识库视图">
   <button v-for="tab in knowledgeTabs" :key="tab.id" role="tab" :aria-selected="section===tab.id" :class="{current:section===tab.id}" @click="navigate(tab.id)">{{tab.label}}</button>
 </div>
 <div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="selected" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
+</main></div>
 <Transition name="feedback">
   <div v-if="failure||notice" :class="['message',failure?'error':'success']">
     <span class="message-icon" aria-hidden="true">
@@ -217,13 +224,6 @@ details.nav-group button { width: 100%; }
       </svg>
     </span>
     <span :role="failure?'alert':'status'" v-arrive:replace="failure||notice">{{failure||notice}}</span>
-    <button v-if="!failure&&undoAction" @click="runUndo">{{undoAction.label}}</button>
-    <button @click="failure='';notice='';undoAction=null" aria-label="关闭消息">关闭</button>
-  </div>
-</Transition></main></div>
-<Transition name="feedback">
-  <div v-if="section==='world'&&authenticated&&(failure||notice)" :class="['message',failure?'error':'success']" style="position:fixed;bottom:78px;left:50%;transform:translateX(-50%);">
-    <span :role="failure?'alert':'status'">{{failure||notice}}</span>
     <button v-if="!failure&&undoAction" @click="runUndo">{{undoAction.label}}</button>
     <button @click="failure='';notice='';undoAction=null" aria-label="关闭消息">关闭</button>
   </div>

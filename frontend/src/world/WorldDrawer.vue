@@ -101,19 +101,21 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
 <style scoped>
 .world-drawer {
   position: absolute;
-  top: 64px;
-  right: 16px;
-  bottom: 16px;
-  width: min(680px, 56vw);
-  max-width: calc(100vw - 32px);
+  top: 68px;
+  right: 18px;
+  bottom: 18px;
+  width: min(660px, 54vw);
+  max-width: calc(100vw - 36px);
   display: flex;
   flex-direction: column;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-accent);
+  border-top: 3px solid var(--accent-fill);
   border-radius: 16px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 20px 54px var(--overlay-shadow);
+  color: var(--ink);
   overflow: hidden;
   z-index: 20;
 }
@@ -123,9 +125,9 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
+  padding: 13px 20px;
   border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  background: color-mix(in srgb, var(--surface-alt) 72%, var(--surface));
 }
 
 .world-drawer-titles {
@@ -134,8 +136,10 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
 
 .world-drawer-titles h3 {
   margin: 0;
-  font-size: 15px;
-  line-height: 1.3;
+  font-size: 16px;
+  line-height: 1.35;
+  font-family: "Songti SC", "STSong", "Noto Serif SC", "PingFang SC", serif;
+  letter-spacing: 0.02em;
   color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
@@ -157,26 +161,73 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
 
 .world-btn-ghost,
 .world-btn-close {
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink);
-  border-radius: 8px;
-  padding: 6px 10px;
+  border: 1px solid var(--line-control);
+  background: var(--surface-raised);
+  color: var(--ink-secondary);
+  border-radius: 999px;
+  padding: 5px 12px;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
+  transition: all 150ms ease;
 }
 
 .world-btn-ghost:hover,
 .world-btn-close:hover {
   border-color: var(--accent);
   color: var(--accent);
+  background: var(--surface-hover);
 }
 
 .world-drawer-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 18px 24px;
+  padding: 14px 20px 26px;
+}
+
+/* Harmonize embedded 2D views inside the scroll drawer */
+.world-drawer-body :deep(.page-title) {
+  padding: 6px 0 16px;
+}
+
+.world-drawer-body :deep(.page-title h1) {
+  font-size: 20px;
+}
+
+.world-drawer-body :deep(.library-layout),
+.world-drawer-body :deep(.knowledge-columns),
+.world-drawer-body :deep(.personal-grid) {
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+
+.world-drawer-body :deep(.reader-panel) {
+  position: static;
+  min-height: 260px;
+  max-height: none;
+}
+
+.world-drawer-body :deep(.reader-empty) {
+  min-height: 220px;
+  padding: 24px;
+}
+
+.world-drawer-body :deep(.entry-list) {
+  max-height: 280px;
+}
+
+.world-drawer-body :deep(.table-wrap table) {
+  min-width: 100%;
+}
+
+.world-drawer-body :deep(.form-panel),
+.world-drawer-body :deep(.detail),
+.world-drawer-body :deep(.search-panel),
+.world-drawer-body :deep(.library-list),
+.world-drawer-body :deep(.reader-panel) {
+  background: var(--surface-raised);
+  border-color: var(--line);
 }
 
 .world-drawer-enter-active,
