@@ -609,9 +609,16 @@ def write_code_graph_sqlite(directory: Path, graph: dict) -> Path:
         conn.execute('CREATE INDEX idx_cg_edge_tgt ON cg_edges(target)')
         conn.execute('CREATE INDEX idx_cg_unres_pc ON cg_unresolved(path, caller)')
         # Index candidate names even when the resolver has no target id.
-        conn.execute('CREATE TABLE cg_pending(name TEXT, path TEXT, PRIMARY KEY(name,path)) WITHOUT ROWID')
-        conn.executemany('INSERT OR IGNORE INTO cg_pending VALUES(?,?)',
-                         ((callee.rsplit('.', 1)[-1], path) for path, _, callee, _, _ in unresolved_rows))
+        # Store each long project-relative path once, even for high fan-out files.
+        paths = {path: i for i, path in enumerate(dict.fromkeys(r[0] for r in unresolved_rows), 1)}
+        conn.execute('CREATE TABLE cg_pending_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL)')
+        conn.executemany('INSERT INTO cg_pending_files(path,file_id) VALUES(?,?)', paths.items())
+        conn.execute('''CREATE TABLE cg_pending_refs(name TEXT NOT NULL, file_id INTEGER NOT NULL,
+                        PRIMARY KEY(name,file_id)) WITHOUT ROWID''')
+        conn.executemany('INSERT OR IGNORE INTO cg_pending_refs VALUES(?,?)',
+                         ((callee.rsplit('.', 1)[-1], paths[path]) for path, _, callee, _, _ in unresolved_rows))
+        conn.execute('''CREATE VIEW cg_pending AS SELECT r.name, f.path FROM cg_pending_refs r
+                        JOIN cg_pending_files f ON r.file_id=f.file_id''')
         conn.commit()
     finally:
         conn.close()

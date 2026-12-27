@@ -38,7 +38,7 @@ def measure(source: Path, *, stride: int = 1):
             dst INTEGER NOT NULL, confidence REAL, metadata TEXT, opaque TEXT NOT NULL)''')
         db.execute("""INSERT INTO compact
             SELECT s.k, e.type, d.k, e.confidence, e.metadata_json,
-                   CASE WHEN e.id=e.type||':'||e.source_id||'->'||e.target_id THEN '' ELSE e.id END
+                   CASE WHEN e.id=e.type||':'||e.source_id||'->'||e.target_id THEN '' ELSE '!'||e.id END
               FROM original e
               JOIN dictionary s ON s.external=e.source_id
               JOIN dictionary d ON d.external=e.target_id""")
@@ -47,7 +47,7 @@ def measure(source: Path, *, stride: int = 1):
         db.execute('CREATE INDEX compact_kind ON compact(kind)')
         compact_seconds = time.perf_counter() - start
         db.execute("""CREATE TEMP VIEW restored AS SELECT
-             CASE WHEN opaque='' THEN kind||':'||s.external||'->'||d.external ELSE opaque END AS id,
+             CASE WHEN opaque='' THEN kind||':'||s.external||'->'||d.external ELSE substr(opaque,2) END AS id,
              s.external AS source_id, d.external AS target_id, kind AS type, confidence, metadata AS metadata_json
              FROM compact JOIN dictionary s ON s.k=src JOIN dictionary d ON d.k=dst""")
         count = db.execute('SELECT count(*) FROM original').fetchone()[0]

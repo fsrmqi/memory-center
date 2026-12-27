@@ -8,6 +8,7 @@ import pytest
 from memory_center.core.foundation.models import ServiceConfig, WorkspaceConfig
 from memory_center.core.storage.graph import GraphEdge, GraphNode
 from memory_center.core.storage.runtime import RuntimeStore
+from memory_center.platform.code_graph import write_code_graph_sqlite
 from memory_center.platform.incremental_index import reference_seeds, seed_facts
 from memory_center.platform.jobs import assign_all_services, assign_services
 from memory_center.platform.source_events import SourceEvents
@@ -67,15 +68,15 @@ def test_snapshot_wal_and_dictionary_roundtrip(tmp_path):
     dst = tmp_path / 'snapshot'
     path = src / 'graph/graph.db'
     with RuntimeStore(path) as graph:
-        graph.bulk_write([], [GraphEdge('opaque-id', 'a', 'b', 'REF'), GraphEdge('REF:a->b', 'a', 'b', 'REF')])
+        graph.bulk_write([], [GraphEdge(key, 'a', 'b', 'REF') for key in ('', 'opaque-id', 'REF:a->b')])
         seed_facts(src, dst)
         copy = dst / 'graph/graph.db'
         assert not copy.samefile(path)
-        assert measure(copy)['edges'] == 2
+        assert measure(copy)['edges'] == 3
         with closing(sqlite3.connect(copy)) as db:
             db.execute('delete from edges')
             db.commit()
-        assert graph.connect().execute('select count(*) from edges').fetchone()[0] == 2
+        assert graph.connect().execute('select count(*) from edges').fetchone()[0] == 3
 
 
 def test_pending_dependency_after_new_method(tmp_path):
@@ -134,3 +135,57 @@ def test_java_whitespace_stops_propagation(service):
     assert task['incremental']['facts_unchanged']
     assert task['incremental']['narrow_affected_files'] == 1
     assert task['measurements']['phase_ms']['code_graph'] >= 0
+
+
+def test_pending_paths_are_deduplicated_and_indexed(tmp_path):
+    unresolved = [dict(path=path, caller='x', callee='api.save', line=i, reason='missing')
+                  for i, path in enumerate(('a', 'a', 'b'), 1)]
+    path = write_code_graph_sqlite(tmp_path, dict(symbols=[], edges=[], coverage={}, unresolved=unresolved))
+    with closing(sqlite3.connect(path)) as db:
+        query = "SELECT path FROM cg_pending WHERE name='save'"
+        assert sorted(db.execute(query)) == [('a',), ('b',)]
+        assert db.execute("SELECT count(*) FROM cg_unresolved").fetchone()[0] == 3
+        assert any('PRIMARY KEY' in row[-1] and 'name' in row[-1]
+                   for row in db.execute('EXPLAIN QUERY PLAN ' + query))
+
+
+def test_unsupported_reflink_uses_independent_backup(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip('fcntl')
+    source = tmp_path / 'source'
+    target = tmp_path / 'target'
+    path = Path('graph/graph.db')
+    (source / path).parent.mkdir(parents=True)
+    with closing(sqlite3.connect(source / path)) as db:
+        db.execute('CREATE TABLE facts AS SELECT 17 AS value')
+        db.commit()
+
+    calls = []
+
+    def unsupported(dest, request, src):
+        calls.append(request)
+        raise OSError('reflink not supported')
+
+    monkeypatch.setattr(fcntl, 'ioctl', unsupported)
+    assert seed_facts(source, target) == 'backup'
+    assert calls == [0x40049409]
+    assert not (target / path).samefile(source / path)
+    with closing(sqlite3.connect(target / path)) as db:
+        assert db.execute('SELECT value FROM facts').fetchone() == (17,)
+
+
+def test_failed_last_batch_restores_graph_and_indexes(tmp_path):
+    with RuntimeStore(tmp_path / 'graph.db') as graph:
+        graph.bulk_write([GraphNode('old', 'Class', 'old')], [GraphEdge('old', 'old', 'old', 'REF')])
+        db = graph.connect()
+        indexes = "SELECT name FROM sqlite_master WHERE type='index' ORDER BY name"
+        before = db.execute(indexes).fetchall()
+        db.execute("""CREATE TEMP TRIGGER fail_last BEFORE INSERT ON edges
+                      WHEN NEW.id='last' BEGIN SELECT RAISE(ABORT,'last batch'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match='last batch'):
+            with graph.rebuild_stream(batch_size=1) as (nodes, edges):
+                nodes.append(GraphNode('new', 'Class', 'new'))
+                for key in ('first', 'last'):
+                    edges.append(GraphEdge(key, 'new', 'new', 'REF'))
+        assert db.execute(indexes).fetchall() == before
+        for table in ('nodes', 'edges'):
+            assert [row[0] for row in db.execute(f'SELECT id FROM {table}')] == ['old']

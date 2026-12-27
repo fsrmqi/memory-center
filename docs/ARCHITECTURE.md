@@ -1219,3 +1219,41 @@ English: A separate durable knowledge queue refreshes non-code retrieval rows at
 ### 项目向量范围 / Project embedding scope
 
 `platform/project_embedding.py` 独立保存项目范围与修订。索引只向量化所选分块，发布事务校验修订；关闭时跳过模型及向量缓存维护，仍发布代码图与关键词分块。知识刷新遵守同一范围。检索在数据库 Top-K／SQLite 扫描预算前过滤知识范围；关闭立即退回关键词，启用或扩大范围检测实际发布覆盖并提示重建。全局嵌入模型、聊天模型和重排模型仍独立维护。
+
+<a id="index-b32"></a>
+## b32 索引策略与验证 / Indexing and verification
+
+| 检查结果 / Condition | 后端动作 / Action |
+| --- | --- |
+| 源码、知识、配置一致且基线健康 / Healthy, unchanged inputs | 二次检查后复用当前代际 / Recheck and reuse the active generation |
+| 仅知识变化且向量配置兼容 / Knowledge-only change with compatible embeddings | 锁内校验代际，事务替换知识分块与检索数据 / Check the generation under lock and replace knowledge search rows transactionally |
+| 小范围 Java 修改，含位置的解析事实一致 / Identical Java facts including positions | 仅更新涉及文件的服务事实，Feign 等不确定情况继续分析 / Limit service fact updates to edited files, excluding uncertain cases such as Feign |
+| 其它内容修改 / Other edits | 用新旧引用和未解析名称定位调用方，再追踪反向依赖 / Seed reverse traversal with resolved and pending references across both snapshots |
+| 新增、删除、移动、超出预算或缺少必要的引用索引 / Added, removed, moved, over budget or missing required reference index | 全局重新解析服务关系 / Recompute service relations globally |
+
+通用代码图仍会在源码变化时重建。未解析引用按名称与文件编号去重，原始证据行保留。构建完整服务图时，节点和关系分别使用 8 MiB 的内存缓冲阈值，超出后写入临时文件。该阈值不代表进程内存上限。Linux 文件事件只触发提前复查，监听不可用时保留定时扫描。
+
+The generic code graph is still rebuilt on source changes. Pending references deduplicate names and file numbers while preserving evidence rows. Full service graph writes use two separate spools with 8 MiB rollover thresholds, not a process memory limit. Linux notifications are hints. Periodic scans remain enabled.
+
+任务的 `measurements.phase_ms` 为分段耗时，`worker_peak_bytes` 是当前工作进程生命周期的峰值，`worker_io` 是可获取的进程 I/O 变化。后两项不覆盖整个容器。复测时使用相同源码快照、配置和并发度，先在空数据目录构建，再立即运行一次，核对代际、文件数、分块数以及关键词和符号查询。使用 `python -m pytest tests/service/test_index_pipeline.py tests/service/test_index_equivalence.py` 验证增量与冷建、取消回滚、知识更新和备份回退。
+
+Compare cold and unchanged runs in an isolated data directory with identical inputs and concurrency. Check generation identity, file and chunk counts, keyword and symbol queries. Worker peak memory is a process lifetime high-water mark. Worker I/O deltas and peak memory exclude child processes.
+
+`python scripts/bench_edge_dictionary.py graph.db` 以只读方式连接源库，临时库同时存放两种布局，需预留磁盘空间。逐行还原校验后报告关系表、字典及相关索引占用。可用 `--stride 100` 抽样。结果不代表整个项目的节省比例。
+
+The optional benchmark opens its input read-only and needs temporary disk space for both layouts. It validates restored edge fields and compares table and index pages, including the dictionary. Use `--stride 100` for sampling. This does not measure whole-project savings.
+
+### 隔离实测 / Isolated measurements
+
+OrbStack，SQLite，4 个文件解析 worker，关闭向量化。按项目从空目录开始，复查时未修改输入。以下为每版一次对照，耗时包含发布，空间取复查后单个代际的磁盘占用，不含共享数据库与跨代缓存。
+
+OrbStack with SQLite, four file workers and embeddings off. Each project starts cold and repeats with unchanged inputs. Single runs include publication. Disk usage covers one generation after recheck, excluding shared databases and caches.
+
+| 文件 / Files | 分块 / Chunks | 冷建 / Cold b31 → b32 (s) | 复查 / Unchanged b31 → b32 (s) | 代际 / Generation b31 → b32 (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,391 | 22,816 | 28.81 → 29.43 | 0.38 → 0.34 | 784,404,480 → 785,973,248 |
+| 25,669 | 126,343 | 250.06 → 235.94 | 9.07 → 2.61 | 4,983,492,608 → 4,987,830,272 |
+
+两次构建的文件与分块数量一致，关键词和符号查询均有命中。大项目冷建中通用图与服务图分别耗时 80.81 秒和 132.13 秒。单次结果无法证明稳定加速，也不等同于逐条校验全部图关系。
+
+File and chunk counts matched, and keyword and symbol lookups returned results. The larger build spent 80.81 s on the generic graph and 132.13 s on the service graph. Single runs do not establish repeatable speedups or edge-by-edge equivalence.

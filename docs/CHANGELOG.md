@@ -1,5 +1,13 @@
 # Changelog / 更新日志
 
+## 6.0.0b32 — 按变化范围更新索引 / Change-aware indexing
+
+- 仅知识变化且向量配置兼容时，在现有代际内更新知识检索数据。未变化的源码复用索引，手动检查仍校验文件内容。Linux 文件事件只用于提前检查，定时核验继续运行。
+- 按目录复用服务归属。Java 解析事实完全相同时缩小更新范围，否则结合新旧图检查已解析和未解析的引用。完整图分批写入，局部更新跳过未变化的关系。文件系统不支持写时复制或有待合并的 WAL 时使用 SQLite 在线备份。
+- 任务记录阶段耗时及可用的工作进程资源指标。新增只读输入的关系表编码实验，未迁移线上格式。详见[索引策略与验证](ARCHITECTURE.md#index-b32)。
+- Refresh knowledge in the current generation when code and embedding settings permit. Linux file events bring checks forward without replacing periodic verification. Cache directory ownership, compare Java facts and track unresolved callers across snapshots.
+- Batch full graph writes, avoid rewriting identical relations and fall back to SQLite backup when cloning is unsuitable. Jobs report phase timings and available worker metrics. The edge encoding benchmark uses a private database and does not migrate live data.
+
 ## 6.0.0b31 — 增量图一致性与缺行修复 / Incremental graph consistency and missing-row recovery
 
 - 文件内容修改时递归追踪所有入边和分派实现，超过范围上限时重新解析全图关系。新增、删除和移动文件也会重新解析全图关系，确保之前未解析的引用可以重新绑定。最后一个引用移除后清理无文件归属的推断方法。
