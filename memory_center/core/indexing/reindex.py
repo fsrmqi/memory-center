@@ -1055,6 +1055,7 @@ def _merge_index_rows(
     return kept + refreshed
 
 
+_IGNORED_DIST_DIRS = frozenset({"dist", "dist-stage", "dist-prod", "dist-dev", "dist-test", "dist-build", "dist-ssr"})
 _GENERATED_ARTIFACT_SUFFIXES = (
     ".min.js", ".min.mjs", ".min.cjs", ".min.css", ".bundle.js", ".js.map", ".css.map",
 )
@@ -1063,8 +1064,8 @@ _GENERATED_ARTIFACT_SUFFIXES = (
 def walk_project(root: Path) -> Iterable[Path]:
     import os
     for dirpath, dirnames, filenames in os.walk(root):
-        # Prune ignored directories and dist-* build outputs so os.walk doesn't descend into them
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("dist-")]
+        # Prune ignored directories and known frontend dist-* build outputs (not dist-lock/dist-cache/etc.)
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and d not in _IGNORED_DIST_DIRS]
         for filename in filenames:
             if filename.lower().endswith(_GENERATED_ARTIFACT_SUFFIXES):
                 continue
@@ -1275,6 +1276,54 @@ def _decode_java_result(payload: dict[str, Any], project: str, rel: str, path: P
             "mq": list(payload.get("mq") or [])}
 
 
+def parse_java_artifacts_from_text(
+    project: str,
+    rel: str,
+    text: str,
+    *,
+    java_root: Any = None,
+    java_parser: Any = None,
+) -> dict[str, Any]:
+    """Extract Java symbol/API/MQ/Feign metadata, optionally reusing a pre-parsed tree-sitter root."""
+    if java_root is not None and java_parser is not None and hasattr(java_parser, "parse_from_tree"):
+        parsed = java_parser.parse_from_tree(java_root, text, rel)
+        symbol = JavaSymbol(
+            project=project,
+            file=rel,
+            package=parsed.package,
+            imports=parsed.imports,
+            classes=parsed.classes,
+            interfaces=parsed.interfaces,
+            type_kinds=parsed.type_kinds,
+            type_supertypes=parsed.type_supertypes,
+            methods=parsed.methods,
+            method_signatures=parsed.method_signatures,
+            fields=parsed.fields,
+            class_lines=parsed.class_lines,
+            interface_lines=parsed.interface_lines,
+            method_lines=parsed.method_lines,
+            field_lines=parsed.field_lines,
+            annotations=parsed.annotations,
+            field_types=parsed.field_types,
+            constants=parsed.constants,
+            method_variable_types=parsed.method_variable_types,
+            bean_injections=parsed.bean_injections,
+            method_calls=parsed.method_calls,
+            dto_field_usages=parsed.dto_field_usages,
+            config_usages=parsed.config_usages,
+            data_resources=parsed.data_resources,
+            parser=getattr(java_parser, "selected_parser", getattr(java_parser, "name", "tree_sitter")),
+        )
+    else:
+        symbol = parse_java_symbols(project, rel, text)
+    apis = [to_dict(x) for x in parse_controllers(project, rel, text, symbol)]
+    mq = [to_dict(x) for x in parse_mq_endpoints(project, rel, text, symbol)]
+    mq.extend(to_dict(x) for x in parse_mq_producers(project, rel, text))
+    symbol_payload = to_dict(symbol)
+    has_feign = "FeignClient" in symbol.annotations
+    return {"symbol": symbol, "symbol_payload": symbol_payload, "apis": apis, "mq": mq, "feign": has_feign}
+
+
 def _parse_java_file(
     project: str,
     rel: str,
@@ -1304,13 +1353,12 @@ def _parse_java_file(
                 return _decode_java_result(cached, project, rel, path)
         if text is None:
             text = safe_read(path)
-        symbol = parse_java_symbols(project, rel, text)
-        apis = [to_dict(x) for x in parse_controllers(project, rel, text, symbol)]
-        mq = [to_dict(x) for x in parse_mq_endpoints(project, rel, text, symbol)]
-        mq.extend(to_dict(x) for x in parse_mq_producers(project, rel, text))
-        # 与原实现保持同一求值顺序：上面的解析器可能补齐 symbol，故产物在全部解析之后生成。
-        symbol_payload = to_dict(symbol)
-        has_feign = "FeignClient" in symbol.annotations
+        artifacts = parse_java_artifacts_from_text(project, rel, text)
+        symbol = artifacts["symbol"]
+        symbol_payload = artifacts["symbol_payload"]
+        apis = artifacts["apis"]
+        mq = artifacts["mq"]
+        has_feign = artifacts["feign"]
         if cache is not None:
             cache.put(project, rel, digest,
                       value={"symbol": symbol_payload, "apis": apis, "mq": mq, "feign": has_feign})
@@ -1941,6 +1989,18 @@ def build_graph_store(
         }
         field_locations: dict[str, list[str]] = {}
         field_locations_by_class: dict[tuple[str, str], list[str]] = {}
+        # 从全量 resolver_symbols 预构建 class/field 位置表，确保局部窄增量（graph_path_only）
+        # 仍能解析跨文件 IMPORTS / READS_FIELD / DISPATCHES_TO / INJECTS_BEAN，避免生成幻影 Bean 节点。
+        for sym in resolver_symbols:
+            proj = sym.get("project", "")
+            sfile = sym.get("file", "")
+            for cls in sym.get("classes", []) + sym.get("interfaces", []):
+                cid = node_id("Class", proj, cls)
+                class_locations.setdefault(cls, []).append({"id": cid, "project": proj, "file": sfile})
+                for fld in sym.get("fields", []):
+                    field_id = node_id("Field", proj, cls, fld)
+                    field_locations.setdefault(fld, []).append(field_id)
+                    field_locations_by_class.setdefault((cls, fld), []).append(field_id)
         field_type_by_file: dict[str, dict[str, str]] = {}
         call_resolver = JavaCallResolver(build_java_class_index(resolver_symbols))
 
@@ -1973,7 +2033,6 @@ def build_graph_store(
             field_lines = sym.get("field_lines", {})
             for cls in sym.get("classes", []) + sym.get("interfaces", []):
                 cid = node_id("Class", sym["project"], cls)
-                class_locations.setdefault(cls, []).append({"id": cid, "project": sym["project"], "file": sym["file"]})
                 class_line = int(class_lines.get(cls) or interface_lines.get(cls) or 0)
                 nodes.append(
                     GraphNode(
@@ -2002,8 +2061,6 @@ def build_graph_store(
                     edges.append(GraphEdge(edge_id("DECLARES", cid, mid), cid, mid, "DECLARES", 1.0, {"evidence": "method declaration"}))
                 for fld in sym.get("fields", []):
                     field_id = node_id("Field", sym["project"], cls, fld)
-                    field_locations.setdefault(fld, []).append(field_id)
-                    field_locations_by_class.setdefault((cls, fld), []).append(field_id)
                     field_line = int(field_lines.get(fld) or 0)
                     nodes.append(GraphNode(field_id, "Field", f"{cls}.{fld}", sym["project"], sym["file"], field_line, metadata={"type": sym.get("field_types", {}).get(fld)}))
                     edges.append(GraphEdge(edge_id("DECLARES", cid, field_id), cid, field_id, "DECLARES", 1.0, {"evidence": "field declaration"}))

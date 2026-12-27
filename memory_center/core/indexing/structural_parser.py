@@ -129,15 +129,7 @@ class TreeSitterStructuralParser:
         walker = _WALKERS.get(self.language_name)
         if walker is None:
             return empty
-        prev_ctx = getattr(_SOURCE_BYTES_CTX, "current", None)
-        _SOURCE_BYTES_CTX.current = (source, source_bytes)
-        try:
-            result = walker(tree.root_node, source)
-            result.raw['parse_status'] = 'partial' if tree.root_node.has_error else 'parsed'
-            result.raw['syntax_errors'] = bool(tree.root_node.has_error)
-            _import_bindings(tree.root_node, source, result)
-        finally:
-            _SOURCE_BYTES_CTX.current = prev_ctx
+        result = walk_structural_from_tree(self.language_name, tree.root_node, source, source_bytes)
         with self._diagnostics_lock:
             self._parse_count += 1
         return result
@@ -146,6 +138,23 @@ class TreeSitterStructuralParser:
 # ── Walker helpers ──────────────────────────────────────────────────────────
 
 _SOURCE_BYTES_CTX = threading.local()
+
+
+def walk_structural_from_tree(language_name: str, root: Any, source: str, source_bytes: bytes) -> StructuralParseResult:
+    """Walk an already-parsed tree-sitter root node (reused by P3c single-pass Java parsing)."""
+    walker = _WALKERS.get(language_name)
+    if walker is None:
+        return StructuralParseResult(language=language_name)
+    prev_ctx = getattr(_SOURCE_BYTES_CTX, "current", None)
+    _SOURCE_BYTES_CTX.current = (source, source_bytes)
+    try:
+        result = walker(root, source)
+        result.raw['parse_status'] = 'partial' if root.has_error else 'parsed'
+        result.raw['syntax_errors'] = bool(root.has_error)
+        _import_bindings(root, source, result)
+        return result
+    finally:
+        _SOURCE_BYTES_CTX.current = prev_ctx
 
 
 def _node_text(node: Any, source: str) -> str:

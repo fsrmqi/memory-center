@@ -1,6 +1,6 @@
 [project]
 name = "memory-center"
-version = "6.0.0b29"
+version = "6.0.0b30"
 description = "Memory Center is an MCP-native project memory service and multi-agent shared context center for coding agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -121,51 +121,4 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-# 5.0 重构移除了 cli/http/hooks/mcp 等旧入口，部分测试仍直接或间接引用它们，采集期会 ImportError。
-# 这些文件保留待迁移，暂以 --ignore 排除采集（不是删除测试）。
-# Some tests still import entry points removed in the 5.0 refactor and would fail at
-# collection time; they are kept for migration and temporarily excluded here.
-addopts = """
--q
---ignore=tests/domain/test_architecture_communities.py
---ignore=tests/domain/test_assertions.py
---ignore=tests/domain/test_case_supersede.py
---ignore=tests/domain/test_chain_stitching.py
---ignore=tests/domain/test_change_impact_reports.py
---ignore=tests/domain/test_collaboration_assets.py
---ignore=tests/domain/test_d03_explanation_integration.py
---ignore=tests/domain/test_delivery_workflow.py
---ignore=tests/domain/test_evidence_subgraph.py
---ignore=tests/domain/test_federated_context.py
---ignore=tests/domain/test_golden_benchmark.py
---ignore=tests/domain/test_interaction_history.py
---ignore=tests/domain/test_jsonl_export_projection.py
---ignore=tests/domain/test_performance_snapshot.py
---ignore=tests/domain/test_release_gate.py
---ignore=tests/domain/test_write_decision_events.py
---ignore=tests/entrypoints/test_capability_matrix.py
---ignore=tests/entrypoints/test_entrypoint_errors.py
---ignore=tests/entrypoints/test_facade_schemas.py
---ignore=tests/entrypoints/test_hooks_runner.py
---ignore=tests/entrypoints/test_hooks_spec.py
---ignore=tests/entrypoints/test_mcp_admin_actions.py
---ignore=tests/entrypoints/test_mcp_facades.py
---ignore=tests/entrypoints/test_mcp_runtime_audit.py
---ignore=tests/entrypoints/test_public_mvp.py
---ignore=tests/entrypoints/test_runtime_inspect.py
---ignore=tests/entrypoints/test_session_notes_entrypoints.py
---ignore=tests/entrypoints/test_task_shadow_entrypoints.py
---ignore=tests/index_storage/test_java_call_resolution_benchmark.py
---ignore=tests/index_storage/test_parser_activation_next_actions.py
---ignore=tests/index_storage/test_reindex_coordination.py
---ignore=tests/index_storage/test_watcher_daemon.py
---ignore=tests/index_storage/test_workspace_jobs.py
---ignore=tests/index_storage/test_workspace_shape_status.py
---ignore=tests/regression/test_architecture_seams.py
---ignore=tests/regression/test_b01_behavior_matrix.py
---ignore=tests/regression/test_deepening_c_to_i.py
---ignore=tests/regression/test_deepening_remaining.py
---ignore=tests/regression/test_f_g_series.py
---ignore=tests/regression/test_h_i_series.py
---ignore=tests/regression/test_schema_compatibility.py
-"""
+addopts = "-q"

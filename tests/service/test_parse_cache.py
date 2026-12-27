@@ -817,3 +817,55 @@ def test_generated_artifacts_excluded_and_external_calls_classified(tmp_path):
     assert cov['unresolved_calls'] == 4
     assert cov['estimated_external_calls'] == 2
     assert cov['estimated_internal_unresolved'] == 2
+
+
+def test_b30_dist_lock_kept_instr_exact_and_single_pass_java_ast(tmp_path):
+    """验证 dist-lock 不误排、code-graph 模糊匹配字面化、单次 Java AST 共享解析与单独解析逐值一致。"""
+    from memory_center.core.indexing.reindex import _parse_java_file
+    from memory_center.platform.code_graph import (
+        coverage_summary,
+        parse_file_unit,
+        query_code_graph,
+        write_code_graph_sqlite,
+    )
+    from memory_center.platform.jobs import source_files
+
+    (tmp_path / 'dist-lock').mkdir()
+    (tmp_path / 'dist-stage').mkdir()
+    good = tmp_path / 'dist-lock' / 'LockService.java'
+    good.write_text('package demo; public class LockService { public void get_user() {} }\n', encoding='utf-8')
+    (tmp_path / 'dist-stage' / 'vendor.js').write_text('// built\n', encoding='utf-8')
+    found = {p.relative_to(tmp_path).as_posix() for p in source_files(tmp_path)}
+    assert found == {'dist-lock/LockService.java'}
+
+    # 单次 Java AST 共享解析写入 java_cache，结果须与普通 _parse_java_file 逐值一致。
+    s_cache = ParseCache(tmp_path / 'cache', 'structural')
+    j_cache = ParseCache(tmp_path / 'cache', 'java')
+    ref_cache = ParseCache(tmp_path / 'ref_cache', 'java')
+    digest = hashlib.sha256(good.read_text(encoding='utf-8').encode()).hexdigest()
+    parse_file_unit(('dist-lock/LockService.java', str(good), digest, s_cache, j_cache, ('svc', 'LockService.java')))
+    assert j_cache.snapshot()['writes'] == 1
+    ref_res = _parse_java_file('svc', 'LockService.java', good, ref_cache, digest)
+    shared_res = _parse_java_file('svc', 'LockService.java', good, j_cache, digest)
+    assert j_cache.snapshot()['hits'] == 1
+    assert shared_res['symbol'] == ref_res['symbol']
+
+    # symbol 模糊匹配不得将 _ 视为 LIKE 通配符。
+    graph = {
+        'symbols': [
+            {'id': 's1', 'type': 'Function', 'name': 'get_user', 'qualified_name': 'LockService.get_user',
+             'parent': 'LockService', 'path': 'dist-lock/LockService.java', 'line': 1, 'end_line': 1,
+             'language': 'java', 'module': '', 'hash': digest},
+            {'id': 's2', 'type': 'Function', 'name': 'getXuser', 'qualified_name': 'LockService.getXuser',
+             'parent': 'LockService', 'path': 'dist-lock/LockService.java', 'line': 2, 'end_line': 2,
+             'language': 'java', 'module': '', 'hash': digest},
+        ],
+        'edges': [],
+        'unresolved': [{'reason': 'unresolved', 'callee': 'logger.info'}],
+        'coverage': {'dist-lock/LockService.java': {'status': 'parsed', 'language': 'java'}},
+    }
+    cov = coverage_summary(graph)
+    assert cov['estimated_external_calls'] == 1
+    write_code_graph_sqlite(tmp_path, graph)
+    res = query_code_graph(tmp_path / 'workspace.yaml', 'get_user', 'symbol', limit=10)
+    assert [s['name'] for s in res['symbols']] == ['get_user']

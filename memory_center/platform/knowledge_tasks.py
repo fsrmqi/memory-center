@@ -110,7 +110,7 @@ class KnowledgeTasks:
                 if item.get('wiki_source_id'):
                     metadata.update({k: item[k] for k in ('wiki_source_id', 'relative_path', 'hash', 'source_name')})
                     metadata['path'] = item['source_name'] + '/' + item['relative_path']
-                chunks.extend(split_text(item['content'], metadata))
+                chunks.extend(split_text(item['content'], metadata, workspace_id=workspace_id))
             settings = self.store.list('model', limit=1)
             embedder = Embedder(settings[0] if settings else {})
             from memory_center.platform.project_embedding import embedding_settings, effective_embedding_mode

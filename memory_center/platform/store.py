@@ -254,8 +254,18 @@ class PlatformStore:
                         )
                 else:
                     write_prepared_terms(connection, workspace_id, prepared_terms)
+                    # 确定性 chunk_id 在 PostgreSQL 下亦复用同一主键，插入前先清理旧代际避免 UniqueViolation。
+                    connection.execute('DELETE FROM chunks WHERE workspace_id=? AND generation!=?', (workspace_id, job_id))
                     insert_sql = '''INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding)
-                                    VALUES(?,?,?,?,?,?,?,?)'''
+                                    VALUES(?,?,?,?,?,?,?,?)
+                                    ON CONFLICT(id) DO UPDATE SET
+                                      workspace_id=excluded.workspace_id,
+                                      generation=excluded.generation,
+                                      source_id=excluded.source_id,
+                                      content=excluded.content,
+                                      metadata=excluded.metadata,
+                                      profile=excluded.profile,
+                                      embedding=excluded.embedding'''
                     for offset in range(0, len(chunk_rows), 5000):
                         connection.executemany(insert_sql, chunk_rows[offset:offset + 5000])
                 if vector_rows:
@@ -289,4 +299,7 @@ class PlatformStore:
                     try:
                         connection.execute(f'PRAGMA cache_size={int(previous_cache)}')
                     except Exception:
-                        pass
+                        try:
+                            connection.execute('PRAGMA cache_size=-65536')
+                        except Exception:
+                            pass

@@ -140,13 +140,14 @@ def _apply_memory_limit(limit_bytes: int) -> None:
         pass
 
 
+_IGNORED_DIST_DIRS = frozenset({'dist', 'dist-stage', 'dist-prod', 'dist-dev', 'dist-test', 'dist-build', 'dist-ssr'})
 _GENERATED_ARTIFACT_SUFFIXES = (
     '.min.js', '.min.mjs', '.min.cjs', '.min.css', '.bundle.js', '.js.map', '.css.map',
 )
 
 
 def is_ignored_dir_name(name: str) -> bool:
-    return name in _SKIP or name.startswith('.') or name.startswith('dist-')
+    return name in _SKIP or name in _IGNORED_DIST_DIRS or name.startswith('.')
 
 
 def is_generated_artifact_name(name: str) -> bool:
@@ -586,18 +587,30 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         import json
 
         from memory_center.platform.code_graph import build_code_graph, coverage_summary, write_code_graph_sqlite
+        services = [ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']]
+        config = WorkspaceConfig(workspace=workspace['workspace_id'], root=str(root), services=services)
+        # 记录全部重叠归属服务：父服务与子服务共享同一文件时，变更必须同时触发两边增量更新，
+        # 并供 P3c 单次 Java AST 解析复用同一棵 tree-sitter AST 写入 java_cache。
+        owned_by_service = assign_all_services(config, files)
+        svc_by_name = {s.name: s for s in services}
+        java_targets: dict[str, tuple[str, str]] = {}
+        for svc_name, svc_paths in owned_by_service.items():
+            svc_obj = svc_by_name.get(svc_name)
+            if svc_obj is None:
+                continue
+            for p_str in svc_paths:
+                if p_str not in java_targets and p_str.lower().endswith('.java'):
+                    java_targets[p_str] = (svc_name, config.service_logical_file_path(svc_obj, Path(p_str)))
         report('parsing', 0, None)
-        code_graph = build_code_graph(root, files, report, pool, structural_cache, source_digests)
+        code_graph = build_code_graph(
+            root, files, report, pool, structural_cache, source_digests,
+            java_cache=java_cache, java_targets=java_targets,
+        )
         write_code_graph_sqlite(directory, code_graph)
         store.update('job', job_id, {'code_coverage': coverage_summary(code_graph)})
         workspace_file = directory / 'workspace.yaml'
-        services = [ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']]
-        config = WorkspaceConfig(workspace=workspace['workspace_id'], root=str(root), services=services)
         workspace_file.write_text(yaml.safe_dump({'workspace': config.workspace, 'root': config.root,
                                    'services': [{'name': s.name, 'path': s.path, 'type': s.type} for s in services]}), encoding='utf-8')
-        # 记录全部重叠归属服务：父服务与子服务共享同一文件时，变更必须同时触发两边增量更新，
-        # 解析阶段仍按物理路径只解析一次。
-        owned_by_service = assign_all_services(config, files)
         from memory_center.platform.incremental_index import (
             _row_owners,
             compute_narrow_graph_paths,
@@ -679,7 +692,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             if staging_graph.is_file() and not staging_graph.is_symlink():
                 try:
                     import sqlite3 as _sqlite3
-                    with _sqlite3.connect(str(staging_graph), isolation_level=None) as _gc:
+                    from contextlib import closing as _closing
+                    with _closing(_sqlite3.connect(str(staging_graph), isolation_level=None)) as _gc:
                         pc = int(_gc.execute('PRAGMA page_count').fetchone()[0] or 0)
                         fc = int(_gc.execute('PRAGMA freelist_count').fetchone()[0] or 0)
                         if pc > 0 and (fc / pc) > 0.20:

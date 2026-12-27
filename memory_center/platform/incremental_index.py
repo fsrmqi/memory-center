@@ -124,6 +124,13 @@ _REVERSE_DEP_EDGE_TYPES = (
 )
 
 
+def _norm_rel(path: str) -> str:
+    value = str(path).replace('\\', '/').strip('/')
+    while value.startswith('./'):
+        value = value[2:]
+    return value
+
+
 def compute_narrow_graph_paths(
     graph_db: Path,
     changed_paths: list[str],
@@ -135,9 +142,11 @@ def compute_narrow_graph_paths(
 
     返回 ``None`` 表示改动涉及配置/构建文件或影响面超过阈值，调用方须安全回退全量关系重算。
     """
+    from contextlib import closing
+
     if not changed_paths or len(changed_paths) > max_changed_files:
         return None
-    normalized = sorted({str(p).replace('\\', '/').strip('/') for p in changed_paths if p})
+    normalized = sorted({_norm_rel(p) for p in changed_paths if p})
     if not normalized:
         return None
     for rel in normalized:
@@ -146,12 +155,14 @@ def compute_narrow_graph_paths(
             return None
     if not graph_db.is_file() or graph_db.is_symlink():
         return None
+    # 同时兼容无 ./ 前缀与历史 ./ 前缀的 nodes.file_path。
+    lookup_paths = sorted(set(normalized) | {f'./{p}' for p in normalized})
     try:
-        with sqlite3.connect(f'file:{graph_db}?mode=ro', uri=True) as conn:
-            marks = ','.join('?' for _ in normalized)
+        with closing(sqlite3.connect(f'file:{graph_db}?mode=ro', uri=True)) as conn:
+            marks = ','.join('?' for _ in lookup_paths)
             target_node_ids = [
                 row[0] for row in conn.execute(
-                    f'SELECT id FROM nodes WHERE file_path IN ({marks})', normalized
+                    f'SELECT id FROM nodes WHERE file_path IN ({marks})', lookup_paths
                 ).fetchall()
             ]
             caller_files: set[str] = set()
@@ -166,11 +177,18 @@ def compute_narrow_graph_paths(
                             JOIN nodes n ON n.id = e.source_id
                             WHERE e.target_id IN ({id_marks})
                               AND e.type IN ({type_marks})
+                              AND n.file_path != ''
+                            UNION
+                            SELECT DISTINCT n.file_path
+                            FROM edges e
+                            JOIN nodes n ON n.id = e.target_id
+                            WHERE e.source_id IN ({id_marks})
+                              AND e.type = 'DISPATCHES_TO'
                               AND n.file_path != '' ''',
-                        (*batch, *_REVERSE_DEP_EDGE_TYPES),
+                        (*batch, *_REVERSE_DEP_EDGE_TYPES, *batch),
                     ).fetchall()
                     for row in rows:
-                        caller_files.add(str(row[0]).replace('\\', '/').strip('/'))
+                        caller_files.add(_norm_rel(row[0]))
                         if len(caller_files) + len(normalized) > max_affected_files:
                             return None
             affected = sorted(set(normalized) | caller_files)

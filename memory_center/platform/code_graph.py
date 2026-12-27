@@ -7,6 +7,7 @@ import posixpath
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Any
 
 from memory_center.core.indexing.language_registry import get_language_spec_for_extension
 from memory_center.core.indexing.structural_parser import TreeSitterStructuralParser
@@ -16,6 +17,7 @@ from memory_center.platform.module_resolution import alias_stems
 # 子进程内按语言缓存解析器；tree-sitter 解析器构造相对昂贵，
 # 每个文件重建会让池化收益被构造开销吃掉。
 _CHILD_PARSERS: dict[str, TreeSitterStructuralParser] = {}
+_CHILD_JAVA_PARSER: Any = None
 
 
 def _structural_cache_hit(cache, parser, language_name, digest):
@@ -26,26 +28,19 @@ def _structural_cache_hit(cache, parser, language_name, digest):
     return decode_structural(cached) if cached is not None else None
 
 
-def parse_file_unit(item: tuple[str, str, str, ParseCache | None]):
+def parse_file_unit(item):
     """解析单个文件——工作池任务，故必须是模块级函数（spawn 按引用 pickle）。
 
-    ``item`` 为 ``(relative, abspath, digest, cache)``。``digest`` 是调用方
-    （扫描/切块阶段）已经算好的内容 sha256；为空串时本函数自行读文件并计算。
-    返回 ``(relative, language, status, content_hash, result)``。
-    单文件异常在此兜住并返回 ``status='failed:<ExcType>'`` + ``result=None``，
-    使一个坏文件只影响自己的覆盖状态，不牵连同批其余文件。
-    串行与池化两条路径调用的是同一个函数，这是等价性门槛的落点。
-
-    读取尽量不发生：``digest`` 由调用方提供且缓存命中时直接解码返回，完全不碰文件
-    系统——同一份源码因此不再被「切块」与「解析」各读一遍。``digest`` 的提供方保证
-    该文件在本次索引内已被成功读取，故命中路径不必再确认文件是否仍在。未提供
-    ``digest`` 时退回旧行为：读文件、算哈希，再查一次缓存（命中则跳过 tree-sitter）。
-
-    ``cache`` 非空时按（语言, 内容 sha256）取用解析结果；命中与未命中返回**逐值相等**
-    的对象，故缓存只影响速度（见 parse_cache 模块）。解析器不可用（未装 tree-sitter、
-    语言无绑定）时**不落缓存**——否则「缺绑定」会被固化成持久结果，装上绑定后仍读回空解析。
+    兼容 4 元组 ``(relative, abspath, digest, cache)`` 与 P3c 6 元组
+    ``(relative, abspath, digest, cache, java_cache, java_target)``；
+    冷未命中的 Java 文件仅调用一次 tree-sitter C 解析并同时产出结构图与 Java 服务事实缓存。
     """
-    relative, abspath, digest, cache = item
+    global _CHILD_JAVA_PARSER
+    if len(item) == 6:
+        relative, abspath, digest, cache, java_cache, java_target = item
+    else:
+        relative, abspath, digest, cache = item
+        java_cache, java_target = None, None
     spec = get_language_spec_for_extension(Path(abspath).suffix)
     if spec is None:
         return relative, '', 'unsupported', '', None
@@ -63,6 +58,43 @@ def parse_file_unit(item: tuple[str, str, str, ParseCache | None]):
             hit = _structural_cache_hit(cache, parser, spec.name, digest)
             if hit is not None:
                 return relative, spec.name, hit.raw.get('parse_status', 'unavailable'), digest, hit
+        # P3c 单次 AST 解析：冷 Java 文件共享同一棵 tree-sitter AST 给 structural 与 Java 解析器。
+        if (
+            spec.name == 'java'
+            and parser.available
+            and java_cache is not None
+            and java_target is not None
+            and getattr(parser, '_parser', None) is not None
+        ):
+            from memory_center.core.indexing.structural_parser import walk_structural_from_tree
+
+            source_bytes = text.encode('utf-8')
+            with parser._parse_lock:
+                tree = parser._parser.parse(source_bytes)
+            result = walk_structural_from_tree('java', tree.root_node, text, source_bytes)
+            status = result.raw.get('parse_status', 'unavailable')
+            if cache is not None:
+                cache.put(spec.name, digest, value=encode_structural(result))
+            java_project, java_rel = java_target
+            if java_cache.get(java_project, java_rel, digest) is None:
+                try:
+                    from memory_center.core.indexing.reindex import parse_java_artifacts_from_text
+                    from memory_center.core.indexing.tree_sitter_parser import TreeSitterJavaParser
+
+                    if _CHILD_JAVA_PARSER is None:
+                        _CHILD_JAVA_PARSER = TreeSitterJavaParser()
+                    artifacts = parse_java_artifacts_from_text(
+                        java_project, java_rel, text,
+                        java_root=tree.root_node, java_parser=_CHILD_JAVA_PARSER,
+                    )
+                    java_cache.put(
+                        java_project, java_rel, digest,
+                        value={'symbol': artifacts['symbol_payload'], 'apis': artifacts['apis'],
+                               'mq': artifacts['mq'], 'feign': artifacts['feign']},
+                    )
+                except Exception:
+                    pass
+            return relative, spec.name, status, digest, result
         result = parser.parse(text, relative)
         status = result.raw.get('parse_status', 'unavailable') if parser.available else 'unavailable'
         if cache is not None and parser.available:
@@ -72,35 +104,30 @@ def parse_file_unit(item: tuple[str, str, str, ParseCache | None]):
         return relative, spec.name, f'failed:{type(exc).__name__}', '', None
 
 
-def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=None):
-    """构建通用代码图。
-
-    ``pool`` 为 :class:`memory_center.platform.work_pool.WorkPool`；为 ``None``
-    或宽度为 1 时就地串行。两条路径产出的 ``units``/``symbols``/``coverage``
-    必须逐值相等——``WorkPool.map`` 保持输入顺序，故 ``units`` 的插入顺序也一致，
-    下游关系解析的边顺序因此不变。
-
-    ``cache`` 为 :class:`memory_center.platform.parse_cache.ParseCache`；只缓存
-    文件级结构事实。跨文件关系（导入绑定落到哪个文件、调用边）留在下面的归并
-    阶段每次重算，因此改动文件的影响不会被缓存掩盖。
-
-    ``digests`` 为 ``{绝对路径字符串: 内容 sha256}``，由调用方在扫描/切块阶段
-    顺带算好（那里本来就要读全文切块）。提供时解析侧不再重复读文件、不重复算哈希，
-    缓存命中即完全不碰盘；缺失的路径回退为解析侧自行读取并计算。
-    """
+def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=None,
+                     java_cache=None, java_targets=None):
+    """构建通用代码图；传入 ``java_cache`` 与 ``java_targets`` 时启用 P3c 单次 Java AST 解析。"""
     units, symbols, coverage = {}, [], {}
     digests = digests or {}
+    java_targets = java_targets or {}
     parse_files = [p for p in files if get_language_spec_for_extension(p.suffix) is not None]
-    units_input = [(p.relative_to(root).as_posix(), str(p), digests.get(str(p), ''), cache) for p in parse_files]
+    if java_cache is not None and java_targets:
+        units_input = [
+            (p.relative_to(root).as_posix(), str(p), digests.get(str(p), ''), cache,
+             java_cache, java_targets.get(str(p)))
+            for p in parse_files
+        ]
+    else:
+        units_input = [(p.relative_to(root).as_posix(), str(p), digests.get(str(p), ''), cache) for p in parse_files]
     if pool is not None and pool.parallel:
         if cache is not None:
             # 优先在本进程命中已有解析缓存，只把未命中项派发给工作池，
             # 避免热缓存场景承担无谓的进程启动与 IPC 序列化开销。
             outcomes: list[Any] = [None] * len(units_input)
             miss_indices: list[int] = []
-            miss_inputs: list[tuple[str, str, str, ParseCache | None]] = []
+            miss_inputs: list[Any] = []
             for idx, item in enumerate(units_input):
-                relative, abspath, digest, item_cache = item
+                relative, abspath, digest, item_cache = item[0], item[1], item[2], item[3]
                 if digest:
                     spec = get_language_spec_for_extension(Path(abspath).suffix)
                     if spec is not None:
@@ -387,11 +414,12 @@ def coverage_summary(graph):
     unresolved_items = graph['unresolved']
     external_est = sum(
         1 for item in unresolved_items
-        if item.get('reason') == 'unresolved' and item.get('callee', '') in _LIKELY_EXTERNAL_CALLEES
+        if item.get('reason') == 'unresolved' and item.get('callee', '').rsplit('.', 1)[-1] in _LIKELY_EXTERNAL_CALLEES
     )
+    unique_symbol_count = len({s['id'] for s in graph['symbols'] if 'id' in s})
     return {'languages': dict(languages), 'statuses': dict(statuses), 'files': len(graph['coverage']),
             'complete': incomplete == 0, 'incomplete_files': incomplete,
-            'symbol_count': len(graph['symbols']), 'resolved_calls': len(graph['edges']),
+            'symbol_count': unique_symbol_count, 'resolved_calls': len(graph['edges']),
             'unresolved_calls': len(unresolved_items),
             'estimated_external_calls': external_est,
             'estimated_internal_unresolved': max(0, len(unresolved_items) - external_est)}
@@ -427,34 +455,53 @@ def symbol_fresh(root, symbol):
 
 
 _CG_CONN_LOCAL = threading.local()
+_CG_CONN_MAX = 8
 _CG_QUERY_CACHE_LOCK = threading.Lock()
-_CG_QUERY_CACHE: OrderedDict[tuple[str, str, str, int], dict] = OrderedDict()
+_CG_QUERY_CACHE: OrderedDict[tuple, dict] = OrderedDict()
 _CG_QUERY_CACHE_MAX = 256
 
 
+def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
+    st = db_path.stat()
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _sqlite_ro_uri(db_path: Path) -> str:
+    from urllib.parse import quote
+
+    return f'file:{quote(str(db_path), safe="/:")}?mode=ro'
+
+
 def _get_code_graph_conn(db_path: Path) -> sqlite3.Connection:
-    """线程本地复用只读 code-graph.db 连接（带 256 MiB mmap），按 inode/mtime 自动重开。"""
-    cache: dict = getattr(_CG_CONN_LOCAL, 'conns', None)
+    """线程本地复用只读 code-graph.db 连接（带 256 MiB mmap 与 LRU 上限），按 inode/mtime 自动重开。"""
+    cache: OrderedDict | None = getattr(_CG_CONN_LOCAL, 'conns', None)
     if cache is None:
-        cache = {}
+        cache = OrderedDict()
         _CG_CONN_LOCAL.conns = cache
     key = str(db_path)
-    st = db_path.stat()
-    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    sig = _db_file_signature(db_path)
     entry = cache.get(key)
     if entry is not None and entry[0] == sig:
+        cache.move_to_end(key)
         return entry[1]
     if entry is not None:
         try:
             entry[1].close()
         except Exception:
             pass
-    conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, check_same_thread=False)
+        cache.pop(key, None)
+    conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA query_only=ON')
     conn.execute('PRAGMA mmap_size=268435456')
     conn.execute('PRAGMA cache_size=-65536')
     cache[key] = (sig, conn)
+    while len(cache) > _CG_CONN_MAX:
+        _old_key, (_old_sig, old_conn) = cache.popitem(last=False)
+        try:
+            old_conn.close()
+        except Exception:
+            pass
     return conn
 
 
@@ -600,10 +647,10 @@ def _query_code_graph_sqlite(db_path: Path, query: str, mode: str, limit: int) -
         (query, query, query, query),
     ).fetchall()
     if not exact_rows and mode == 'symbol':
-        pattern = f'%{query.lower()}%'
+        # 使用 instr() 做字面子串匹配，避免 _ / % 被 LIKE 误当成通配符。
         exact_rows = conn.execute(
-            'SELECT * FROM cg_symbols WHERE lower(qualified_name) LIKE ? LIMIT ?',
-            (pattern, limit + 1),
+            'SELECT * FROM cg_symbols WHERE instr(lower(qualified_name), ?) > 0 LIMIT ?',
+            (query.lower(), limit + 1),
         ).fetchall()
     matches = [_symbol_row_to_dict(r) for r in exact_rows]
     allowed, reason = _claim_boundary_from_meta(meta, (), require_no_unresolved=False)
@@ -695,19 +742,25 @@ def _clone_json_value(value):
 
 def query_code_graph(workspace_file, query, mode, limit=10):
     gen_dir = Path(workspace_file).parent
-    cache_key = (str(gen_dir), query, mode, limit)
+    db_path = gen_dir / 'code-graph.db'
+    json_path = gen_dir / 'code-graph.json'
+    active_path = db_path if (db_path.is_file() and not db_path.is_symlink()) else (json_path if json_path.is_file() else None)
+    if active_path is None:
+        return None  # 旧 generation 仅复用 Java 事实入口，需重新索引启用新图。
+    try:
+        file_sig = _db_file_signature(active_path)
+    except OSError:
+        return None
+    cache_key = (str(gen_dir), file_sig, query, mode, limit)
     with _CG_QUERY_CACHE_LOCK:
         cached = _CG_QUERY_CACHE.get(cache_key)
         if cached is not None:
             _CG_QUERY_CACHE.move_to_end(cache_key)
             return _clone_json_value(cached)
-    db_path = gen_dir / 'code-graph.db'
-    if db_path.is_file() and not db_path.is_symlink():
+    if active_path == db_path:
         result = _query_code_graph_sqlite(db_path, query, mode, limit)
     else:
-        path = gen_dir / 'code-graph.json'
-        if not path.is_file():
-            return None  # 旧 generation 仅复用 Java 事实入口，需重新索引启用新图。
+        path = json_path
         graph = json.loads(path.read_text(encoding='utf-8'))
         symbols = graph['symbols']
         matches = [s for s in symbols if query in {s['id'], s['name'], s['qualified_name'], s['path'] + ':' + s['qualified_name']}]

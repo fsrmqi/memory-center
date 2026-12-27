@@ -1,5 +1,16 @@
 # Changelog / 更新日志
 
+## 6.0.0b30 — 全量 Bug 修复、P3c 单次 Java AST 解析与 P5 测试/死代码清理 / Bug fixes, P3c single-pass Java AST, and P5 cleanup
+
+- **修复 b24–b29 并行审计发现的全部关键 Bug**：
+  - **PostgreSQL 确定性 `chunk_id` 重建冲突**（`platform/store.py`）：非 FTS5 分支先清理旧代际并改用 `ON CONFLICT(id) DO UPDATE`，修复二次索引 `chunks_pkey` 冲突。
+  - **窄增量跨文件关系丢失与幻影 `Bean` 节点**（`core/indexing/reindex.py`、`platform/incremental_index.py`）：`class_locations` / `field_locations` / `field_locations_by_class` 改从全量 `resolver_symbols` 构建；`compute_narrow_graph_paths()` 补齐出向 `DISPATCHES_TO` 子类边及 `./` 前缀归一化。
+  - **统一图模式项目隔离泄漏与召回坍缩**（`core/orchestrator/lookup_execution.py`）：扩大候选拉取并严格过滤/重算 `total_found`、`retrieval_summary` 与 `progressive`，杜绝兄弟服务节点泄漏。
+  - **代码图缓存与查询精度**（`platform/code_graph.py`）：`_CG_CONN_LOCAL.conns` 增加 LRU 上限（8）与 URI URL 编码；`_CG_QUERY_CACHE` 键纳入文件 `(dev, ino, mtime_ns, size)`；`symbol` 模糊匹配改用 `instr()` 避免 `_`/`%` 通配符误匹配；`coverage_summary()` 统计唯一 `symbol_count` 并对点号调用取末段估算外部调用。
+  - **其它边界修复**（`core/storage/graph.py`、`core/indexing/shards.py`、`core/indexing/staging.py`、`platform/knowledge_tasks.py`、`platform/jobs.py`、`platform/store.py`）：统一 4 处 `node_search.content` 写入口径；`remove_by_scope()` 兼容 `./` 前缀；`IndexStaging.publish()` 延后至提交成功后清空 overlay；`knowledge_tasks` 传递 `workspace_id` 生成确定性 `chunk_id`；收窄 `dist-*` 排除列表为已知前端构建目录（不再误排 `dist-lock`/`dist-cache`/`dist-utils`）；`staging_graph` `VACUUM` 使用 `contextlib.closing()`；`PRAGMA cache_size` 恢复失败兜底回落 `-65536`。
+- **P3c — 冷建单次 Java AST 解析**（`core/indexing/structural_parser.py`、`core/indexing/tree_sitter_parser.py`、`core/indexing/reindex.py`、`platform/code_graph.py`、`platform/jobs.py`）：提取 `walk_structural_from_tree()`、`parse_from_tree()`、`parse_java_artifacts_from_text()`，`build_code_graph()` 对冷未命中 `.java` 文件仅做 1 次 tree-sitter 解析并同步填充 `java_cache`，输出逐字段保持一致；保留 `ParseCache` 兼容 `embedding_cache.py` 与现有测试。
+- **P5 — 测试与死代码清理**（`pyproject.toml`、`memory_center/core/`、`tests/entrypoints/`）：移除 4 处零引用死代码（`core/perf/`、`core/views/`、`core/benchmark/reasoning_prompts.py`、`core/benchmark/retrieval_replay.py`）与纯空壳 `test_mcp_runtime_audit.py`，清空 `pyproject.toml` 中全部 41 条过时的 `--ignore=` 项（剩余 40 组全部通过）。
+
 ## 6.0.0b29 — 排除构建产物噪声与未解析调用外部分类（B）/ Exclude minified build artifacts and classify external calls
 
 - **排除 `dist-*` 目录与压缩构建产物**（`platform/jobs.py`、`core/indexing/reindex.py`）：统一忽略 `dist-*`（如 `dist-stage`、`dist-prod`）以及 `*.min.js` / `*.min.mjs` / `*.min.cjs` / `*.min.css` / `*.bundle.js` / `*.js.map` / `*.css.map`，清除 `ws_29d0` 中 **61.3%（33,308 个）** 与 `ws_bd8c` 中 **8.6%（12,538 个）** 第三方压缩 JS 符号噪声，同步提升检索相关性与消除大量同行重复 `symbol id`。

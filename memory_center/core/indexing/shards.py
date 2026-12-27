@@ -314,8 +314,6 @@ def _atomic_project_graph_shard(path: Path, source_db: Path, project: str) -> No
                         """
                         INSERT INTO node_search(id, type, name, project, file_path, content)
                         SELECT id, type, name, project, file_path,
-                               id || ' ' || type || ' ' || name || ' ' ||
-                               COALESCE(project, '') || ' ' || COALESCE(file_path, '') || ' ' ||
                                COALESCE(metadata_json, '')
                         FROM nodes
                         """

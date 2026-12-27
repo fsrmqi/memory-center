@@ -94,9 +94,10 @@ class IndexStaging:
         """Atomically commit all staged intermediates into the canonical store."""
         with self._lock:
             payloads = [(name, self._overlay[name]) for name in sorted(self._overlay.keys())]
-            self._overlay.clear()
         if payloads:
             self._store.publish_generation_payloads(payloads, publication=publication)
+        with self._lock:
+            self._overlay.clear()
 
     # -- introspection -------------------------------------------------
 

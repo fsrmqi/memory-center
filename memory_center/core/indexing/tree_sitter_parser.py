@@ -66,6 +66,22 @@ class TreeSitterJavaParser:
                 full_regex_fallback=True,
             )
             return regex_result
+        return self._finish_with_supplements(tree_result, text, file_path)
+
+    def parse_from_tree(self, root: Any, text: str, file_path: str) -> JavaParseResult:
+        """P3c single-pass entry: reuse an already-parsed tree-sitter root node."""
+        tree_result = self.parse_native_from_tree(root)
+        if tree_result is None:
+            regex_result = RegexJavaParser().parse(text, file_path)
+            self._local.selected_parser = "regex"
+            self._record_parse(
+                fallback_reason="tree_sitter_parse_error",
+                full_regex_fallback=True,
+            )
+            return regex_result
+        return self._finish_with_supplements(tree_result, text, file_path)
+
+    def _finish_with_supplements(self, tree_result: JavaParseResult, text: str, file_path: str) -> JavaParseResult:
 
         # Opt-in escape hatch: if differential gates ever regress in the
         # field, set ``MEMORY_CENTER_PARSER_FULL_DUAL=1`` to restore the
@@ -160,6 +176,12 @@ class TreeSitterJavaParser:
             tree = self._parser.parse(text.encode("utf-8"))
             root = tree.root_node
         except Exception:
+            return None
+        return self.parse_native_from_tree(root)
+
+    def parse_native_from_tree(self, root: Any) -> JavaParseResult | None:
+        """Walk an already-parsed Java tree-sitter root node."""
+        if root is None:
             return None
 
         # Use ``None`` for "no package declaration found" so the value

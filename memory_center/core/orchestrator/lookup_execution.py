@@ -65,17 +65,37 @@ def execute_hybrid_retrieval(
             "index_scope_unavailable": True, "index_source": "service_shard_unavailable",
         }, shard_graph_used, shard_available)
     with RuntimeStore(graph_path) as graph:
+        retrieve_limit = max(limit, 50) if unified_project_filter else limit
         result = hybrid_retrieve(
             graph=graph, workspace_file=str(workspace_file), query=query, config=config,
-            node_types=node_types, limit=limit, freshness=freshness, learned_weights=learned_weights,
+            node_types=node_types, limit=retrieve_limit, freshness=freshness, learned_weights=learned_weights,
         )
     if unified_project_filter:
         scoped = [
             row for row in (result.get("results") or [])
             if str((row.get("node") or row).get("project", "") or "") == unified_project_filter
-        ]
+        ][:limit]
         result["results"] = scoped
+        result["total_found"] = len(scoped)
         result["returned"] = len(scoped)
+        result["retrieval_summary"] = {
+            **(result.get("retrieval_summary") or {}),
+            "total": len(scoped),
+            "project_scope": unified_project_filter,
+        }
+        # 严格过滤 progressive，避免泄漏兄弟服务节点与证据。
+        prog = result.get("progressive")
+        if isinstance(prog, dict):
+            result["progressive"] = {
+                key: [
+                    item for item in items
+                    if not isinstance(item, dict)
+                    or not item.get("project")
+                    or str(item.get("project", "")) == unified_project_filter
+                ][:limit]
+                if isinstance(items, list) else items
+                for key, items in prog.items()
+            }
         result["index_source"] = "unified_graph_project_scoped"
     else:
         result["index_source"] = "service_graph_shard" if shard_graph_used else "global_graph"

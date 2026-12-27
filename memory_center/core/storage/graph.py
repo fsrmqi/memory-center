@@ -730,8 +730,15 @@ class _GraphOperations:
                 conn.execute(f"DELETE FROM {table}")
             conn.executemany("INSERT OR IGNORE INTO scope_projects VALUES (?)",
                              ((project,) for project in project_filter))
-            conn.executemany("INSERT OR IGNORE INTO scope_paths VALUES (?)",
-                             ((path.replace("\\", "/").strip("/"),) for path in path_filters))
+            norm_paths = []
+            for path in path_filters:
+                cleaned = path.replace("\\", "/").strip("/")
+                while cleaned.startswith("./"):
+                    cleaned = cleaned[2:]
+                if cleaned:
+                    norm_paths.append((cleaned,))
+                    norm_paths.append((f"./{cleaned}",))
+            conn.executemany("INSERT OR IGNORE INTO scope_paths VALUES (?)", norm_paths)
             # Preserve the existing project OR exact-file scope contract.
             conn.execute("""INSERT OR IGNORE INTO scope_nodes
                 SELECT nodes.id FROM nodes JOIN scope_projects ON nodes.project=scope_projects.value
@@ -821,7 +828,7 @@ class _GraphOperations:
                     conn.execute("DELETE FROM node_search WHERE id=?", (node.id,))
                     conn.execute(
                         "INSERT INTO node_search(id,type,name,project,file_path,content) VALUES(?,?,?,?,?,?)",
-                        (node.id, node.type, node.name, node.project, node.file_path, " ".join([node.id, node.type, node.name, node.project, node.file_path, _metadata_json(node.metadata)])),
+                        (node.id, node.type, node.name, node.project, node.file_path, _metadata_json(node.metadata)),
                     )
             except sqlite3.OperationalError:
                 pass
@@ -1002,7 +1009,7 @@ class _GraphOperations:
                             node.name,
                             node.project,
                             node.file_path,
-                            " ".join([node.id, node.type, node.name, node.project, node.file_path, _metadata_json(node.metadata)]),
+                            _metadata_json(node.metadata),
                         )
                         for node in nodes
                     ],
