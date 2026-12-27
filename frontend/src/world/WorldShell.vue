@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { Workspace } from '../api'
+import {personalOnly,noteSession,type Workspace} from '../api'
+import {readDraft,storeDraft,removeDraft} from '../drafts'
+import {leaveGuards} from '../navigation'
+import {confirmAction} from '../confirmation'
+import {unifiedSearch} from '../unifiedSearch'
 import { readRoute, rememberRoute } from '../navigation'
 import type { IslandSpec, ProjectedLabel, WorldDrawerTarget } from './biomes/types'
 import { buildContinentBuildings, buildOverworldIslands, projectIslandId } from './data/worldLayout'
@@ -9,8 +13,8 @@ import {
   pendingLetters,
   quickCaptureNote,
   refreshWorldEcosystem,
+  resetWorldEcosystem,
   runningWorkspaceIds,
-  searchAcrossWorld,
   vitalityByWorkspace,
   type SearchHit,
 } from './data/worldStore'
@@ -38,8 +42,36 @@ const drawerTarget = ref<WorldDrawerTarget | null>(null)
 const inboxOpen = ref(false)
 
 // Omnibar state (寻脉搜索 / 随手记)
-const omniMode = ref<'search' | 'note'>('search')
-const omniText = ref('')
+const draftKey = 'mc:world:note:' + (props.localAuth ? 'local' : noteSession.value)
+const draft = readDraft(draftKey)
+const note = ref<string>(draft?.text || '')
+let captureKey = draft?.key || crypto.randomUUID()
+const query = ref('')
+const omniMode = ref<'search' | 'note'>(note.value ? 'note' : 'search')
+const omniText = computed({
+  get: () => omniMode.value === 'note' ? note.value : query.value,
+  set: value => { if (omniMode.value === 'note') note.value = value; else query.value = value },
+})
+const draftWarning = ref(false)
+watch(note, text => {
+  captureKey = crypto.randomUUID()
+  if (!text) removeDraft(draftKey)
+  draftWarning.value = !!text && !storeDraft(draftKey, {text, key:captureKey})
+}, {flush:'sync'})
+function canLeaveNote() {
+  return !draftWarning.value || confirmAction('浏览器无法保存速记草稿，离开会丢失内容。','放弃草稿',{title:'放弃速记草稿？',cancel:'继续编辑',destructive:true})
+}
+function warnUnload(event:BeforeUnloadEvent) {
+  if (draftWarning.value) { event.preventDefault(); event.returnValue = '' }
+}
+const searchStatus = ref('')
+const nextPage = ref('')
+let searchVersion = 0
+watch([query,omniMode,()=>props.selected], () => {
+  searchVersion++
+  searchHits.value = null
+  nextPage.value = searchStatus.value = highlightedIslandId.value = ''
+})
 const omniBusy = ref(false)
 const searchHits = ref<SearchHit[] | null>(null)
 const highlightedIslandId = ref<string>('')
@@ -48,7 +80,7 @@ let engine: ScrollWorldEngine | null = null
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const islands = computed<IslandSpec[]>(() =>
-  buildOverworldIslands(props.workspaces, runningWorkspaceIds.value, vitalityByWorkspace.value)
+  buildOverworldIslands(props.workspaces, runningWorkspaceIds.value, vitalityByWorkspace.value).filter(i=>!personalOnly.value||i.kind!=='skills')
 )
 
 const activeIsland = computed<IslandSpec | null>(() => {
@@ -127,25 +159,39 @@ function handleLabelClick(labelId: string) {
   }
 }
 
-async function submitOmnibar() {
+async function submitOmnibar(append=false) {
   const text = omniText.value.trim()
   if (!text || omniBusy.value) return
   omniBusy.value = true
+  const version = ++searchVersion
   try {
     if (omniMode.value === 'note') {
-      const ok = await quickCaptureNote(text)
-      if (ok) omniText.value = ''
+      const key = captureKey
+      const ok = await quickCaptureNote(text,key)
+      if (ok && key === captureKey) note.value = ''
       return
     }
-    const hits = await searchAcrossWorld(text, props.workspaces, props.selected)
+    const workspace = props.workspaces.find(w=>w.workspace_id===props.selected && w.status==='active')
+    const page = await unifiedSearch(text,workspace?.workspace_id||'',append?nextPage.value:'')
+    if (version !== searchVersion) return
+    const hits = [...(append ? searchHits.value||[] : []), ...page.groups.flatMap(g=>g.hits)]
+    nextPage.value = page.cursor
+    const unavailable = page.groups.filter(g=>g.error).map(g=>g.label)
+    if (!append) searchStatus.value = 'Wiki 和项目仅展示最相关的结果。'
+    if (unavailable.length) searchStatus.value += unavailable.join('、')+'暂时无法查询。'
     searchHits.value = hits
     const wsHit = hits.find(h => h.workspaceId)
     if (wsHit?.workspaceId) {
       highlightedIslandId.value = projectIslandId(wsHit.workspaceId)
       if (!activeIsland.value) syncScene(true)
-    } else if (hits.some(h => h.group === '知识库')) {
+    } else if (hits.some(h => h.source === 'wiki')) {
       highlightedIslandId.value = 'wiki'
       if (!activeIsland.value) syncScene(true)
+    }
+  } catch(error) {
+    if (version === searchVersion) {
+      searchStatus.value = error instanceof Error ? error.message : '查询失败，请重试'
+      searchHits.value ||= []
     }
   } finally {
     omniBusy.value = false
@@ -153,8 +199,9 @@ async function submitOmnibar() {
 }
 
 function openSearchHit(hit: SearchHit) {
+  searchVersion++
   searchHits.value = null
-  if (hit.workspaceId) {
+  if (hit.source==='project' && hit.workspaceId) {
     const targetId = projectIslandId(hit.workspaceId)
     enterIsland(targetId)
     drawerTarget.value = {
@@ -165,18 +212,19 @@ function openSearchHit(hit: SearchHit) {
     }
     return
   }
-  if (hit.group === '知识库') {
+  if (hit.source === 'wiki') {
     enterIsland('wiki')
     drawerTarget.value = { section: 'wiki', title: 'Wiki 知识库', subtitle: hit.location, workspace: props.selected }
     return
   }
   enterIsland('personal')
-  drawerTarget.value = { section: 'personal', personalView: 'records', title: '个人记录', workspace: props.selected }
+  drawerTarget.value = { section: 'personal', personalView: hit.source==='review'?'reviews':hit.source==='todo'?'today':hit.source==='personal_knowledge'?'candidates':'records', title: hit.group, workspace: props.selected }
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (document.querySelector('dialog[open]')) return
+  if (e.isComposing || e.defaultPrevented || document.querySelector('dialog[open]')) return
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    if (drawerTarget.value) return
     e.preventDefault()
     omniMode.value = 'search'
     void nextTick(() => omniInput.value?.focus())
@@ -188,16 +236,17 @@ function handleKeydown(e: KeyboardEvent) {
     e.target instanceof HTMLSelectElement
   ) {
     if (e.key === 'Escape') {
+      searchVersion++
       ;(e.target as HTMLElement).blur()
       searchHits.value = null
     }
     return
   }
-  if (e.code === 'Space') {
+  if (e.code === 'Space' && !(e.target instanceof HTMLButtonElement)) {
     e.preventDefault()
     toggleAstralMode()
   } else if (e.key === 'Escape') {
-    if (searchHits.value) searchHits.value = null
+    if (searchHits.value) { searchVersion++; searchHits.value = null }
     else if (inboxOpen.value) inboxOpen.value = false
     else if (drawerTarget.value) drawerTarget.value = null
     else if (activeIsland.value) returnToOverworld()
@@ -209,7 +258,8 @@ function handleKeydown(e: KeyboardEvent) {
 function syncRouteFromHash() {
   const route = readRoute()
   if (route.section !== 'world') return
-  const islandParam = route.params.get('island') || ''
+  const target = route.params.get('island')
+  const islandParam = personalOnly.value && target==='skills' ? '' : target || ''
   if (islandParam !== activeIslandId.value) {
     drawerTarget.value = null
     activeIslandId.value = islandParam
@@ -217,6 +267,8 @@ function syncRouteFromHash() {
 }
 
 onMounted(() => {
+  leaveGuards.add(canLeaveNote)
+  window.addEventListener('beforeunload',warnUnload)
   if (stageEl.value) {
     engine = new ScrollWorldEngine(stageEl.value, {
       onLabels: next => {
@@ -240,7 +292,11 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  searchVersion++
+  leaveGuards.delete(canLeaveNote)
+  window.removeEventListener('beforeunload',warnUnload)
   clearInterval(pollTimer)
+  resetWorldEcosystem()
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('hashchange', syncRouteFromHash)
   engine?.dispose()
@@ -355,9 +411,11 @@ watch(
       <div v-if="searchHits" class="omni-results">
         <div class="omni-results-head">
           <span>寻脉结果 · {{ searchHits.length }} 条</span>
-          <button type="button" @click="searchHits = null; highlightedIslandId = ''">收起</button>
+          <button type="button" @click="searchVersion++; searchHits = null; highlightedIslandId = ''">收起</button>
         </div>
-        <p v-if="!searchHits.length" class="omni-empty">未寻得相关记录或代码，换个词试试。</p>
+        <p role="status">{{searchStatus}}</p>
+        <button v-if="nextPage" :disabled="omniBusy" @click="submitOmnibar(true)">加载更多</button>
+        <p v-if="!searchHits.length" class="omni-empty">本次查询未返回结果。</p>
         <div v-else class="omni-hit-list">
           <button v-for="hit in searchHits" :key="hit.id" type="button" class="omni-hit" @click="openSearchHit(hit)">
             <div class="omni-hit-top">
@@ -370,7 +428,8 @@ watch(
         </div>
       </div>
 
-      <form class="omnibar" @submit.prevent="submitOmnibar">
+      <p v-if="draftWarning" role="alert">浏览器无法暂存速记，请在离开前保存。</p>
+      <form class="omnibar" @submit.prevent="submitOmnibar()">
         <div class="omni-modes" role="tablist">
           <button
             type="button"
@@ -389,9 +448,8 @@ watch(
         </div>
         <input
           ref="omniInput"
-          v-model="omniText"
+          v-model="omniText" :maxlength="omniMode==='search'?200:500"
           :placeholder="omniMode === 'search' ? '搜问题、记忆或代码符号（⌘K）…' : '记下一个想法或发现，回车即存…'"
-          maxlength="500"
           :disabled="omniBusy"
         />
         <button type="submit" class="omni-submit" :disabled="omniBusy || !omniText.trim()">

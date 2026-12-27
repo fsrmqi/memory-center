@@ -2,9 +2,8 @@
 import {computed,ref,watch} from 'vue'
 import {api} from '../api'
 
-type Hit = {key:string;title:string;location?:string;excerpt?:string;wikiPath?:string}
-type Group = {label:string;hits:Hit[];error?:string;pending?:boolean}
-
+import {unifiedSearch,type SearchHit as Hit,type SearchGroup as Group} from '../unifiedSearch'
+const cursor=ref('')
 const props=defineProps<{workspace:string}>()
 const query=ref('')
 const queryUsed=ref('')
@@ -16,41 +15,31 @@ let openSequence=0
 const allEmpty=computed(()=>groups.value.length>0&&groups.value.every(group=>!group.hits.length&&!group.error))
 const governance=(parameters:Record<string,unknown>)=>api('/governance/assistant_knowledge','POST',{parameters})
 
-async function search() {
-  const text=query.value.trim()
+async function search(append=false) {
+  const text=append?queryUsed.value:query.value.trim()
   if(!text||busy.value)return
   const ticket=++sequence
-  openSequence++
-  const sources:{label:string;response:Promise<Hit[]>}[]=[
-    {label:'个人记录',response:api('/personal/records','POST',{action:'search',query:text,limit:8}).then(value=>
-      value.items.map((item:{id:string;content:string;occurred_at:string})=>({
-        key:item.id,title:item.content.slice(0,80),excerpt:item.content,location:new Date(item.occurred_at).toLocaleDateString(),
-      })))},
-    {label:'受管 Wiki',response:governance({action:'search',query:text,limit:8}).then(value=>
-      (value.hits||value.doc_hits||[]).slice(0,8).map((item:{path:string;title?:string;snippet?:string})=>({
-        key:item.path,title:item.title||item.path,location:item.path,excerpt:item.snippet,wikiPath:item.path,
-      })))},
-  ]
-  if(props.workspace) sources.push({
-    label:'当前项目',response:api('/workspaces/'+encodeURIComponent(props.workspace)+'/search','POST',{query:text,mode:'hybrid',limit:8}).then(value=>
-      (value.items||[]).slice(0,8).map((item:{chunk_id:string;content:string;source:{path?:string;title?:string;line?:number}})=>({
-        key:item.chunk_id,title:item.source.title||item.source.path||'项目内容',excerpt:item.content,
-        location:[item.source.path,item.source.line?'第 '+item.source.line+' 行':''].filter(Boolean).join(' · '),
-      }))),
-  })
   busy.value=true
-  queryUsed.value=text
-  groups.value=sources.map(source=>({label:source.label,hits:[],pending:true}))
-  opened.value=undefined
+  if(!append){
+    openSequence++
+    queryUsed.value=text
+    groups.value=[]
+    opened.value=undefined
+    cursor.value=''
+  }
   try {
-    await Promise.allSettled(sources.map(async(source,index)=>{
-      try {
-        const hits=await source.response
-        if(ticket===sequence)groups.value[index]={label:source.label,hits}
-      }catch(error) {
-        if(ticket===sequence)groups.value[index]={label:source.label,hits:[],error:error instanceof Error?error.message:'暂时无法查询'}
-      }
-    }))
+    const page=await unifiedSearch(text,props.workspace,cursor.value,true)
+    if(ticket!==sequence)return
+    cursor.value=page.cursor
+    groups.value=groups.value.filter(group=>group.label!=='检索服务')
+    for(const group of page.groups){
+      const previous=groups.value.find(item=>item.label===group.label)
+      if(previous){previous.hits.push(...group.hits);previous.error=group.error}
+      else groups.value.push(group)
+    }
+  }catch(error){
+    if(ticket===sequence)groups.value=[...groups.value.filter(group=>group.label!=='检索服务'),
+      {label:'检索服务',hits:[],error:error instanceof Error?error.message:'请重试'}]
   }finally{if(ticket===sequence)busy.value=false}
 }
 
@@ -66,20 +55,21 @@ async function open(hit:Hit) {
     if(ticket===openSequence)opened.value={key:hit.key,text:error instanceof Error?error.message:'暂时无法读取此页面。'}
   }
 }
-watch(()=>props.workspace,()=>{sequence++;openSequence++;busy.value=false;groups.value=[];queryUsed.value='';opened.value=undefined})
+watch(()=>props.workspace,()=>{sequence++;openSequence++;busy.value=false;cursor.value='';groups.value=[];queryUsed.value='';opened.value=undefined})
 </script>
 
 <template>
   <section class="form-panel unified-search" aria-label="统一知识搜索">
-    <form class="toolbar" @submit.prevent="search">
+    <form class="toolbar" @submit.prevent="search()">
       <input v-model="query" required maxlength="200" placeholder="问个问题，或输入关键词" aria-label="搜索知识">
       <button class="primary" :disabled="busy||!query.trim()">{{busy?'正在查找…':'查知识'}}</button>
     </form>
-    <div v-if="busy" class="motion-pending" role="status">正在查找个人记录、受管 Wiki{{workspace?'和当前项目':''}}…</div>
+    <div v-if="busy" class="motion-pending" role="status">正在查找个人记录、待办、日周回顾、个人知识、受管 Wiki{{workspace?'和当前项目':''}}…</div>
     <template v-else>
       <p v-if="groups.some(group=>!group.error)" class="muted" role="status">已查询：{{groups.filter(group=>!group.error).map(group=>group.label).join('、')}}</p>
-      <p v-if="allEmpty" role="status">没有找到「{{queryUsed}}」相关内容。可以换个关键词。</p>
+      <p v-if="allEmpty&&!cursor" role="status">本次结果中没有「{{queryUsed}}」相关内容。可以换个关键词。</p>
     </template>
+    <p v-if="groups.some(group=>group.limited)" class="muted">Wiki 和项目仅显示相关度最高的结果。</p>
     <template v-if="groups.length">
       <section v-for="group in groups.filter(item=>item.hits.length||item.error)" :key="group.label">
         <h2>{{group.label}}</h2>
@@ -95,6 +85,7 @@ watch(()=>props.workspace,()=>{sequence++;openSequence++;busy.value=false;groups
           <pre v-if="opened?.key===hit.key" class="excerpt">{{opened.text}}</pre>
         </article>
       </section>
+      <button v-if="cursor" :disabled="busy" @click="search(true)">加载更多</button>
     </template>
   </section>
 </template>

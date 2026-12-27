@@ -10,15 +10,7 @@ export interface PendingLetter {
   revision: number
 }
 
-export interface SearchHit {
-  id: string
-  group: '个人记录' | '知识库' | '项目记忆与代码'
-  title: string
-  excerpt: string
-  location: string
-  workspaceId?: string
-  wikiPath?: string
-}
+export type { SearchHit } from '../../unifiedSearch'
 
 export interface WorkspaceVitality {
   wikiCount: number
@@ -32,84 +24,47 @@ export const pendingLetters = ref<PendingLetter[]>([])
 export const vitalityByWorkspace = ref<Record<string, WorkspaceVitality>>({})
 export const activeTraceTargets = ref<string[]>([])
 
+let refreshSequence = 0
+export function resetWorldEcosystem() {
+  refreshSequence++
+  runningWorkspaceIds.value = new Set()
+  activeTraceTargets.value = []
+  vitalityByWorkspace.value = {}
+  pendingLetters.value = []
+}
+
 export async function refreshWorldEcosystem(workspaces: Workspace[]) {
-  // 1. Running background index jobs
-  try {
-    const jobsRes = await api('/jobs?page=1&page_size=25')
-    const runSet = new Set<string>()
-    for (const j of jobsRes?.items || []) {
-      if ((j.status === 'running' || j.status === 'queued') && j.workspace_id) {
-        runSet.add(j.workspace_id)
-      }
-    }
-    runningWorkspaceIds.value = runSet
-  } catch {
-    // Non-fatal
-  }
-
-  // 2. Recent MCP call traces -> drive live astral messenger pulses
-  const traceCountMap: Record<string, number> = {}
-  try {
-    const tracesRes = await api('/call-traces?page_size=15')
-    const targets: string[] = []
-    for (const row of tracesRes?.items || []) {
-      if (row.workspace_id) {
-        traceCountMap[row.workspace_id] = (traceCountMap[row.workspace_id] || 0) + 1
-        targets.push(`project:${row.workspace_id}`)
-      } else if (typeof row.tool === 'string') {
-        if (row.tool.includes('knowledge') || row.tool.includes('wiki')) targets.push('wiki')
-        else if (row.tool.includes('skill')) targets.push('skills')
-        else targets.push('personal')
-      }
-    }
-    activeTraceTargets.value = targets
-  } catch {
-    // Non-fatal
-  }
-
-  // 3. Per-workspace knowledge prosperity & pending memory letters (for active workspaces)
-  const activeWs = workspaces.filter(w => w.status === 'active').slice(0, 8)
+  const seq = ++refreshSequence
+  const active = workspaces.filter(w => w.status === 'active')
   const letters: PendingLetter[] = []
-  const nextVitality: Record<string, WorkspaceVitality> = {}
-
-  await Promise.allSettled(
-    activeWs.map(async ws => {
-      const id = ws.workspace_id
-      let wikiCount = 0
-      let memoryCount = 0
-      let pendingCount = 0
-      try {
-        const [wikiRes, memRes, pendRes] = await Promise.all([
-          api(`/workspaces/${encodeURIComponent(id)}/knowledge/wiki?page=1&page_size=1`),
-          api(`/workspaces/${encodeURIComponent(id)}/knowledge/memory?page=1&page_size=1&status=confirmed`),
-          api(`/workspaces/${encodeURIComponent(id)}/knowledge/memory?page=1&page_size=5&status=pending`),
-        ])
-        wikiCount = wikiRes?.total || 0
-        memoryCount = memRes?.total || 0
-        pendingCount = pendRes?.total || 0
-        for (const item of pendRes?.items || []) {
-          letters.push({
-            id: item.id,
-            workspaceId: id,
-            workspaceName: ws.name || id,
-            title: item.title || (item.content || '').split('\n')[0]?.slice(0, 48) || '待确认事实',
-            content: item.content || '',
-            revision: item.revision,
-          })
-        }
-      } catch {
-        // Ignore individual workspace read failure
+  const vitality: Record<string, WorkspaceVitality> = {}
+  const running = new Set<string>()
+  const targets: string[] = []
+  try {
+    for (let start = 0; start < Math.max(1, active.length); start += 500) {
+      const batch = active.slice(start, start + 500)
+      const page = await api('/overview', 'POST', { workspace_ids: batch.map(w => w.workspace_id) })
+      if (seq !== refreshSequence) return
+      for (const key of page.jobs) running.add(key)
+      if (!start) for (const {workspace_id,tool} of page.traces) {
+        targets.push(workspace_id ? 'project:'+workspace_id :
+          /knowledge|wiki/.test(tool) ? 'wiki' : tool.includes('skill') ? 'skills' : 'personal')
       }
-      nextVitality[id] = {
-        wikiCount,
-        memoryCount,
-        pendingCount,
-        recentTraceCount: traceCountMap[id] || 0,
+      for (const {workspace_id:id,name} of batch) {
+        const item = page.projects[id]
+        if (!item) continue
+        const {wikiCount,memoryCount,pendingCount} = item
+        vitality[id] = {wikiCount,memoryCount,pendingCount,recentTraceCount:targets.filter(t=>t==='project:'+id).length}
+        for (const letter of item.letters) letters.push({
+          ...letter,workspaceId:id,workspaceName:name||id,content:letter.content||'',
+          title:letter.title || letter.content?.split('\n')[0]?.slice(0,48) || '待确认事实',
+        })
       }
-    })
-  )
-
-  vitalityByWorkspace.value = nextVitality
+    }
+  } catch { return } // Keep the previous successful snapshot when temporarily offline.
+  runningWorkspaceIds.value = running
+  activeTraceTargets.value = targets
+  vitalityByWorkspace.value = vitality
   pendingLetters.value = letters
 }
 
@@ -150,80 +105,23 @@ export async function decideLetter(
   )
 }
 
-export async function quickCaptureNote(text: string): Promise<boolean> {
+export async function quickCaptureNote(text: string, key: string): Promise<boolean> {
   const clean = text.trim()
   if (!clean) return false
-  let ok = false
+  let saved: {id:string; revision:number} | undefined
   await action(async () => {
-    await api('/personal/records', 'POST', {
-      action: 'capture',
-      content: clean,
-      tags: [],
-      idempotency_key: crypto.randomUUID(),
+    saved = await api('/personal/records', 'POST', {
+      action: 'capture', content: clean, tags: [], idempotency_key: key,
     })
-    ok = true
-  }, '已记入今日书斋')
-  return ok
-}
-
-export async function searchAcrossWorld(
-  query: string,
-  workspaces: Workspace[],
-  preferredWorkspaceId: string
-): Promise<SearchHit[]> {
-  const q = query.trim()
-  if (!q) return []
-  const hits: SearchHit[] = []
-
-  const targetWs =
-    workspaces.find(w => w.workspace_id === preferredWorkspaceId && w.status === 'active') ||
-    workspaces.find(w => w.status === 'active')
-
-  await Promise.allSettled([
-    api('/personal/records', 'POST', { action: 'search', query: q, limit: 4 }).then(res => {
-      for (const item of res?.items || []) {
-        hits.push({
-          id: `rec:${item.id}`,
-          group: '个人记录',
-          title: (item.content || '').split('\n')[0]?.slice(0, 64) || '个人记录',
-          excerpt: (item.content || '').slice(0, 180),
-          location: new Date(item.occurred_at).toLocaleDateString('zh-CN'),
-        })
-      }
-    }),
-    api('/governance/assistant_knowledge', 'POST', { parameters: { action: 'search', query: q, limit: 4 } }).then(res => {
-      for (const item of (res?.hits || res?.doc_hits || []).slice(0, 4)) {
-        hits.push({
-          id: `wiki:${item.path}`,
-          group: '知识库',
-          title: item.title || item.path,
-          excerpt: (item.snippet || '').slice(0, 180),
-          location: item.path,
-          wikiPath: item.path,
-        })
-      }
-    }),
-    targetWs
-      ? api(`/workspaces/${encodeURIComponent(targetWs.workspace_id)}/search`, 'POST', {
-          query: q,
-          mode: 'hybrid',
-          limit: 6,
-        }).then(res => {
-          for (const item of (res?.items || []).slice(0, 6)) {
-            hits.push({
-              id: `ws:${item.chunk_id}`,
-              group: '项目记忆与代码',
-              title: item.source?.title || item.source?.path || targetWs.name,
-              excerpt: (item.content || '').slice(0, 200),
-              location: [targetWs.name, item.source?.path, item.source?.line ? `第 ${item.source.line} 行` : '']
-                .filter(Boolean)
-                .join(' · '),
-              workspaceId: targetWs.workspace_id,
-            })
-          }
-        })
-      : Promise.resolve(),
-  ])
-
-  return hits
+  }, '已记入今日书斋', {
+    label: '撤销速记',
+    run: async () => {
+      if (!saved) return
+      const {id,revision} = saved
+      await action(async () => {
+        await api('/personal/records', 'POST', {action:'archive',record_id:id,revision})
+      }, '已归档，可在个人记录中恢复')
+    },
+  })
+  return !!saved
 }

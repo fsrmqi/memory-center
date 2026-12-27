@@ -47,3 +47,60 @@ test('个人模式不加载已停用的对话模型', async t => {
   personalOnly.value = false
   assert.match(await render('Settings', {section:'models',workspaces:[]}), /普通模型 · 智能整理/)
 })
+
+test('统一搜索保留待办、项目不可用状态和游标，不把部分结果当成空库', async t => {
+  const {unifiedSearch} = await server.ssrLoadModule('/src/unifiedSearch.ts')
+  const original = globalThis.fetch
+  t.after(()=>{globalThis.fetch=original})
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, '/api/v1/personal/search')
+    const body=JSON.parse(init.body)
+    assert.deepEqual(body.sources,['record','todo','review','personal_knowledge','wiki','project'])
+    assert.equal(body.workspace_id,'ws_test')
+    assert.equal(body.per_source,8)
+    return Response.json({items:[{source_kind:'todo',id:'t',title:'核对结果',state:'done'}],
+      sources:{todo:'partial',project:'unavailable'},next_cursor:'next'})
+  }
+  const {groups,cursor}=await unifiedSearch('核对','ws_test')
+  assert.equal(cursor,'next')
+  assert.equal(groups[0].hits[0].location,'已完成')
+  assert.ok(groups[1].error)
+})
+
+test('速记重试使用原标识，撤销按原记录的修订号归档', async t => {
+  const {quickCaptureNote}=await server.ssrLoadModule('/src/world/data/worldStore.ts')
+  const {failure,undoAction,clearFeedback}=await server.ssrLoadModule('/src/api.ts')
+  const original=globalThis.fetch
+  t.after(()=>{globalThis.fetch=original;clearFeedback()})
+  const calls=[]
+  globalThis.fetch=async (_url,init)=>{
+    calls.push(JSON.parse(init.body))
+    if(calls.length===1)throw new TypeError('network')
+    return Response.json({id:'r1',revision:3})
+  }
+  assert.equal(await quickCaptureNote('速记','draft-1'),false)
+  assert.match(failure.value,/无法连接服务/)
+  assert.equal(await quickCaptureNote('速记','draft-1'),true)
+  assert.deepEqual(calls[0],calls[1])
+  await undoAction.value.run()
+  assert.deepEqual(calls[2],{action:'archive',record_id:'r1',revision:3})
+})
+
+test('九个活跃项目只请求一次概览，暂停项目不参与',async t=>{
+  const world=await server.ssrLoadModule('/src/world/data/worldStore.ts')
+  const original=globalThis.fetch
+  t.after(()=>{globalThis.fetch=original;world.resetWorldEcosystem()})
+  let count=0
+  const workspaces=Array.from({length:10},(_,i)=>({workspace_id:'ws_'+i,status:i===9?'paused':'active'}))
+  globalThis.fetch=async (url,init)=>{
+    assert.equal(url,'/api/v1/overview')
+    assert.deepEqual(JSON.parse(init.body).workspace_ids,workspaces.slice(0,9).map(w=>w.workspace_id))
+    count++
+    return Response.json({jobs:['ws_8'],traces:[{workspace_id:'ws_8',tool:'mc_start'}],
+      projects:{ws_8:{memoryCount:2,wikiCount:3,pendingCount:1,letters:[{id:'r',content:'第九个项目'}]}}})
+  }
+  await world.refreshWorldEcosystem(workspaces)
+  assert.equal(count,1)
+  assert.equal(world.pendingLetters.value[0].title,'第九个项目')
+  assert.equal(world.vitalityByWorkspace.value.ws_8.recentTraceCount,1)
+})
