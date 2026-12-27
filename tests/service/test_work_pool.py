@@ -235,9 +235,8 @@ def test_code_graph_sqlite_matches_json_and_caches_queries(tmp_path):
         actual = query_code_graph(sqlite_dir / 'workspace.yaml', query, mode, 10)
         assert actual == expected
 
-    # LRU 缓存命中且外部修改返回字典不污染缓存。
-    cached_key = (str(sqlite_dir), 'assist', 'symbol', 10)
-    assert cached_key in _CG_QUERY_CACHE
+    # LRU 缓存命中且外部修改返回字典不污染缓存（键含文件指纹）。
+    assert any(k[0] == str(sqlite_dir) and k[2:] == ('assist', 'symbol', 10) for k in _CG_QUERY_CACHE)
     first = query_code_graph(sqlite_dir / 'workspace.yaml', 'assist', 'symbol', 10)
     first['symbols'][0]['freshness'] = 'MUTATED'
     second = query_code_graph(sqlite_dir / 'workspace.yaml', 'assist', 'symbol', 10)

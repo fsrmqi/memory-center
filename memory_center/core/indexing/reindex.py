@@ -385,6 +385,8 @@ def _reindex_workspace_unlocked(
     else:
         ir_payload = {"file_count": 0, "symbol_count": 0, "candidate_count": 0}
     mark("materialize_ir")
+    # 保留汇总键 graph_update 以兼容现有看板与测试契约。
+    timing_ms["graph_update"] = round(timing_ms.get("build_graph", 0.0) + timing_ms.get("materialize_ir", 0.0), 2)
     changed_ids: set[str] = set()
     if materialize_semantic:
         _report_progress(progress, "semantic", 68, "正在构建语义索引")

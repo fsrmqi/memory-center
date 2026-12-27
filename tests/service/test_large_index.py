@@ -44,7 +44,8 @@ def test_large_java_tail_survives_real_worker(service):
     status = wait_job(platform, response.json())
     assert status['status'] == 'succeeded', status
     index = platform.store.get('index', workspace['workspace_id'])
-    graph = json.loads((Path(index['workspace_file']).parent / 'code-graph.json').read_text())
-    assert any(symbol['name'] == 'tailEndpoint' for symbol in graph['symbols'])
+    from memory_center.platform.code_graph import query_code_graph
+    res = query_code_graph(index['workspace_file'], 'tailEndpoint', 'symbol', limit=5)
+    assert res and res['symbols'] and any(symbol['name'] == 'tailEndpoint' for symbol in res['symbols'])
     result = platform.lookup(platform.administrator(), workspace['workspace_id'], 'completeTailEvidence', 'keyword')
     assert result['items']

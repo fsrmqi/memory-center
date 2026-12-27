@@ -164,6 +164,7 @@ def create_service_app(config: ServiceConfig, *, static_dir: Path | None = None)
                 await platform.knowledge_tasks.close()
                 await platform.governance.close()
                 await platform.jobs.close()
+                database.close_all_connections()
     app = FastAPI(title="Memory Center", version=__version__, lifespan=lifespan)
 
     app.add_middleware(BodyLimit)

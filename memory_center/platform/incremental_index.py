@@ -9,9 +9,9 @@ from pathlib import Path
 from memory_center.core.foundation.catalog import CatalogError
 
 SCHEMA = 1
-# Preserve the existing b17 signature across UI and service releases.
+# Older partial graphs can lack incoming edges. Rebuild those facts once.
 # Bump when parser output, ownership or persisted graph semantics change.
-FACTS_VERSION = '6.0.0b17'
+FACTS_VERSION = '6.0.0b31'
 
 
 def _service_config_hash(root, service):
@@ -117,11 +117,6 @@ _CONFIG_OR_BUILD_NAMES = frozenset({
     'application.yml', 'application.yaml', 'bootstrap.yml', 'bootstrap.yaml',
     'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
 })
-_REVERSE_DEP_EDGE_TYPES = (
-    'CALLS_METHOD', 'CALLS', 'INJECTS_BEAN', 'READS_FIELD',
-    'CALLS_SERVICE', 'DISPATCHES_TO', 'IMPLEMENTS_FEIGN', 'IMPORTS',
-    'HANDLES_ENDPOINT', 'ROUTES_TO',
-)
 
 
 def _norm_rel(path: str) -> str:
@@ -155,44 +150,42 @@ def compute_narrow_graph_paths(
             return None
     if not graph_db.is_file() or graph_db.is_symlink():
         return None
-    # 同时兼容无 ./ 前缀与历史 ./ 前缀的 nodes.file_path。
-    lookup_paths = sorted(set(normalized) | {f'./{p}' for p in normalized})
+    # Scope replacement removes *all* incident edges. Include every incoming
+    # owner transitively, even across edge types, plus dispatched implementations.
+    # Bound each frontier to stay below the SQLite bind limit on older builds.
+    affected = set(normalized)
+    pending = set(affected)
+    if len(affected) > max_affected_files:
+        return None
     try:
-        with closing(sqlite3.connect(f'file:{graph_db}?mode=ro', uri=True)) as conn:
-            marks = ','.join('?' for _ in lookup_paths)
-            target_node_ids = [
-                row[0] for row in conn.execute(
-                    f'SELECT id FROM nodes WHERE file_path IN ({marks})', lookup_paths
-                ).fetchall()
-            ]
-            caller_files: set[str] = set()
-            if target_node_ids:
-                type_marks = ','.join('?' for _ in _REVERSE_DEP_EDGE_TYPES)
-                for offset in range(0, len(target_node_ids), 500):
-                    batch = target_node_ids[offset:offset + 500]
-                    id_marks = ','.join('?' for _ in batch)
-                    rows = conn.execute(
-                        f'''SELECT DISTINCT n.file_path
-                            FROM edges e
-                            JOIN nodes n ON n.id = e.source_id
-                            WHERE e.target_id IN ({id_marks})
-                              AND e.type IN ({type_marks})
-                              AND n.file_path != ''
-                            UNION
-                            SELECT DISTINCT n.file_path
-                            FROM edges e
-                            JOIN nodes n ON n.id = e.target_id
-                            WHERE e.source_id IN ({id_marks})
-                              AND e.type = 'DISPATCHES_TO'
-                              AND n.file_path != '' ''',
-                        (*batch, *_REVERSE_DEP_EDGE_TYPES, *batch),
-                    ).fetchall()
-                    for row in rows:
-                        caller_files.add(_norm_rel(row[0]))
-                        if len(caller_files) + len(normalized) > max_affected_files:
-                            return None
-            affected = sorted(set(normalized) | caller_files)
-            return affected if len(affected) <= max_affected_files else None
+        with closing(sqlite3.connect(graph_db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+            while pending:
+                batch = [pending.pop() for _ in range(min(200, len(pending)))]
+                paths = batch + [f'./{path}' for path in batch]
+                marks = ','.join('?' for _ in paths)
+                rows = conn.execute(
+                    f"""SELECT DISTINCT owner.file_path
+                        FROM nodes changed
+                        JOIN edges e ON e.target_id = changed.id
+                        JOIN nodes owner ON owner.id = e.source_id
+                        WHERE changed.file_path IN ({marks})
+                        UNION
+                        SELECT child.file_path
+                        FROM nodes changed
+                        JOIN edges e ON e.source_id = changed.id
+                        JOIN nodes child ON child.id = e.target_id
+                        WHERE changed.file_path IN ({marks}) AND e.type = 'DISPATCHES_TO'""",
+                    (*paths, *paths),
+                )
+                for (raw_path,) in rows:
+                    path = _norm_rel(raw_path or '')
+                    if not path or path in affected:
+                        continue
+                    affected.add(path)
+                    if len(affected) > max_affected_files:
+                        return None
+                    pending.add(path)
+            return sorted(affected)
     except sqlite3.Error:
         return None
 

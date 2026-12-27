@@ -407,25 +407,25 @@ def _active_index_healthy(active_index, workspace_id, data_dir: Path, database_u
                 return False
             conn.execute('SELECT 1 FROM nodes LIMIT 1').fetchone()
         generation = active_index.get('generation', '')
-        if not generation:
+        if not generation or gen_dir.name != generation:
             return False
         with store.db.connection() as conn:
+            expected = int(active_index['chunk_count'])
+            actual = conn.execute(
+                'SELECT count(*) FROM chunks WHERE workspace_id=? AND generation=?',
+                (workspace_id, generation),
+            ).fetchone()[0]
+            if actual != expected:
+                return False
             if not database_url:
                 if active_index.get('term_backend') != 'fts5':
                     return False
-                has_fts = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_fts'"
-                ).fetchone()
-                if not has_fts:
-                    return False
-                conn.execute('SELECT 1 FROM chunk_fts LIMIT 1').fetchone()
-            expected_chunks = int(active_index.get('chunk_count', 0) or 0)
-            if expected_chunks > 0:
-                actual_row = conn.execute(
-                    'SELECT 1 FROM chunks WHERE workspace_id=? AND generation=? LIMIT 1',
-                    (workspace_id, generation),
-                ).fetchone()
-                if actual_row is None:
+                # Delta publication retains the FTS generation of unchanged
+                # chunks. Scope by workspace, not by the latest job id.
+                indexed = conn.execute(
+                    'SELECT count(*) FROM chunk_fts WHERE workspace_id=?', (workspace_id,)
+                ).fetchone()[0]
+                if indexed != expected:
                     return False
         return True
     except Exception:
@@ -627,6 +627,9 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             incremental['mode'] == 'incremental'
             and previous_manifest
             and previous_manifest.get('service_configs') == manifest.get('service_configs')
+            # A former unresolved reference has no reliable reverse edge.
+            # Additions, deletions and moves require global relation resolution.
+            and not incremental['added_files'] and not incremental['deleted_files']
             and incremental.get('changed_paths')
         ):
             narrow_rel_paths = compute_narrow_graph_paths(

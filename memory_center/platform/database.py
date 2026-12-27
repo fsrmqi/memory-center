@@ -94,6 +94,8 @@ class Database:
         self.data_dir, self.url = data_dir, url
         self.path = data_dir / 'platform.db'
         self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._idle_conns: set[sqlite3.Connection] = set()
 
     def _open_sqlite(self):
         raw = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -121,6 +123,8 @@ class Database:
             # 取出空闲连接（防止同线程嵌套 with connection() 触发事务重入）。
             self._local.conn_slot = None
             conn, cached_ident = slot
+            with self._conns_lock:
+                self._idle_conns.discard(conn)
             if cached_ident == ident:
                 return conn, ident, True
             try:
@@ -138,6 +142,8 @@ class Database:
             return
         if getattr(self._local, 'conn_slot', None) is None:
             self._local.conn_slot = (conn, ident)
+            with self._conns_lock:
+                self._idle_conns.add(conn)
         else:
             try:
                 conn.close()
@@ -148,8 +154,22 @@ class Database:
         slot = getattr(self._local, 'conn_slot', None)
         if slot is not None:
             self._local.conn_slot = None
+            with self._conns_lock:
+                self._idle_conns.discard(slot[0])
             try:
                 slot[0].close()
+            except Exception:
+                pass
+
+    def close_all_connections(self):
+        """关闭所有线程归还的空闲 SQLite 连接，确保优雅停服时完整 checkpoint 并清理 WAL/SHM。"""
+        with self._conns_lock:
+            conns = list(self._idle_conns)
+            self._idle_conns.clear()
+        self._local.conn_slot = None
+        for conn in conns:
+            try:
+                conn.close()
             except Exception:
                 pass
 
@@ -185,7 +205,8 @@ class Database:
                 if self.path.is_symlink() or not self.path.is_file():
                     raise RuntimeError('服务数据库必须为普通文件') from None
             self.path.chmod(0o600)
-            with sqlite3.connect(self.path) as connection:
+            from contextlib import closing
+            with closing(sqlite3.connect(self.path)) as connection:
                 # auto_vacuum=INCREMENTAL 仅在新建空库时生效，便于未来低峰回收空闲页。
                 if connection.execute('SELECT count(*) FROM sqlite_master').fetchone()[0] == 0:
                     connection.execute('PRAGMA auto_vacuum=INCREMENTAL')

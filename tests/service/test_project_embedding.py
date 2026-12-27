@@ -59,8 +59,8 @@ def test_disabled_index_keeps_graph_keyword_and_never_calls_model(service, monke
     result, seen = index(platform, space, monkeypatch, 'off')
     assert not seen and result['embedding_mode'] == 'off' and result['embedding_profile'] == ''
     assert result['chunk_count'] > 0
-    from pathlib import Path
-    graph = json.loads((Path(result['workspace_file']).parent/'code-graph.json').read_text())
+    from memory_center.platform.code_graph import query_code_graph
+    graph = query_code_graph(result['workspace_file'], 'hello', 'symbol', limit=10)
     symbol = next(s for s in graph['symbols'] if s['name'] == 'hello')
     assert platform.lookup(platform.administrator(), space['workspace_id'], symbol['id'], 'symbol')['state'] == 'FOUND'
     monkeypatch.setattr(Embedder, 'embed', lambda *args: pytest.fail('disabled query called embedding model'))

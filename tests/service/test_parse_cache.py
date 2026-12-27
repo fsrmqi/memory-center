@@ -861,7 +861,7 @@ def test_b30_dist_lock_kept_instr_exact_and_single_pass_java_ast(tmp_path):
              'language': 'java', 'module': '', 'hash': digest},
         ],
         'edges': [],
-        'unresolved': [{'reason': 'unresolved', 'callee': 'logger.info'}],
+        'unresolved': [{'path': 'dist-lock/LockService.java', 'caller': 'LockService', 'callee': 'logger.info', 'line': 1, 'reason': 'unresolved'}],
         'coverage': {'dist-lock/LockService.java': {'status': 'parsed', 'language': 'java'}},
     }
     cov = coverage_summary(graph)
