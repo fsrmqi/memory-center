@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b17 — 个人工作台与检索 / Personal workspace and search
+
+- 个人模式按能力显示入口。世界速记与搜索分开，支持恢复草稿与撤销速记。两处搜索共用统一检索，新增可选 per_source，默认 0 保持原有总量分配。
+- Desktop actions follow the service profile. Quick notes support draft recovery and undo. Both search views use unified search with an optional per_source cap (default 0 preserves previous allocation).
+- 管理页批量读取项目概览与同步状态。关键词检索按需读取实时知识，无新增持久索引。
+- Admin views batch project summaries and sync status. Keyword search loads live knowledge on demand without additional persistent indexes.
+
 ## 6.0.0b16 — 知识与工作接续 / Knowledge and continuity
 
 - 个人模式新增 `assistant_knowledge`。两种模式共用知识草稿、预览、确认、复核和反馈。支持待办作为直接来源。已有候选 ID 和 Wiki 读取方式继续有效。

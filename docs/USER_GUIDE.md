@@ -2,9 +2,9 @@
 
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
-> **适用版本 / Version**：6.0.0b16。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
+> **适用版本 / Version**：6.0.0b17。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
 >
-> **Version**: 6.0.0b16. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+> **Version**: 6.0.0b17. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
 
 本机多个 Agent 各自连接同一服务即可。用标签归集同一件事的记录和回复，用待办跟进，按需查询进展。见[本机共享示例](MCP_GUIDE.md#handoff)。
 
@@ -15,6 +15,10 @@ Connect each local agent to the same service. Append replies with a shared tag a
 In Personal Space, choose This Week under Reviews. Open a source record and draft a candidate. Edit the suggested title and conclusion, add the scope of applicability, and submit for review. Each candidate retains its source record revision.
 
 打开管理页进入「今天」，添加待办或查看已到期的事项。在「个人记录」打开一条已保存记录，选择「转为待办」可保留原始记录来源。新项目通过目录识别后会在后台准备查询，失败时可在项目列表重试。占用明细和自动同步设置位于项目详情。
+
+山水首页的「寻脉」和「随手记」各自保留输入。速记草稿暂存在当前标签页，最多保留 24 小时。令牌登录时只在当前登录期间恢复。保存后可点「撤销速记」归档，再从个人记录的「已归档」中恢复。两处搜索都包括记录、待办、回顾、可复用知识、Wiki 和选中的可用项目。项目或 Wiki 只显示有限结果。
+
+World search and quick notes have separate inputs. Drafts stay in this tab for up to 24 hours, limited to the current login for token authentication. Undo archives a saved note. Restore it from archived records. Both search views cover records, tasks, reviews, reusable knowledge, Wiki and the selected active project. Wiki and project results are limited.
 
 Open Today to add follow-up items and see what is due. Convert a saved personal record into a linked to-do. New projects prepare for search in the background after preflight. Retry failures from the project list. Project details contain storage usage and automatic sync settings.
 

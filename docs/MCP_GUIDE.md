@@ -1,10 +1,10 @@
 # MCP Guide / MCP 接入指南
 
-> 适用版本：**6.0.0b16**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具、5 个个人空间工具。
+> 适用版本：**6.0.0b17**（开发测试版）。本文描述 5.0 的统一 MCP 合同：一个入口 `/mcp`、17 个原有工具、5 个个人空间工具。
 > 4.x 的 15 个 task-level tools、`mc_admin` 路由、`memory-center-mcp --workspace` 绑定均已退役，迁移对照见 [§8](#8-4x--50-迁移对照--migration-map)。
 > 参数与返回字段的最终事实来源是服务实际返回的 `tools/list` schema，其次才是本文；版本演进见 [CHANGELOG](CHANGELOG.md)。
 
-> Applies to **6.0.0b16**. One endpoint (`/mcp`) exposes 17 existing tools and five personal tools in full mode. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
+> Applies to **6.0.0b17**. One endpoint (`/mcp`) exposes 17 existing tools and five personal tools in full mode. The 4.x task-level tool set and the `mc_admin` router are retired; see [§8](#8-4x--50-迁移对照--migration-map) for the mapping. The live `tools/list` schema is the authoritative contract.
 
 ## 1. 接入方式 / Endpoint and transport
 
@@ -427,9 +427,9 @@ Connect trusted agents to one loopback service using separate MCP sessions. Appe
 
 首次启动可用 `MEMORY_CENTER_SERVICE_PROFILE=personal memory-center-service`。已有实例应先备份并停止旧进程，沿用原数据目录、认证和数据库配置。若有排队、运行中的非刷新知识任务，个人模式会拒绝启动。先用 full 完成或取消整理任务，再切换。回退时在同一版本重启为 full。保存过待办来源后，旧版读端可能无法识别，避免直接降级。
 
-个人模式仍保留项目 HTTP API、索引任务和知识候选管理。继续按凭据控制访问。现有管理页可能调用已关闭的接口。
+个人模式仍保留项目 HTTP API、索引任务和知识候选管理。继续按凭据控制访问。同版本管理页根据服务模式显示可用功能。
 
-Set `MEMORY_CENTER_SERVICE_PROFILE` to full (default) or personal and reconnect. Resolve queued or active generation jobs in full before switching. Roll back by selecting full on the same release. Project HTTP APIs and indexing remain available. This setting does not replace authorization.
+Set `MEMORY_CENTER_SERVICE_PROFILE` to full (default) or personal and reconnect. Resolve queued or active generation jobs in full before switching. Roll back by selecting full on the same release. Project HTTP APIs and indexing remain available. This setting does not replace authorization. The matching desktop build hides unavailable actions.
 
 ### 找回材料 / Search
 
@@ -440,6 +440,8 @@ Set `MEMORY_CENTER_SERVICE_PROFILE` to full (default) or personal and reconnect.
 ```
 
 - 默认检索授权范围内的个人记录、待办标题、回顾摘要和可复用的个人知识。按来源顺序共享条数上限，默认 10，最多 50。原请求加 `cursor=next_cursor` 续页。
+- 可选 `per_source` 为 1 到 8，每个来源单独限量，总量仍受 `limit` 约束。默认 0 维持原顺序分配。仅管理页 HTTP 支持 `full_text=true` 返回来源提供的完整片段。MCP 摘要仍最多 320 字符。
+- Optional `per_source` (1–8) caps each source within the total limit. Zero preserves sequential allocation. Only admin HTTP accepts `full_text=true` for untrimmed source snippets. MCP excerpts remain capped at 320 characters.
 - full 下签发凭据须明确加入 `assistant_search` 并授予个人读或写权限。可用非空 `search_sources` 缩小上述四类个人来源。此字段只限制统一检索，分域工具独立授权。
 - 额外检索项目时在 `sources` 中指定 `project` 并传 `workspace_id`，需要 `mc_lookup` 与该项目权限。`wiki` 要求管理员及全局知识权限。两者只返回有限匹配。
 - `sources` 逐项返回 complete、pending、partial、unavailable 或 top_k。只在 `negative_claim_allowed=true` 时可据此报告本次范围无匹配。来源变化的回顾需重新核对。
