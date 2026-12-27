@@ -35,16 +35,71 @@ def initialize_terms(database):
             chunk_id TEXT NOT NULL,workspace_id TEXT NOT NULL,generation TEXT NOT NULL,
             term TEXT NOT NULL,frequency INTEGER NOT NULL,PRIMARY KEY(chunk_id,term))''')
         connection.execute('CREATE INDEX IF NOT EXISTS chunk_terms_query ON chunk_terms(workspace_id,generation,term)')
+        if not database.url:
+            connection.execute('''CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
+                chunk_id UNINDEXED, workspace_id UNINDEXED, generation UNINDEXED, content,
+                tokenize="unicode61 tokenchars '_'")''')
 
 
-def index_terms(connection, workspace_id, generation, chunks):
+TERM_BATCH_SIZE = 50_000
+FTS_BATCH_SIZE = 5_000
+
+
+def has_chunk_fts(connection):
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_fts'"
+    ).fetchone() is not None
+
+
+def prepare_fts_rows(workspace_id, generation, chunks):
+    """在写锁外预分词并生成 FTS5 写入行，替代 2500 万行级手工 B-Tree chunk_terms。"""
+    rows = []
+    for chunk in chunks:
+        toks = tokens(chunk['content'])
+        chunk['metadata']['length'] = len(toks)
+        rows.append((chunk['id'], workspace_id, generation, ' '.join(toks)))
+    return rows
+
+
+def write_prepared_fts(connection, workspace_id, prepared_rows):
+    if not has_chunk_fts(connection):
+        connection.execute('''CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
+            chunk_id UNINDEXED, workspace_id UNINDEXED, generation UNINDEXED, content,
+            tokenize="unicode61 tokenchars '_'")''')
+    connection.execute('DELETE FROM chunk_fts WHERE workspace_id=?', (workspace_id,))
+    # 顺带清理该工作区升级前遗留的旧 chunk_terms 行，避免无效数据长期占用空间。
     connection.execute('DELETE FROM chunk_terms WHERE workspace_id=?', (workspace_id,))
+    for offset in range(0, len(prepared_rows), FTS_BATCH_SIZE):
+        connection.executemany(
+            'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
+            prepared_rows[offset:offset + FTS_BATCH_SIZE],
+        )
+
+
+def prepare_terms(workspace_id, generation, chunks):
+    """在获取 SQLite 写锁之前完成分词与词频统计，缩短发布事务的持锁时间。"""
+    rows = []
     for chunk in chunks:
         counts = collections.Counter(tokens(chunk['content']))
         chunk['metadata']['length'] = sum(counts.values())
-        connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
-                               [(chunk['id'], workspace_id, generation, term, frequency)
-                                for term, frequency in counts.items()])
+        chunk_id = chunk['id']
+        rows.extend((chunk_id, workspace_id, generation, term, frequency)
+                    for term, frequency in counts.items())
+    return rows
+
+
+def write_prepared_terms(connection, workspace_id, prepared_rows):
+    connection.execute('DELETE FROM chunk_terms WHERE workspace_id=?', (workspace_id,))
+    for offset in range(0, len(prepared_rows), TERM_BATCH_SIZE):
+        connection.executemany(
+            'INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
+            prepared_rows[offset:offset + TERM_BATCH_SIZE],
+        )
+
+
+def index_terms(connection, workspace_id, generation, chunks):
+    prepared = prepare_terms(workspace_id, generation, chunks)
+    write_prepared_terms(connection, workspace_id, prepared)
 
 
 class Retrieval:
@@ -86,31 +141,48 @@ class Retrieval:
             if mode != 'vector':
                 terms = sorted(set(tokens(query)))[:40]
                 if terms:
-                    marks = ','.join('?' for _ in terms)
-                    params = (workspace_id, generation, *terms)
-                    counts = {row[0]: row[1] for row in connection.execute(
-                        f'''SELECT term,count(*) FROM chunk_terms WHERE workspace_id=? AND generation=?
-                            AND term IN ({marks}) GROUP BY term''', params).fetchall()}
-                    # SQLite reads a single snapshot. Changing join order on a truncated
-                    # candidate set could drop rare terms, so retain the original plan there.
-                    scope = ''
-                    if not self.store.db.url and sum(counts.values()) <= 2000:
-                        scope = ' AND t.workspace_id=c.workspace_id AND t.generation=c.generation'
-                    rows = connection.execute(f'''SELECT c.*,t.term,t.frequency FROM chunks c JOIN chunk_terms t ON c.id=t.chunk_id
-                        WHERE c.workspace_id=? AND c.generation=? AND t.term IN ({marks}){scope} LIMIT 2000''',
-                                              params).fetchall()
-                    n = max(1, index['chunk_count'])
-                    candidates, scores = {}, collections.defaultdict(float)
-                    for term in terms:
-                        df = counts.get(term, 0)
-                        idf = math.log(1 + (n - df + .5) / (df + .5))
-                        for row in rows:
-                            if row['term'] == term and visible(row):
-                                candidates[row['id']] = row
-                                length = max(1, json.loads(row['metadata']).get('length', 200))
-                                frequency = row['frequency']
-                                scores[row['id']] += idf * frequency * 2.2 / (frequency + 1.2 * (.25 + .75 * length / max(1, index.get('avg_length', 200))))
-                    keyword_rows = sorted(candidates.values(), key=lambda row: (-scores[row['id']], row['id']))[:100]
+                    if not self.store.db.url and index.get('term_backend') == 'fts5' and has_chunk_fts(connection):
+                        match_expr = ' OR '.join(f'"{term}"' for term in terms)
+                        rows = connection.execute(
+                            '''SELECT c.*, bm25(chunk_fts) AS fts_score
+                               FROM chunk_fts
+                               JOIN chunks c ON c.id = chunk_fts.chunk_id
+                               WHERE chunk_fts MATCH ?
+                                 AND chunk_fts.workspace_id = ?
+                                 AND chunk_fts.generation = ?
+                                 AND c.workspace_id = ?
+                                 AND c.generation = ?
+                               ORDER BY bm25(chunk_fts), c.id
+                               LIMIT 500''',
+                            (match_expr, workspace_id, generation, workspace_id, generation),
+                        ).fetchall()
+                        keyword_rows = [row for row in rows if visible(row)][:100]
+                    else:
+                        marks = ','.join('?' for _ in terms)
+                        params = (workspace_id, generation, *terms)
+                        counts = {row[0]: row[1] for row in connection.execute(
+                            f'''SELECT term,count(*) FROM chunk_terms WHERE workspace_id=? AND generation=?
+                                AND term IN ({marks}) GROUP BY term''', params).fetchall()}
+                        # SQLite reads a single snapshot. Changing join order on a truncated
+                        # candidate set could drop rare terms, so retain the original plan there.
+                        scope = ''
+                        if not self.store.db.url and sum(counts.values()) <= 2000:
+                            scope = ' AND t.workspace_id=c.workspace_id AND t.generation=c.generation'
+                        rows = connection.execute(f'''SELECT c.*,t.term,t.frequency FROM chunks c JOIN chunk_terms t ON c.id=t.chunk_id
+                            WHERE c.workspace_id=? AND c.generation=? AND t.term IN ({marks}){scope} LIMIT 2000''',
+                                                  params).fetchall()
+                        n = max(1, index['chunk_count'])
+                        candidates, scores = {}, collections.defaultdict(float)
+                        for term in terms:
+                            df = counts.get(term, 0)
+                            idf = math.log(1 + (n - df + .5) / (df + .5))
+                            for row in rows:
+                                if row['term'] == term and visible(row):
+                                    candidates[row['id']] = row
+                                    length = max(1, json.loads(row['metadata']).get('length', 200))
+                                    frequency = row['frequency']
+                                    scores[row['id']] += idf * frequency * 2.2 / (frequency + 1.2 * (.25 + .75 * length / max(1, index.get('avg_length', 200))))
+                        keyword_rows = sorted(candidates.values(), key=lambda row: (-scores[row['id']], row['id']))[:100]
             settings = self.store.list('model', limit=1)
             embedder = Embedder(settings[0] if settings else {})
             project_settings = embedding_settings(self.store, workspace_id)

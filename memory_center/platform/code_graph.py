@@ -91,7 +91,33 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
     parse_files = [p for p in files if get_language_spec_for_extension(p.suffix) is not None]
     units_input = [(p.relative_to(root).as_posix(), str(p), digests.get(str(p), ''), cache) for p in parse_files]
     if pool is not None and pool.parallel:
-        outcomes = pool.map(parse_file_unit, units_input)
+        if cache is not None:
+            # 优先在本进程命中已有解析缓存，只把未命中项派发给工作池，
+            # 避免热缓存场景承担无谓的进程启动与 IPC 序列化开销。
+            outcomes: list[Any] = [None] * len(units_input)
+            miss_indices: list[int] = []
+            miss_inputs: list[tuple[str, str, str, ParseCache | None]] = []
+            for idx, item in enumerate(units_input):
+                relative, abspath, digest, item_cache = item
+                if digest:
+                    spec = get_language_spec_for_extension(Path(abspath).suffix)
+                    if spec is not None:
+                        parser = _CHILD_PARSERS.get(spec.name)
+                        if parser is None:
+                            parser = TreeSitterStructuralParser(spec.name)
+                            _CHILD_PARSERS[spec.name] = parser
+                        hit = _structural_cache_hit(item_cache, parser, spec.name, digest)
+                        if hit is not None:
+                            outcomes[idx] = (relative, spec.name, hit.raw.get('parse_status', 'unavailable'), digest, hit)
+                            continue
+                miss_indices.append(idx)
+                miss_inputs.append(item)
+            if miss_inputs:
+                miss_outcomes = pool.map(parse_file_unit, miss_inputs)
+                for idx, outcome in zip(miss_indices, miss_outcomes, strict=True):
+                    outcomes[idx] = outcome
+        else:
+            outcomes = pool.map(parse_file_unit, units_input)
     else:
         outcomes = [parse_file_unit(item) for item in units_input]
     for number, (relative, language, status, digest, result) in enumerate(outcomes, 1):
@@ -113,11 +139,23 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
         by_file[symbol['path']].append(symbol)
 
     by_name, by_qualified, by_language_name = defaultdict(list), defaultdict(list), defaultdict(list)
+    classes_by_path_name, classes_by_path_qname = defaultdict(list), defaultdict(list)
+    classes_by_lang_qname, classes_by_lang_name = defaultdict(list), defaultdict(list)
+    methods_by_lang_name_receiver = defaultdict(list)
     for symbol in symbols:
         if symbol['type'] == 'Function':
             by_name[(symbol['path'], symbol['name'])].append(symbol)
             by_qualified[(symbol['path'], symbol['qualified_name'])].append(symbol)
             by_language_name[(symbol['language'], symbol['name'])].append(symbol)
+            if symbol['language'] == 'java':
+                simple_parent = symbol['parent'].rsplit('.', 1)[-1]
+                methods_by_lang_name_receiver[('java', symbol['name'], simple_parent)].append(symbol)
+        elif symbol['type'] == 'Class':
+            classes_by_path_name[(symbol['path'], symbol['name'])].append(symbol)
+            classes_by_path_qname[(symbol['path'], symbol['qualified_name'])].append(symbol)
+            classes_by_lang_qname[(symbol['language'], symbol['qualified_name'])].append(symbol)
+            classes_by_lang_name[(symbol['language'], symbol['name'])].append(symbol)
+    imports_by_path = {path: set(result.imports) for path, result in units.items()}
 
     def functions(path, name):
         candidates = by_name[(path, name)] + by_qualified[(path, name)]
@@ -187,20 +225,42 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
         if key in seen or len(seen) >= 16:
             return []
         result = units[path]
+        result_imports = imports_by_path[path]
+        owner_package = owner.rpartition('.')[0]
         targets = []
         for base in result.raw.get('inheritance', {}).get(owner, []):
-            classes = [s for s in symbols if s['type'] == 'Class' and s['language'] == result.language and
-                       ((s['path'] == path and (s['name'] == base or s['qualified_name'] == base)) or
-                        (result.language == 'java' and s['qualified_name'] == base) or
-                        (result.language == 'java' and s['name'] == base and
-                         (s['qualified_name'] in result.imports or s['qualified_name'].rpartition('.')[0] == owner.rpartition('.')[0])))]
+            # 使用预索引字典替代对全量 symbols 的线性扫描，消除大项目 O(N²) 瓶颈；
+            # 按 symbol id 去重，保持与原有匹配条件完全一致。
+            seen_ids: set[str] = set()
+            classes = []
+            for bucket in (
+                classes_by_path_name[(path, base)],
+                classes_by_path_qname[(path, base)],
+                classes_by_lang_qname[(result.language, base)] if result.language == 'java' else (),
+                classes_by_lang_name[(result.language, base)] if result.language == 'java' else (),
+            ):
+                for s in bucket:
+                    sid = s['id']
+                    if sid in seen_ids or s['language'] != result.language:
+                        continue
+                    if (s['path'] == path and (s['name'] == base or s['qualified_name'] == base)) or (
+                        result.language == 'java' and s['qualified_name'] == base
+                    ) or (
+                        result.language == 'java' and s['name'] == base and (
+                            s['qualified_name'] in result_imports or s['qualified_name'].rpartition('.')[0] == owner_package
+                        )
+                    ):
+                        seen_ids.add(sid)
+                        classes.append(s)
             if result.language == 'python' and not classes:
                 for binding in result.raw.get('import_bindings', []):
                     if binding['local'] != base:
                         continue
-                    paths = module_files(path, binding['module'], 'python')
-                    classes.extend(s for s in symbols if s['type'] == 'Class' and s['path'] in paths and
-                                   s['name'] == binding['symbol'])
+                    for mod_path in module_files(path, binding['module'], 'python'):
+                        for s in classes_by_path_name[(mod_path, binding['symbol'])]:
+                            if s['id'] not in seen_ids:
+                                seen_ids.add(s['id'])
+                                classes.append(s)
             if len(classes) != 1:
                 continue
             parent = classes[0]
@@ -278,10 +338,10 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
                                                   if not c['parent'] or (c['language'] == 'go' and c['parent'] == c['module']))
                         reason = 'explicit_import'
                 if not candidates and not shadowed and result.language == 'java' and receiver:
-                    imported = set(result.imports)
+                    imported = imports_by_path[path]
                     own_package = caller['qualified_name'].rsplit('.', 2)[0] if '.' in owner else ''
-                    candidates = [s for s in by_language_name[('java', name)] if s['parent'].rsplit('.', 1)[-1] == receiver and
-                                  (s['parent'] in imported or s['parent'].rpartition('.')[0] == own_package)]
+                    candidates = [s for s in methods_by_lang_name_receiver[('java', name, receiver)]
+                                  if s['parent'] in imported or s['parent'].rpartition('.')[0] == own_package]
                     reason = 'qualified_type'
             if coverage[path]['status'] != 'parsed':
                 candidates = []

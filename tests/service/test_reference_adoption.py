@@ -43,10 +43,14 @@ def test_cancel_during_request_does_not_consume_or_cache():
 
 def test_global_budget_reserves_later_projects(monkeypatch):
     monkeypatch.setattr('memory_center.platform.jobs.cpu_budget', lambda: 16)
+    monkeypatch.setattr('memory_center.platform.jobs.memory_worker_cap', lambda **_kw: None)
     stub = SimpleNamespace(settings=lambda: {'max_projects': 4, 'max_file_workers': 0})
-    grants = [Jobs.file_workers_for(stub, n) + 1 for n in range(1, 5)]
-    assert sum(grants) <= 16
-    assert grants == [4, 4, 4, 4]
+    # 动态调度按实际并发项目数 n 切分预算：任一并发度下总配额都不超过 CPU 预算 16。
+    for n in range(1, 5):
+        per_project = Jobs.file_workers_for(stub, n) + 1
+        assert n * per_project <= 16
+    assert Jobs.file_workers_for(stub, 1) > Jobs.file_workers_for(stub, 4)
+    assert Jobs.file_workers_for(stub, 4) + 1 == 4
 
 
 def test_failure_receipt_does_not_expose_exception_text():

@@ -108,43 +108,88 @@ class PlatformStore:
         return FileLock(str(directory / 'generation.lock'), timeout=120)
 
     def publish(self, workspace_id, job_id, chunks, workspace_file, config_version):
+        # 在进入 SQLite 写事务前完成分词和 JSON 序列化，避免长持全局写锁阻塞其它操作。
+        # SQLite 模式下写入原生 FTS5（替代千万级手工 B-Tree chunk_terms），PostgreSQL 保留原路径。
+        from memory_center.platform.retrieval import (
+            prepare_fts_rows,
+            prepare_terms,
+            write_prepared_fts,
+            write_prepared_terms,
+        )
+        use_fts5 = not self.db.url
+        if use_fts5:
+            prepared_fts = prepare_fts_rows(workspace_id, job_id, chunks)
+            prepared_terms = []
+        else:
+            prepared_terms = prepare_terms(workspace_id, job_id, chunks)
+            prepared_terms.sort(key=lambda row: (row[0], row[3]))
+            prepared_fts = []
+        chunk_rows = [
+            (chunk['id'], workspace_id, job_id, chunk['source_id'], chunk['content'],
+             json.dumps(chunk['metadata'], ensure_ascii=False), chunk.get('profile', ''),
+             json.dumps(chunk.get('embedding', [])))
+            for chunk in chunks
+        ]
+        # Sort-Merge Bulk Load：按主键顺序排序后批量写入，将随机 B-Tree 页分裂转化为顺序追加。
+        chunk_rows.sort(key=lambda row: row[0])
+        vector_rows = (
+            [(str(chunk['embedding']), chunk['id']) for chunk in chunks if chunk.get('embedding')]
+            if self.db.url else []
+        )
+        avg_length = sum(c['metadata']['length'] for c in chunks) / max(1, len(chunks))
         with self.generation_lock(workspace_id), self.db.connection(True) as connection:
-            row = connection.execute("SELECT payload FROM records WHERE kind='job' AND id=?", (job_id,)).fetchone()
-            job = json.loads(row[0])
-            if job['status'] != 'running':
-                raise CatalogError('JOB_CANCELLED', '任务已取消，未发布索引')
-            if 'embedding_settings_revision' in job:
-                from memory_center.platform.project_embedding import embedding_settings
-                if embedding_settings(self, workspace_id)['revision'] != job['embedding_settings_revision']:
-                    raise CatalogError('EMBEDDING_SETTINGS_CHANGED', '项目向量设置已改变，未发布索引，请重新提交任务')
-            from memory_center.platform.retrieval import index_terms
-            index_terms(connection, workspace_id, job_id, chunks)
-            for chunk in chunks:
-                connection.execute('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)' if not self.db.url else
-                                   '''INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding)
-                                   VALUES(?,?,?,?,?,?,?,?)''',
-                                   (chunk['id'], workspace_id, job_id, chunk['source_id'], chunk['content'],
-                                    json.dumps(chunk['metadata'], ensure_ascii=False), chunk.get('profile', ''),
-                                    json.dumps(chunk.get('embedding', []))))
-                if self.db.url and chunk.get('embedding'):
-                    connection.execute('UPDATE chunks SET vector_value=?::vector WHERE id=?',
-                                       (str(chunk['embedding']), chunk['id']))
-            if self.db.url:
-                from collections import Counter
-                profiles = Counter((c.get('profile'), len(c.get('embedding', []))) for c in chunks)
-                for (profile, dimension), _count in profiles.items():
-                    if profile and 0 < dimension <= 2000:
-                        name = 'mc_vec_' + profile + '_' + str(dimension)
-                        connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON chunks USING hnsw ((vector_value::vector({dimension})) vector_cosine_ops) WHERE profile='{profile}'")
-            index = {'id': workspace_id, 'workspace_id': workspace_id, 'generation': job_id,
-                     'workspace_file': workspace_file, 'config_version': config_version, 'revision': 1,
-                     'wiki_signature': job.get('wiki_signature', ''),
-                     'code_coverage': job.get('code_coverage', {}),
-                     'embedding_profile': job.get('embedding_profile', next((c.get('profile', '') for c in chunks if c.get('profile')), '')),
-                     'embedding_mode': job.get('embedding_mode', 'all' if any(c.get('profile') for c in chunks) else 'off'),
-                     'embedding_settings_revision': job.get('embedding_settings_revision', 0),
-                     'chunk_count': len(chunks), 'avg_length': sum(c['metadata']['length'] for c in chunks) / max(1, len(chunks)), 'updated_at': now()}
-            self._put(connection, 'index', index)
-            job.update(status='succeeded', progress=100, finished_at=now(), revision=job['revision'] + 1)
-            self._put(connection, 'job', job)
-            connection.execute('DELETE FROM chunks WHERE workspace_id=? AND generation!=?', (workspace_id, job_id))
+            previous_cache = None
+            if not self.db.url:
+                try:
+                    previous_cache = connection.execute('PRAGMA cache_size').fetchone()[0]
+                    connection.execute('PRAGMA cache_size=-262144')
+                except Exception:
+                    previous_cache = None
+            try:
+                row = connection.execute("SELECT payload FROM records WHERE kind='job' AND id=?", (job_id,)).fetchone()
+                job = json.loads(row[0])
+                if job['status'] != 'running':
+                    raise CatalogError('JOB_CANCELLED', '任务已取消，未发布索引')
+                if 'embedding_settings_revision' in job:
+                    from memory_center.platform.project_embedding import embedding_settings
+                    if embedding_settings(self, workspace_id)['revision'] != job['embedding_settings_revision']:
+                        raise CatalogError('EMBEDDING_SETTINGS_CHANGED', '项目向量设置已改变，未发布索引，请重新提交任务')
+                if use_fts5:
+                    write_prepared_fts(connection, workspace_id, prepared_fts)
+                else:
+                    write_prepared_terms(connection, workspace_id, prepared_terms)
+                insert_sql = ('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)' if not self.db.url else
+                              '''INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding)
+                                 VALUES(?,?,?,?,?,?,?,?)''')
+                for offset in range(0, len(chunk_rows), 5000):
+                    connection.executemany(insert_sql, chunk_rows[offset:offset + 5000])
+                if vector_rows:
+                    for offset in range(0, len(vector_rows), 5000):
+                        connection.executemany('UPDATE chunks SET vector_value=?::vector WHERE id=?',
+                                               vector_rows[offset:offset + 5000])
+                if self.db.url:
+                    from collections import Counter
+                    profiles = Counter((c.get('profile'), len(c.get('embedding', []))) for c in chunks)
+                    for (profile, dimension), _count in profiles.items():
+                        if profile and 0 < dimension <= 2000:
+                            name = 'mc_vec_' + profile + '_' + str(dimension)
+                            connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON chunks USING hnsw ((vector_value::vector({dimension})) vector_cosine_ops) WHERE profile='{profile}'")
+                index = {'id': workspace_id, 'workspace_id': workspace_id, 'generation': job_id,
+                         'workspace_file': workspace_file, 'config_version': config_version, 'revision': 1,
+                         'wiki_signature': job.get('wiki_signature', ''),
+                         'code_coverage': job.get('code_coverage', {}),
+                         'embedding_profile': job.get('embedding_profile', next((c.get('profile', '') for c in chunks if c.get('profile')), '')),
+                         'embedding_mode': job.get('embedding_mode', 'all' if any(c.get('profile') for c in chunks) else 'off'),
+                         'embedding_settings_revision': job.get('embedding_settings_revision', 0),
+                         'term_backend': 'fts5' if use_fts5 else 'chunk_terms',
+                         'chunk_count': len(chunks), 'avg_length': avg_length, 'updated_at': now()}
+                self._put(connection, 'index', index)
+                job.update(status='succeeded', progress=100, finished_at=now(), revision=job['revision'] + 1)
+                self._put(connection, 'job', job)
+                connection.execute('DELETE FROM chunks WHERE workspace_id=? AND generation!=?', (workspace_id, job_id))
+            finally:
+                if previous_cache is not None:
+                    try:
+                        connection.execute(f'PRAGMA cache_size={int(previous_cache)}')
+                    except Exception:
+                        pass

@@ -9,9 +9,11 @@ from memory_center.core.indexing.language_registry import get_language_spec_for_
 from memory_center.platform.code_graph import build_code_graph
 from memory_center.platform.jobs import Jobs
 from memory_center.platform.work_pool import (
+    DEFAULT_AUTO_MAX_FILE_WORKERS,
     MIN_PARALLEL_ITEMS,
     WorkPool,
     cpu_budget,
+    memory_worker_cap,
     share_budget,
 )
 
@@ -138,21 +140,70 @@ def test_build_code_graph_records_parse_progress_per_file(tmp_path):
 
 
 class _StubJobs:
-    def __init__(self, configured):
+    def __init__(self, configured, max_projects=4):
         self._configured = configured
+        self._max_projects = max_projects
 
     def settings(self):
-        return {'max_file_workers': self._configured, 'max_projects': 4}
+        return {'max_file_workers': self._configured, 'max_projects': self._max_projects}
 
 
-def test_file_workers_default_splits_cpu_budget_across_projects():
-    stub = _StubJobs(0)
-    assert Jobs.file_workers_for(stub, 1) == max(0, share_budget(cpu_budget(), min(4, cpu_budget())) - 1)
-    assert Jobs.file_workers_for(stub, 4) == max(0, share_budget(cpu_budget(), 4) - 1)
+def test_file_workers_default_splits_cpu_budget_across_active_projects(monkeypatch):
+    monkeypatch.setattr('memory_center.platform.jobs.memory_worker_cap', lambda **_kw: None)
+    stub = _StubJobs(0, max_projects=8)
+    # 14 核、max_projects=8 但只有 1 个活跃项目时，不再按 8 槽位静态均分成 0，而是动态分配。
+    monkeypatch.setattr('memory_center.platform.jobs.cpu_budget', lambda: 14)
+    assert Jobs.file_workers_for(stub, 1) == DEFAULT_AUTO_MAX_FILE_WORKERS
+    assert Jobs.file_workers_for(stub, 2) == 6
+    assert Jobs.file_workers_for(stub, 4) == 2
     # 并发项目数超过预算时，项目内退化为串行而不是超卖。
     assert Jobs.file_workers_for(stub, 64) == 0
 
 
-def test_file_workers_explicit_setting_is_per_project_width():
-    assert Jobs.file_workers_for(_StubJobs(6), 1) == min(6, max(0, share_budget(cpu_budget(), min(4, cpu_budget())) - 1))
-    assert Jobs.file_workers_for(_StubJobs(6), 4) == min(6, max(0, share_budget(cpu_budget(), 4) - 1))
+def test_file_workers_explicit_setting_is_per_project_width(monkeypatch):
+    monkeypatch.setattr('memory_center.platform.jobs.memory_worker_cap', lambda **_kw: None)
+    monkeypatch.setattr('memory_center.platform.jobs.cpu_budget', lambda: 14)
+    assert Jobs.file_workers_for(_StubJobs(6, max_projects=8), 1) == 6
+    assert Jobs.file_workers_for(_StubJobs(6, max_projects=8), 4) == 2
+
+
+def test_memory_worker_cap_guards_against_low_memory(monkeypatch):
+    gib = 1024 ** 3
+    assert memory_worker_cap(8 * gib) == 14
+    assert memory_worker_cap(2 * gib) == 2
+    assert memory_worker_cap(512 * 1024 ** 2) == 0
+    # 内存压力下 file_workers_for 自动下调，避免并行解析 OOM。
+    monkeypatch.setattr('memory_center.platform.jobs.cpu_budget', lambda: 14)
+    monkeypatch.setattr('memory_center.platform.jobs.memory_worker_cap', lambda **_kw: 2)
+    assert Jobs.file_workers_for(_StubJobs(0, max_projects=8), 1) == 2
+    monkeypatch.setattr('memory_center.platform.jobs.memory_worker_cap', lambda **_kw: 0)
+    assert Jobs.file_workers_for(_StubJobs(0, max_projects=8), 1) == 0
+
+
+def test_build_code_graph_java_inheritance_and_qualified_type_resolution(tmp_path):
+    """验证预索引后的 Java 继承方法与限定类型调用解析结果正确且无遗漏。"""
+    sources = {
+        'demo/Base.java': 'package demo;\npublic class Base { public void greet() {} }\n',
+        'demo/Helper.java': 'package demo;\npublic class Helper { public static void assist() {} }\n',
+        'demo/Child.java': (
+            'package demo;\n'
+            'import demo.Helper;\n'
+            'public class Child extends Base {\n'
+            '    public void run() {\n'
+            '        this.greet();\n'
+            '        Helper.assist();\n'
+            '    }\n'
+            '}\n'
+        ),
+    }
+    paths = write_tree(tmp_path, sources)
+    graph = build_code_graph(tmp_path, paths, None)
+    by_id = {s['id']: s for s in graph['symbols']}
+    resolutions = {
+        (by_id[e['source']]['qualified_name'], by_id[e['target']]['qualified_name'], e['resolution'])
+        for e in graph['edges']
+    }
+    assert any(src.endswith('Child.run') and tgt.endswith('Base.greet') and res == 'inherited_method'
+               for src, tgt, res in resolutions)
+    assert any(src.endswith('Child.run') and tgt.endswith('Helper.assist') and res == 'qualified_type'
+               for src, tgt, res in resolutions)

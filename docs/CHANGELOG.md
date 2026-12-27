@@ -1,5 +1,40 @@
 # Changelog / 更新日志
 
+## 6.0.0b21 — SQLite 原生 FTS5 检索与发布提速 / Native SQLite FTS5 search and publish speedup
+
+- SQLite 模式将 `chunk_terms`（大项目可达 2,500 万行手工 B-Tree、撑大 `platform.db` 至 4.7 GiB）迁移为原生 `chunk_fts`（FTS5，`unicode61 tokenchars '_'` + 预分词保留中文二元词），`index.term_backend` 标记为 `fts5`；发布时自动清理该工作区遗留的旧 `chunk_terms` 行。
+- PostgreSQL 路径与未重索引的旧 SQLite 索引保持原 `chunk_terms` 读取兼容；知识增量刷新同步支持 FTS5。
+- Migrate SQLite keyword indexing from the manual `chunk_terms` B-Tree table (up to 25M rows / 4.7 GiB on large projects) to native `chunk_fts` (FTS5 with pre-tokenized Latin/underscore + CJK bigrams), marking `index.term_backend = "fts5"` and automatically cleaning legacy `chunk_terms` rows for the workspace on publish.
+- Preserve the existing `chunk_terms` read path for PostgreSQL and legacy SQLite indexes until reindexed, and update incremental knowledge refreshes to support FTS5.
+
+## 6.0.0b20 — 关系解析加速与服务级增量签名 / Relation speedup and service-level incremental signatures
+
+- 通用代码图预建类/方法查找索引，消除 `inherited_methods()` 与 `qualified_type` 分支在大型 Java 仓库中的 O(N²) 线性扫描（实测 23,540 文件 `relations` 阶段达 340s）。
+- 源码清单新增 `service_configs`（服务级配置签名），单个服务配置变更或新增服务时不再使全部服务基线失效；兼容旧清单与移除服务时保守回退全量重建。
+- `reindex_workspace()` 投影完成后及时释放去重缓存与旧索引临时列表，降低构图阶段峰值内存；多语言结构文件扫描复用 `_build_scoped_service_paths()`。
+- 新增 `build_graph_store()` 构图子阶段心跳进度，并在任务记录中落盘 `service_metrics`（Java 去重率、解析缓存命中率、各子阶段耗时毫秒数）。
+- 服务模式索引跳过 4.x 遗留的 `java-ir-index.json`（大项目可达 750 MB）与空 `semantic-node-index.json` 同步物化；`publish()` 将分词和 JSON 序列化移出 SQLite 写锁并改为批量 `executemany` 写入，缩短发布持锁时间。
+- 对齐 `platform.db` 与 `core/storage/pragmas.py` 的 SQLite 调优参数（`synchronous=NORMAL`、64 MiB 缓存 / 发布期 256 MiB、`temp_store=MEMORY`、`mmap_size=256 MiB`），在 `publish()` 采用 Sort-Merge 按主键排序批量写入，并在 `GraphStore.rebuild()` 采用 Load-then-Index（先删 9 个二级索引 → 按主键排序批量写入 → 一次性重建索引）。
+- Pre-index class and method lookups in `code_graph.py` to eliminate O(N²) scans in `inherited_methods()` and `qualified_type` resolution on large Java repositories.
+- Add per-service `service_configs` signatures to `source-manifest.json` so adding or editing a single service no longer invalidates all services; legacy manifests and removed services still fall back conservatively to full rebuild.
+- Release intermediate deduplication caches and old index buffers before `build_graph_store()` to reduce peak RSS, and reuse `_build_scoped_service_paths()` for multilang scope walking.
+- Emit progress heartbeats during `build_graph_store()` and persist `service_metrics` (Java deduplication ratio, parse-cache hit rate, and per-stage timings) on job records.
+- Skip unused 4.x `java-ir-index.json` and sparse `semantic-node-index.json` materialization in 5.0/6.0 service indexing, and pre-compute tokenization/JSON outside the SQLite write lock with batched `executemany` inserts in `publish()`.
+- Align `platform.db` SQLite PRAGMAs (`synchronous=NORMAL`, 64 MiB cache / 256 MiB during publish, `temp_store=MEMORY`, `mmap_size=256 MiB`), sort-merge bulk inserts in `publish()`, and apply Load-then-Index (drop secondary indexes → sorted bulk `INSERT OR REPLACE` → rebuild indexes) in `GraphStore.rebuild()`.
+
+## 6.0.0b19 — 索引性能与资源调度优化 / Indexing performance and resource scheduling
+
+- 重叠父子服务中的同一物理 Java 文件改为单次解析、按服务归属投影，保留多服务索引记录与查询结果一致。
+- 预归类并复用范围路径筛选结果，消除服务数 × 文件数的重复路径解析与元数据读取。
+- Java 专用解析与通用代码图均优先在本进程命中已有解析缓存，仅将未命中文件派发给工作池。
+- 调度器改为按当前实际活跃/排队项目动态切分 CPU 预算，并增加基于容器/系统可用内存的并行 worker 压力保护。
+- 取消、失败或重启中断的索引任务自动回收未发布的临时代际目录，同时严格保护当前生效索引。
+- Deduplicate Java parsing across overlapping parent/child services by parsing each physical file once and projecting per-service records while preserving multi-service query parity.
+- Pre-index scoped path filters once across services to eliminate repeated `services × files` path resolution and stat calls.
+- Resolve warm parse-cache hits in-process before dispatching cache misses to the worker pool for both Java indexing and generic code-graph parsing.
+- Dynamically allocate file-level worker budgets by active/queued project demand instead of static `max_projects`, guarded by a container/system memory-pressure cap.
+- Automatically reclaim unpublished temporary generation directories on cancelled, failed, or interrupted jobs while strictly protecting the active generation.
+
 ## 6.0.0b18 — 项目索引与源码核对 / Project indexes and freshness
 
 - 新建倒排表使用复合主键直接存储，旧库继续原格式。解析器、文件归属或图结构变化时需更新 FACTS_VERSION。兼容的服务版本沿用 b17 的源码清单签名。

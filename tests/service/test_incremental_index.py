@@ -76,6 +76,41 @@ def test_manifest_scope_and_config_invalidation():
     assert plan_incremental(old, new, ['a','b'])['mode'] == 'full'
 
 
+def test_service_level_config_invalidation_only_rebuilds_changed_service():
+    from memory_center.platform.incremental_index import source_manifest
+
+    ws_v1 = {'services': [
+        {'service_id': 'a', 'path': 'a', 'type': 'java', 'exclude_paths': []},
+        {'service_id': 'b', 'path': 'b', 'type': 'java', 'exclude_paths': []},
+    ]}
+    ws_v2 = {'services': [
+        {'service_id': 'a', 'path': 'a', 'type': 'spring-boot-service', 'exclude_paths': []},
+        {'service_id': 'b', 'path': 'b', 'type': 'java', 'exclude_paths': []},
+    ]}
+    root = Path('/repo')
+    digests = {str(root / 'a' / 'X.java'): 'x', str(root / 'b' / 'Y.java'): 'y'}
+    owned = {'a': [str(root / 'a' / 'X.java')], 'b': [str(root / 'b' / 'Y.java')]}
+    m1 = source_manifest(root, ws_v1, digests, owned)
+    m2 = source_manifest(root, ws_v2, digests, owned)
+    plan = plan_incremental(m1, m2, ['a', 'b'])
+    assert plan['mode'] == 'incremental'
+    assert plan['changed_services'] == ['a']
+    assert plan['reused_services'] == ['b']
+
+    # Adding a new service only rebuilds the new service, reusing existing ones.
+    ws_v3 = {'services': [*ws_v1['services'], {'service_id': 'c', 'path': 'c', 'type': 'java', 'exclude_paths': []}]}
+    m3 = source_manifest(root, ws_v3, digests, owned)
+    plan_add = plan_incremental(m1, m3, ['a', 'b', 'c'])
+    assert plan_add['mode'] == 'incremental'
+    assert plan_add['changed_services'] == ['c']
+    assert plan_add['reused_services'] == ['a', 'b']
+
+    # Removing a service conservatively falls back to full rebuild.
+    ws_removed = {'services': [ws_v1['services'][0]]}
+    m_rem = source_manifest(root, ws_removed, digests, {'a': [str(root / 'a' / 'X.java')]})
+    assert plan_incremental(m1, m_rem, ['a'])['mode'] == 'full'
+
+
 def test_source_change_during_build_does_not_publish(service, monkeypatch):
     _, _, platform, spaces = service
     space = spaces[0];settings(platform, space['workspace_id'], 'off')

@@ -82,6 +82,8 @@ def _reindex_workspace_unlocked(
     progress: Callable[[str, int, str], None] | None = None,
     generation: str = "",
     resolve_all_relations: bool = False,
+    materialize_ir: bool = True,
+    materialize_semantic: bool = True,
 ) -> dict[str, Any]:
     """Rebuild deterministic indexes and the local evidence graph."""
     pipeline_started = time.perf_counter()
@@ -149,28 +151,49 @@ def _reindex_workspace_unlocked(
         config_profile = None
 
     _report_progress(progress, "scanning", 10, "正在扫描工作区文件")
-    for svc in config.services:
-        if project_filter and svc.name not in project_filter:
-            continue
+    selected_services = [
+        svc for svc in config.services
+        if not project_filter or svc.name in project_filter
+    ]
+    scoped_service_paths = (
+        _build_scoped_service_paths(config, selected_services, path_filters)
+        if path_filters
+        else None
+    )
+    file_meta_cache: dict[str, tuple[str, int, int]] = {}
+    for svc in selected_services:
         service_root = config.resolve_service_path(svc)
         if not service_root.exists():
             continue
-        for path in _walk_scoped_project(config, svc, service_root, path_filters):
+        service_paths = (
+            scoped_service_paths.get(svc.name, ())
+            if scoped_service_paths is not None
+            else walk_project(service_root)
+        )
+        for path in service_paths:
             rel = config.service_logical_file_path(svc, path)
+            path_key = str(path)
+            meta = file_meta_cache.get(path_key)
+            if meta is None:
+                stat = path.stat()
+                meta = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+                file_meta_cache[path_key] = meta
+            abs_path_str, mtime_ns, size = meta
             file_index.append(
                 {
                     "project": svc.name,
                     "service_name": svc.service_name or svc.name,
                     "path": rel,
-                    "abs_path": str(path.resolve()),
+                    "abs_path": abs_path_str,
                     "service_root": str(service_root),
                     "suffix": path.suffix,
-                    "source_mtime_ns": path.stat().st_mtime_ns,
-                    "source_size": path.stat().st_size,
+                    "source_mtime_ns": mtime_ns,
+                    "source_size": size,
                 }
             )
             if path.suffix in JAVA_EXTENSIONS:
-                java_tasks.append((svc.name, rel, path, cache, source_digests.get(str(path), "")))
+                digest = source_digests.get(path_key) or source_digests.get(abs_path_str, "")
+                java_tasks.append((svc.name, rel, path, abs_path_str, digest))
             elif path.name in CONFIG_NAMES:
                 config_index.append({"project": svc.name, "path": rel, **parse_yaml_config(path, profile=config_profile)})
                 ledger.record(rel, STATUS_PARSED)
@@ -178,25 +201,68 @@ def _reindex_workspace_unlocked(
                 ledger.record(rel, STATUS_SKIPPED, "unsupported_syntax")
     mark("scan_scope")
 
-    _report_progress(progress, "parsing", 30, f"正在解析 {len(java_tasks)} 个 Java 文件")
-    # 解析 Java 文件。三级优先：显式工作池 > 遗留线程池 > 串行。
+    # 同一物理 Java 文件可能被多个重叠服务（如父/子服务）同时收录。
+    # 按物理路径去重：每个唯一文件只解析一次，再按服务归属投影结果，
+    # 既保留多服务查询语义完全一致，又避免重复解析与重复缓存写入。
+    unique_java_owners: dict[str, list[tuple[str, str, Path, str]]] = {}
+    for svc_name, rel, path, abs_path_str, digest in java_tasks:
+        unique_java_owners.setdefault(abs_path_str, []).append((svc_name, rel, path, digest))
+
+    unique_results: dict[str, dict[str, Any]] = {}
+    miss_keys: list[str] = []
+    miss_tasks: list[tuple[Any, ...]] = []
+    for abs_path_str, owners in unique_java_owners.items():
+        first_svc, first_rel, first_path, first_digest = owners[0]
+        cached_result: dict[str, Any] | None = None
+        if cache is not None and first_digest:
+            # 优先复用已有解析缓存：任一归属服务命中即可跳过解析，
+            # 且直接在本进程完成命中解码，不把热缓存任务送进进程池。
+            for owner_svc, owner_rel, owner_path, owner_digest in owners:
+                digest_to_check = owner_digest or first_digest
+                cached_payload = cache.get(owner_svc, owner_rel, digest_to_check)
+                if cached_payload is not None:
+                    cached_result = _decode_java_result(cached_payload, owner_svc, owner_rel, owner_path)
+                    break
+        if cached_result is not None:
+            unique_results[abs_path_str] = cached_result
+        else:
+            # 若前面已用 first_digest 在本进程查过 cache 且未命中，则解析阶段不再重复查一次，
+            # 避免串行模式下 misses 计数翻倍；未提供 digest 时仍由解析函数计算后再查缓存。
+            check_cache = not (cache is not None and bool(first_digest))
+            miss_keys.append(abs_path_str)
+            miss_tasks.append((first_svc, first_rel, first_path, cache, first_digest, check_cache))
+
+    _report_progress(
+        progress,
+        "parsing",
+        30,
+        f"正在解析 {len(miss_tasks)}/{len(unique_java_owners)} 个唯一 Java 文件（覆盖 {len(java_tasks)} 条服务记录）",
+    )
+    # 解析未命中缓存的唯一 Java 文件。三级优先：显式工作池 > 遗留线程池 > 串行。
     # 工作池走进程，是真正能提速 tree-sitter 的方式（该绑定不释放 GIL，
     # 实测 8 线程比串行慢 24%，见 docs/benchmarks/V5_SERVICE_INDEX_STAGE_BASELINE.md）；
     # 线程池只为尚未接入服务排程的调用方保留。两条并行路径都按任务顺序收敛结果，
     # 使 symbol_index 顺序与串行一致——原地按完成顺序追加会让产物不可复现。
-    # 传入 cache 时逐文件按内容取用解析结果；命中与未命中的返回形状完全一致。
-    if pool is not None and pool.parallel and len(java_tasks) > 1:
-        parsed = pool.map(_parse_java_task, java_tasks)
-    elif parallel and len(java_tasks) > 10:
-        from concurrent.futures import ThreadPoolExecutor
+    total_java_records = len(java_tasks)
+    unique_java_files = len(unique_java_owners)
+    java_cache_hits = len(unique_results)
+    java_cache_misses = len(miss_tasks)
+    if miss_tasks:
+        if pool is not None and pool.parallel and len(miss_tasks) > 1:
+            miss_parsed = pool.map(_parse_java_task, miss_tasks)
+        elif parallel and len(miss_tasks) > 10:
+            from concurrent.futures import ThreadPoolExecutor
 
-        from .parallel import estimate_optimal_workers
-        with ThreadPoolExecutor(max_workers=estimate_optimal_workers(len(java_tasks))) as executor:
-            parsed = list(executor.map(_parse_java_task, java_tasks))
-    else:
-        parsed = [_parse_java_task(task) for task in java_tasks]
+            from .parallel import estimate_optimal_workers
+            with ThreadPoolExecutor(max_workers=estimate_optimal_workers(len(miss_tasks))) as executor:
+                miss_parsed = list(executor.map(_parse_java_task, miss_tasks))
+        else:
+            miss_parsed = [_parse_java_task(task) for task in miss_tasks]
+        for abs_path_str, result in zip(miss_keys, miss_parsed, strict=True):
+            unique_results[abs_path_str] = result
 
-    for (_svc_name, rel, _path, _cache, _digest), result in zip(java_tasks, parsed, strict=True):
+    for svc_name, rel, path, abs_path_str, _digest in java_tasks:
+        result = _project_java_result(unique_results[abs_path_str], svc_name, rel, path)
         if result["symbol"]:
             symbol_index.append(result["symbol"])
             ledger.record(rel, STATUS_PARSED)
@@ -206,6 +272,13 @@ def _reindex_workspace_unlocked(
         if result["pending_feign"]:
             pending_feigns.append(result["pending_feign"])
         mq_index.extend(result["mq"])
+    # 投影完成后立即释放去重缓存与临时列表，降低后续构图阶段的峰值内存占用。
+    unique_results.clear()
+    unique_java_owners.clear()
+    miss_keys.clear()
+    miss_tasks.clear()
+    java_tasks.clear()
+    file_meta_cache.clear()
 
     # Build constant map from completed symbol scan, then resolve feign target_service
     merge_paths = [] if resolve_all_relations and project_filter else path_filters
@@ -246,6 +319,13 @@ def _reindex_workspace_unlocked(
         merged_feign_index = feign_index
         merged_mq_index = mq_index
         merged_config_index = config_index
+    old_file_index.clear()
+    old_symbol_index.clear()
+    old_api_index.clear()
+    old_feign_index.clear()
+    old_mq_index.clear()
+    old_config_index.clear()
+    pending_feigns.clear()
 
     _report_progress(progress, "graph", 50, "正在构建契约、拓扑和知识图谱")
     topology = build_topology(config, merged_feign_index, merged_api_index, merged_mq_index, merged_config_index)
@@ -271,8 +351,13 @@ def _reindex_workspace_unlocked(
     coverage_aggregate = write_coverage(store, generation, ledger, mode="partial" if partial else "full")
     # 服务平台的增量刷新只重读变化服务，但跨文件关系必须在完整合并事实上重算，
     # 否则被删／改的目标会留下未变化调用方的旧边。
-    graph_counts = build_graph_store(config, store, project_filter=set() if resolve_all_relations else project_filter,
-                                     path_filters=[] if resolve_all_relations else path_filters)
+    graph_counts = build_graph_store(
+        config,
+        store,
+        project_filter=set() if resolve_all_relations else project_filter,
+        path_filters=[] if resolve_all_relations else path_filters,
+        progress=progress,
+    )
     mark("graph_update")
     # Phase D: project stored call edges through the explicit IR boundary
     # and publish unified resolution diagnostics for failure-category work.
@@ -286,25 +371,44 @@ def _reindex_workspace_unlocked(
     # ~13s and dominated graph_update). Only re-resolve the scoped symbols and
     # inherit unchanged files' candidates from the previous generation, like
     # the other merged indexes.
-    from memory_center.core.indexing.java_ir import build_java_ir_index
+    if materialize_ir:
+        from memory_center.core.indexing.java_ir import build_java_ir_index
 
-    if partial and not resolve_all_relations:
-        ir_payload = _merge_ir_partial(store, merged_symbol_index, project_filter, path_filters)
+        if partial and not resolve_all_relations:
+            ir_payload = _merge_ir_partial(store, merged_symbol_index, project_filter, path_filters)
+        else:
+            ir_payload = build_java_ir_index(merged_symbol_index)
+        store.write_json("java-ir-index.json", ir_payload)
     else:
-        ir_payload = build_java_ir_index(merged_symbol_index)
-    store.write_json("java-ir-index.json", ir_payload)
+        ir_payload = {"file_count": 0, "symbol_count": 0, "candidate_count": 0}
     mark("graph_update")
     changed_ids: set[str] = set()
-    _report_progress(progress, "semantic", 68, "正在构建语义索引")
-    if partial and not resolve_all_relations:
-        changed_ids = set(graph_counts.get("changed_node_ids", []))
-        semantic_counts = build_workspace_semantic_index_partial(store.workspace_file, changed_ids) if changed_ids else {
-            **semantic_index_stats(store.workspace_file),
-            "mode": "partial-noop",
-            "changed_node_count": 0,
-        }
+    if materialize_semantic:
+        _report_progress(progress, "semantic", 68, "正在构建语义索引")
+        if partial and not resolve_all_relations:
+            changed_ids = set(graph_counts.get("changed_node_ids", []))
+            semantic_counts = build_workspace_semantic_index_partial(store.workspace_file, changed_ids) if changed_ids else {
+                **semantic_index_stats(store.workspace_file),
+                "mode": "partial-noop",
+                "changed_node_count": 0,
+            }
+        else:
+            semantic_counts = build_workspace_semantic_index(store.workspace_file)
     else:
-        semantic_counts = build_workspace_semantic_index(store.workspace_file)
+        changed_ids = set(graph_counts.get("changed_node_ids", [])) if (partial and not resolve_all_relations) else set()
+        semantic_counts = {
+            "doc_count": 0,
+            "docs": [],
+            "backend": "disabled",
+            "requested_backend": "disabled",
+            "model": None,
+            "requested_model": None,
+            "requested_vector_scope": "selective",
+            "vector_candidate_count": 0,
+            "dense_doc_count": 0,
+            "vector_status": "disabled",
+            "vector_disabled_reason": "service_mode_uses_platform_embeddings",
+        }
     mark("semantic_update")
     _report_progress(progress, "retrieval", 82, "正在同步检索索引")
     retrieval_counts = _sync_retrieval_indexes(
@@ -313,7 +417,7 @@ def _reindex_workspace_unlocked(
         changed_node_ids=changed_ids if partial and not resolve_all_relations else None,
     )
     mark("retrieval_update")
-    parser_diagnostics = _parser_diagnostics(len(java_tasks))
+    parser_diagnostics = _parser_diagnostics(total_java_records)
     parser_precision = parser_precision_from_diagnostics(parser_diagnostics)
     graph_summary = {
         **graph_counts,
@@ -390,6 +494,15 @@ def _reindex_workspace_unlocked(
     mark("write_summary")
     timing_ms["pipeline_total"] = round((time.perf_counter() - pipeline_started) * 1000, 2)
     counts["timing_ms"] = timing_ms
+    counts["service_metrics"] = {
+        "total_java_records": total_java_records,
+        "unique_java_files": unique_java_files,
+        "java_cache_hits": java_cache_hits,
+        "java_cache_misses": java_cache_misses,
+        "java_cache_hit_rate": round(java_cache_hits / unique_java_files, 4) if unique_java_files else 0.0,
+        "dedup_ratio": round(1.0 - (unique_java_files / total_java_records), 4) if total_java_records else 0.0,
+        "timing_ms": dict(timing_ms),
+    }
     return counts
 
 
@@ -542,6 +655,8 @@ def reindex_workspace(
     lock_timeout: float = 0.0,
     progress: Callable[[str, int, str], None] | None = None,
     materialize_assertions: bool = True,
+    materialize_ir: bool = True,
+    materialize_semantic: bool = True,
     pool: Any = None,
     cache: Any = None,
     source_digests: dict[str, str] | None = None,
@@ -626,6 +741,10 @@ def reindex_workspace(
             }
             if resolve_all_relations:
                 reindex_kwargs['resolve_all_relations'] = True
+            if not materialize_ir:
+                reindex_kwargs['materialize_ir'] = False
+            if not materialize_semantic:
+                reindex_kwargs['materialize_semantic'] = False
             counts = _reindex_workspace_unlocked(config, staging_store, **reindex_kwargs)
             _report_progress(progress, "finalizing", 94, "正在发布索引代际")
             publication_started = time.perf_counter()
@@ -917,6 +1036,100 @@ def walk_project(root: Path) -> Iterable[Path]:
             yield path
 
 
+def _build_scoped_service_paths(
+    config: WorkspaceConfig,
+    services: Sequence[Any],
+    path_filters: Sequence[str],
+) -> dict[str, list[Path]]:
+    """一次性将 path_filters 归类到各个服务，消除服务数 × 文件数的重复路径解析。
+
+    保持与 ``_walk_scoped_project`` 完全一致的多服务归属语义：父服务与子服务目录
+    重叠时，两者都会收到各自范围内的文件，且去重与遍历顺序不变。
+    """
+    root_to_services: dict[Path, list[str]] = {}
+    prefix_to_services: dict[str, list[tuple[str, Path]]] = {}
+    candidates_by_service: dict[str, list[Path]] = {}
+    for svc in services:
+        service_root = config.resolve_service_path(svc)
+        if not service_root.exists():
+            continue
+        resolved_root = service_root.resolve()
+        root_to_services.setdefault(resolved_root, []).append(svc.name)
+        prefix = config.service_logical_prefix(svc).replace("\\", "/").strip("/")
+        prefix_to_services.setdefault(prefix, []).append((svc.name, resolved_root))
+        candidates_by_service[svc.name] = []
+
+    if not candidates_by_service:
+        return {}
+
+    # 预先按绝对路径 / 相对路径分类，每条过滤路径只 resolve / stat 一次。
+    abs_cache: dict[str, tuple[Path, bool, bool]] = {}
+    for raw_filter in path_filters:
+        raw_text = str(raw_filter or "").replace("\\", "/")
+        raw_path = Path(raw_filter).expanduser()
+        if raw_path.is_absolute():
+            entry = abs_cache.get(raw_filter)
+            if entry is None:
+                resolved = raw_path.resolve()
+                is_file = resolved.is_file()
+                is_dir = (not is_file) and resolved.is_dir()
+                entry = (resolved, is_file, is_dir)
+                abs_cache[raw_filter] = entry
+            resolved, is_file, is_dir = entry
+            if not is_file and not is_dir:
+                continue
+            # 沿祖先目录向上查表（O(目录深度) 内存查找，零额外系统调用），
+            # 命中所有覆盖该路径的服务（含父/子重叠服务）。
+            current = resolved
+            while True:
+                matched = root_to_services.get(current)
+                if matched:
+                    for svc_name in matched:
+                        candidates_by_service[svc_name].append(resolved)
+                parent = current.parent
+                if parent == current:
+                    break
+                current = parent
+        else:
+            normalized = raw_text.strip("/")
+            if not normalized:
+                continue
+            parts = normalized.split("/")
+            for depth in range(1, len(parts) + 1):
+                prefix_candidate = "/".join(parts[:depth])
+                matched_rel = prefix_to_services.get(prefix_candidate)
+                if not matched_rel:
+                    continue
+                tail = "/".join(parts[depth:])
+                for svc_name, resolved_root in matched_rel:
+                    candidate = resolved_root / tail if tail else resolved_root
+                    candidates_by_service[svc_name].append(candidate)
+
+    result: dict[str, list[Path]] = {}
+    dir_walk_cache: dict[Path, list[Path]] = {}
+    for svc_name, candidates in candidates_by_service.items():
+        seen: set[str] = set()
+        ordered: list[Path] = []
+        for candidate in candidates:
+            if candidate.is_file():
+                key = str(candidate)
+                if key not in seen:
+                    seen.add(key)
+                    ordered.append(candidate)
+            elif candidate.is_dir():
+                walked = dir_walk_cache.get(candidate)
+                if walked is None:
+                    walked = list(walk_project(candidate))
+                    dir_walk_cache[candidate] = walked
+                for path in walked:
+                    key = str(path)
+                    if key not in seen:
+                        seen.add(key)
+                        ordered.append(path)
+        result[svc_name] = ordered
+    return result
+
+
 def _walk_scoped_project(
     config: WorkspaceConfig,
     service: Any,
@@ -972,12 +1185,41 @@ def safe_read(path: Path, limit: int | None = None) -> str:
         return ""
 
 
-def _parse_java_task(task: tuple[str, str, Path, Any, str]) -> dict[str, Any]:
+def _parse_java_task(task: tuple[Any, ...]) -> dict[str, Any]:
     """单参数适配层，供 ``WorkPool.map`` 与 ``ThreadPoolExecutor.map`` 共用。
 
     工作池按引用 pickle 任务函数，故这里必须是模块级函数而非 lambda。
     """
     return _parse_java_file(*task)
+
+
+def _project_java_result(result: dict[str, Any], project: str, rel: str, path: Path) -> dict[str, Any]:
+    """把单次 Java 解析结果投影到指定服务身份 ``(project, rel)``。
+
+    同一物理文件被多个重叠服务收录时，仅解析一次，再按归属服务覆写
+    ``project``/``file`` 字段并重建 ``pending_feign``，保持多服务产物与逐服务
+    独立解析逐值一致。
+    """
+    symbol_payload = result.get("symbol")
+    if not symbol_payload:
+        return {"symbol": None, "apis": [], "pending_feign": None, "mq": []}
+    if symbol_payload.get("project") == project and symbol_payload.get("file") == rel:
+        return result
+    projected_symbol_payload = {**symbol_payload, "project": project, "file": rel}
+    projected_apis = [{**api, "project": project, "file": rel} for api in (result.get("apis") or [])]
+    projected_mq = [{**item, "project": project, "file": rel} for item in (result.get("mq") or [])]
+    has_feign = result.get("pending_feign") is not None
+    projected_feign = (
+        (project, rel, path, JavaSymbol(**projected_symbol_payload))
+        if has_feign
+        else None
+    )
+    return {
+        "symbol": projected_symbol_payload,
+        "apis": projected_apis,
+        "pending_feign": projected_feign,
+        "mq": projected_mq,
+    }
 
 
 def _decode_java_result(payload: dict[str, Any], project: str, rel: str, path: Path) -> dict[str, Any]:
@@ -997,7 +1239,14 @@ def _decode_java_result(payload: dict[str, Any], project: str, rel: str, path: P
             "mq": list(payload.get("mq") or [])}
 
 
-def _parse_java_file(project: str, rel: str, path: Path, cache: Any = None, digest: str = "") -> dict[str, Any]:
+def _parse_java_file(
+    project: str,
+    rel: str,
+    path: Path,
+    cache: Any = None,
+    digest: str = "",
+    check_cache: bool = True,
+) -> dict[str, Any]:
     """Parse a single Java file for deferred assembly into indexes.
 
     ``cache`` 为 :class:`memory_center.platform.parse_cache.ParseCache`。产物依赖
@@ -1013,7 +1262,7 @@ def _parse_java_file(project: str, rel: str, path: Path, cache: Any = None, dige
         if not digest:
             text = safe_read(path)
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if cache is not None:
+        if check_cache and cache is not None:
             cached = cache.get(project, rel, digest)
             if cached is not None:
                 return _decode_java_result(cached, project, rel, path)
@@ -1567,13 +1816,29 @@ def flatten_dict(data: dict[str, Any], prefix: str = "") -> dict[str, str]:
     return out
 
 
-def build_graph_store(config: WorkspaceConfig, store: WorkspaceStore, *, project_filter: set[str] | None = None, path_filters: Sequence[str] | None = None) -> dict[str, Any]:
+def build_graph_store(
+    config: WorkspaceConfig,
+    store: WorkspaceStore,
+    *,
+    project_filter: set[str] | None = None,
+    path_filters: Sequence[str] | None = None,
+    progress: Callable[[str, int, str], None] | None = None,
+) -> dict[str, Any]:
     with RuntimeStore(store.graph_db_path) as graph:
         nodes: list[GraphNode] = []
         edges: list[GraphEdge] = []
         partial = bool(project_filter or path_filters)
         pf = project_filter or set()
         pfs = list(path_filters or [])
+        last_heartbeat = time.monotonic()
+
+        def _beat(stage: str, percent: int, message: str, *, force: bool = False) -> None:
+            nonlocal last_heartbeat
+            now_mono = time.monotonic()
+            if not force and now_mono - last_heartbeat < 2.0:
+                return
+            last_heartbeat = now_mono
+            _report_progress(progress, stage, percent, message)
 
         ws_id = node_id("Workspace", config.workspace)
         nodes.append(GraphNode(ws_id, "Workspace", config.workspace))
@@ -1779,7 +2044,12 @@ def build_graph_store(config: WorkspaceConfig, store: WorkspaceStore, *, project
             edges.append(GraphEdge(edge_id("CONTAINS", node_id("Service", m["project"]), node_id_val), node_id("Service", m["project"]), node_id_val, "CONTAINS"))
 
         # Relationship facts extracted from Java bodies/fields.
-        for sym in symbols:
+        total_symbols_hint = len(symbols)
+        _beat("graph", 54, f"正在解析 {total_symbols_hint} 个符号的调用与依赖关系", force=True)
+        for sym_idx, sym in enumerate(symbols, 1):
+            if sym_idx % 1000 == 0:
+                pct = 54 + min(10, int(10 * sym_idx / max(1, total_symbols_hint)))
+                _beat("graph", pct, f"正在解析调用关系 {sym_idx}/{total_symbols_hint}")
             owner_classes = sym.get("classes", []) + sym.get("interfaces", [])
             owner_class = owner_classes[0] if owner_classes else Path(sym["file"]).stem
             owner_class_id = node_id("Class", sym["project"], owner_class)
@@ -1889,25 +2159,39 @@ def build_graph_store(config: WorkspaceConfig, store: WorkspaceStore, *, project
         # reindex still respects --project / --path scopes.
         from . import multilang_indexer
 
+        selected_ml_services = [
+            s for s in config.services
+            if not project_filter or s.name in project_filter
+        ]
+        ml_scoped_paths = (
+            _build_scoped_service_paths(config, selected_ml_services, path_filters)
+            if path_filters
+            else None
+        )
+
         def _multilang_filter(svc, path):
+            if ml_scoped_paths is not None:
+                return True
             if path_filters and not _path_matches_filters(config, svc, path, path_filters):
                 return False
             return True
 
         service_by_root = {
             str(config.resolve_service_path(service).resolve()): service
-            for service in config.services
-            if not project_filter or service.name in project_filter
+            for service in selected_ml_services
         }
 
         def _multilang_scope_walker(root: Path) -> Iterable[Path]:
             service = service_by_root.get(str(root.resolve()))
             if service is None:
                 return ()
-            return _walk_scoped_project(config, service, root, path_filters or [])
+            if ml_scoped_paths is not None:
+                return ml_scoped_paths.get(service.name, ())
+            return walk_project(root)
 
+        _beat("graph", 64, "正在扫描多语言结构文件", force=True)
         multilang_tasks = multilang_indexer.collect_multilang_files(
-            (s for s in config.services if not project_filter or s.name in project_filter),
+            selected_ml_services,
             config,
             _multilang_scope_walker,
             _multilang_filter,
@@ -1922,6 +2206,7 @@ def build_graph_store(config: WorkspaceConfig, store: WorkspaceStore, *, project
             nodes.extend(ml_nodes)
             edges.extend(ml_edges)
 
+        _beat("graph", 66, f"正在写入图谱（{len(nodes)} 节点 / {len(edges)} 边）", force=True)
         if partial:
             graph_counts = graph.partial_rebuild(nodes, edges, pf, pfs)
         else:

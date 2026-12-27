@@ -158,3 +158,30 @@ def test_skill_read_returns_body_and_rejects_bad_name(service):
     # 非法名称（路径穿越）在到达文件系统前被 _safe_name 拒绝。
     with pytest.raises(assistant_core.WikiError):
         governance.skill_lifecycle({'action': 'read', 'name': '../escape', 'published': True})
+
+
+def test_cleanup_unpublished_generation_reclaims_cancelled_and_preserves_active(service):
+    """取消/失败任务自动回收未发布临时代际，同时严格保护当前生效索引。"""
+    _client, _admin, platform, spaces = service
+    a = spaces[0]['workspace_id']
+    generations = platform.jobs.data_dir / 'workspaces' / a / 'generations'
+    active_dir = generations / 'gen-active'
+    active_dir.mkdir(parents=True)
+    (active_dir / 'workspace.yaml').write_text('active', encoding='utf-8')
+    platform.store.create('index', {'id': a, 'workspace_id': a, 'generation': 'gen-active',
+                                    'config_version': spaces[0]['config_version'], 'revision': 1})
+
+    cancelled_dir = generations / 'job-cancelled'
+    cancelled_dir.mkdir(parents=True)
+    (cancelled_dir / 'graph.db-wal').write_bytes(b'w' * 8192)
+
+    freed, removed = platform.jobs._cleanup_unpublished_generation(a, 'job-cancelled')
+    assert removed is True
+    assert freed == 8192
+    assert not cancelled_dir.exists()
+
+    # 生效代际绝不被误删。
+    freed_active, removed_active = platform.jobs._cleanup_unpublished_generation(a, 'gen-active')
+    assert removed_active is False
+    assert freed_active == 0
+    assert active_dir.exists()

@@ -446,3 +446,170 @@ def test_java_parse_hit_with_supplied_digest_does_not_read_source(tmp_path):
     warm = _parse_java_file('order-service', 'UserClient.java', path, cache, digest)
     assert warm == cold
     assert cache.snapshot()['hits'] == 1
+
+
+# ── 重叠服务单次解析、归属投影与热缓存跳过工作池 ────────────────────────────
+
+
+def test_overlapping_services_parse_java_once_and_preserve_multi_service_records(tmp_path, monkeypatch):
+    """父子服务目录重叠时，同一物理 Java 文件只解析一次，但两边服务索引记录完整保留。"""
+    from memory_center.core.foundation.models import ServiceConfig, WorkspaceConfig
+    from memory_center.core.indexing import reindex as reindex_module
+    from memory_center.core.storage.workspace import WorkspaceStore
+
+    root = tmp_path / 'repo'
+    child_java = root / 'parent-svc' / 'child-svc' / 'src' / 'OrderController.java'
+    child_java.parent.mkdir(parents=True)
+    source_text = """package demo.order;
+
+@RestController
+@RequestMapping("/orders")
+public class OrderController {
+    @GetMapping("/list")
+    public String list() { return "ok"; }
+}
+"""
+    child_java.write_text(source_text, encoding='utf-8')
+    digest = hashlib.sha256(source_text.encode('utf-8')).hexdigest()
+
+    services = [
+        ServiceConfig(name='parent-svc', path='parent-svc', type='spring-boot-service'),
+        ServiceConfig(name='child-svc', path='parent-svc/child-svc', type='spring-boot-service'),
+    ]
+    config = WorkspaceConfig(workspace='overlap-demo', root=str(root), services=services)
+    ws_file = tmp_path / 'workspace.yaml'
+    ws_file.write_text('workspace: overlap-demo\n', encoding='utf-8')
+    store = WorkspaceStore(ws_file)
+    cache = ParseCache(tmp_path / 'cache', JAVA_NAMESPACE)
+
+    parse_calls = []
+    original_parse = reindex_module._parse_java_file
+
+    def counting_parse(*args, **kwargs):
+        parse_calls.append((args[0], args[1]))
+        return original_parse(*args, **kwargs)
+
+    monkeypatch.setattr(reindex_module, '_parse_java_file', counting_parse)
+
+    # 1. 冷跑：两个服务都收录了同一个物理文件，但只解析一次。
+    reindex_module.reindex_workspace(
+        config,
+        store,
+        paths=[str(child_java)],
+        parallel=False,
+        cache=cache,
+        source_digests={str(child_java): digest},
+        materialize_assertions=False,
+    )
+    assert len(parse_calls) == 1
+
+    symbols = store.read_json_prefer_backend('java-symbol-index.json', [])
+    apis = store.read_json_prefer_backend('api-index.json', [])
+    assert sorted(row['project'] for row in symbols) == ['child-svc', 'parent-svc']
+    assert sorted(row['project'] for row in apis) == ['child-svc', 'parent-svc']
+    assert all(row['classes'] == ['OrderController'] for row in symbols)
+    assert all(row['path'] == '/orders/list' for row in apis)
+
+    # 2. 热跑：优先本进程命中缓存，既不重新解析也不向工作池提交任务。
+    parse_calls.clear()
+    with WorkPool(2, min_items=1) as pool:
+        reindex_module.reindex_workspace(
+            config,
+            store,
+            paths=[str(child_java)],
+            parallel=False,
+            pool=pool,
+            cache=cache,
+            source_digests={str(child_java): digest},
+            materialize_assertions=False,
+        )
+        assert pool.snapshot()['submitted'] == 0
+    assert parse_calls == []
+
+
+def test_build_code_graph_warm_cache_skips_pool_dispatch(tmp_path):
+    """通用代码图在热缓存 + 提供 digest 时优先本进程命中，不再向工作池派发。"""
+    paths = write_tree(tmp_path)
+    digests = {str(p): hashlib.sha256(p.read_text(encoding='utf-8').encode()).hexdigest() for p in paths}
+    cache = ParseCache(tmp_path / 'cache')
+    cold = build_code_graph(tmp_path, paths, None, None, cache, digests)
+    with WorkPool(2, min_items=1) as pool:
+        warm = build_code_graph(tmp_path, paths, None, pool, cache, digests)
+        assert pool.snapshot()['submitted'] == 0
+    assert warm == cold
+
+
+def test_scoped_service_paths_matches_walk_scoped_project(tmp_path):
+    """预归类路径筛选与逐服务 _walk_scoped_project 结果完全一致（含重叠父子服务）。"""
+    from memory_center.core.foundation.models import ServiceConfig, WorkspaceConfig
+    from memory_center.core.indexing.reindex import _build_scoped_service_paths, _walk_scoped_project
+
+    root = tmp_path / 'repo'
+    f1 = root / 'parent' / 'Top.java'
+    f2 = root / 'parent' / 'child' / 'Sub.java'
+    f1.parent.mkdir(parents=True)
+    f2.parent.mkdir(parents=True)
+    f1.write_text('class Top {}', encoding='utf-8')
+    f2.write_text('class Sub {}', encoding='utf-8')
+    missing = root / 'parent' / 'child' / 'Deleted.java'
+
+    services = [
+        ServiceConfig(name='parent', path='parent', type='spring-boot-service'),
+        ServiceConfig(name='child', path='parent/child', type='spring-boot-service'),
+    ]
+    config = WorkspaceConfig(workspace='scope-demo', root=str(root), services=services)
+    filters = [str(f1), str(f2), str(missing), 'parent/child/Sub.java']
+
+    fast = _build_scoped_service_paths(config, services, filters)
+    for svc in services:
+        expected = list(_walk_scoped_project(config, svc, config.resolve_service_path(svc), filters))
+        assert fast[svc.name] == expected
+
+
+def test_reindex_emits_service_metrics_and_graph_heartbeats(tmp_path):
+    """验证 reindex_workspace 返回 Java 去重/缓存命中指标，并上报构图子阶段进度。"""
+    from memory_center.core.foundation.models import ServiceConfig, WorkspaceConfig
+    from memory_center.core.indexing.reindex import reindex_workspace
+    from memory_center.core.storage.workspace import WorkspaceStore
+
+    root = tmp_path / 'repo'
+    java_file = root / 'parent' / 'child' / 'App.java'
+    java_file.parent.mkdir(parents=True)
+    text = 'package demo; public class App { public void ok() {} }\n'
+    java_file.write_text(text, encoding='utf-8')
+    digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+    services = [
+        ServiceConfig(name='parent', path='parent', type='spring-boot-service'),
+        ServiceConfig(name='child', path='parent/child', type='spring-boot-service'),
+    ]
+    config = WorkspaceConfig(workspace='metrics-demo', root=str(root), services=services)
+    ws_file = tmp_path / 'workspace.yaml'
+    ws_file.write_text('workspace: metrics-demo\n', encoding='utf-8')
+    store = WorkspaceStore(ws_file)
+    cache = ParseCache(tmp_path / 'cache', JAVA_NAMESPACE)
+
+    events = []
+    cold = reindex_workspace(
+        config, store, paths=[str(java_file)], parallel=False,
+        cache=cache, source_digests={str(java_file): digest},
+        materialize_assertions=False,
+        progress=lambda stage, pct, msg: events.append((stage, pct, msg)),
+    )
+    sm = cold['service_metrics']
+    assert sm['total_java_records'] == 2
+    assert sm['unique_java_files'] == 1
+    assert sm['java_cache_hits'] == 0
+    assert sm['java_cache_misses'] == 1
+    assert sm['dedup_ratio'] == 0.5
+    assert any(stage == 'graph' and '写入图谱' in msg for stage, _pct, msg in events)
+
+    warm = reindex_workspace(
+        config, store, paths=[str(java_file)], parallel=False,
+        cache=cache, source_digests={str(java_file): digest},
+        materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
+    )
+    assert warm['service_metrics']['java_cache_hits'] == 1
+    assert warm['service_metrics']['java_cache_hit_rate'] == 1.0
+    assert warm['semantic_backend'] == 'disabled'
+    assert store.read_json_prefer_backend('java-ir-index.json', None) is not None or warm['semantic_docs'] == 0

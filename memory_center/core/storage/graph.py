@@ -225,33 +225,51 @@ class _GraphOperations:
             )
             for edge in edges
         ]
+        # Load-then-Index + Sort-Merge Bulk Load：按主键排序、先删二级索引再批量写入，
+        # 最后一次性按外排序重建索引，避免 279 万条边在 6 棵 B-Tree 上逐行随机分裂。
+        node_rows.sort(key=lambda row: row[0])
+        edge_rows.sort(key=lambda row: row[0])
+        secondary_indexes = (
+            ("idx_nodes_type_name", "CREATE INDEX IF NOT EXISTS idx_nodes_type_name ON nodes(type, name)"),
+            ("idx_nodes_project", "CREATE INDEX IF NOT EXISTS idx_nodes_project ON nodes(project)"),
+            ("idx_nodes_file_path", "CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path)"),
+            ("idx_nodes_name", "CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name)"),
+            ("idx_edges_source", "CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id)"),
+            ("idx_edges_target", "CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)"),
+            ("idx_edges_type", "CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type)"),
+            ("idx_edges_source_type", "CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type)"),
+            ("idx_edges_target_type", "CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type)"),
+        )
         with fast_write_mode(conn):
-            conn.execute("DELETE FROM edges")
-            conn.execute("DELETE FROM nodes")
-            conn.execute("DELETE FROM file_generations")
-            if clear_search:
-                try:
-                    conn.execute("DELETE FROM node_search")
-                except sqlite3.OperationalError:
-                    pass
-            if node_rows:
-                conn.executemany(
-                    """INSERT INTO nodes(id, type, name, project, file_path, line, metadata_json)
-                       VALUES(?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(id) DO UPDATE SET
-                         type=excluded.type, name=excluded.name, project=excluded.project,
-                         file_path=excluded.file_path, line=excluded.line, metadata_json=excluded.metadata_json""",
-                    node_rows,
-                )
-            if edge_rows:
-                conn.executemany(
-                    """INSERT INTO edges(id, source_id, target_id, type, confidence, metadata_json)
-                       VALUES(?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(id) DO UPDATE SET
-                         source_id=excluded.source_id, target_id=excluded.target_id, type=excluded.type,
-                         confidence=excluded.confidence, metadata_json=excluded.metadata_json""",
-                    edge_rows,
-                )
+            for index_name, _ddl in secondary_indexes:
+                conn.execute(f"DROP INDEX IF EXISTS {index_name}")
+            try:
+                conn.execute("DELETE FROM edges")
+                conn.execute("DELETE FROM nodes")
+                conn.execute("DELETE FROM file_generations")
+                if clear_search:
+                    try:
+                        conn.execute("DELETE FROM node_search")
+                    except sqlite3.OperationalError:
+                        pass
+                batch_size = 50_000
+                if node_rows:
+                    node_sql = (
+                        """INSERT OR REPLACE INTO nodes(id, type, name, project, file_path, line, metadata_json)
+                           VALUES(?, ?, ?, ?, ?, ?, ?)"""
+                    )
+                    for offset in range(0, len(node_rows), batch_size):
+                        conn.executemany(node_sql, node_rows[offset:offset + batch_size])
+                if edge_rows:
+                    edge_sql = (
+                        """INSERT OR REPLACE INTO edges(id, source_id, target_id, type, confidence, metadata_json)
+                           VALUES(?, ?, ?, ?, ?, ?)"""
+                    )
+                    for offset in range(0, len(edge_rows), batch_size):
+                        conn.executemany(edge_sql, edge_rows[offset:offset + batch_size])
+            finally:
+                for _index_name, ddl in secondary_indexes:
+                    conn.execute(ddl)
             conn.commit()
 
     def upsert_node(self, node: GraphNode) -> None:

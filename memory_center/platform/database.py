@@ -103,6 +103,13 @@ class Database:
         else:
             raw = sqlite3.connect(self.path, timeout=10, isolation_level=None)
             raw.row_factory = sqlite3.Row
+            # 与 core/storage/pragmas.py 对齐：避免 4+ GiB 大库退化到 SQLite 默认 2 MiB 缓存
+            # 和 synchronous=FULL 导致随机 B-Tree 写入抖动与长时间 WAL 膨胀。
+            raw.execute('PRAGMA busy_timeout=10000')
+            raw.execute('PRAGMA synchronous=NORMAL')
+            raw.execute('PRAGMA cache_size=-65536')
+            raw.execute('PRAGMA temp_store=MEMORY')
+            raw.execute('PRAGMA mmap_size=268435456')
             try:
                 raw.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
                 yield raw

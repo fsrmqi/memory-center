@@ -1,6 +1,6 @@
 # Memory Center 6.0 后端精简与重构方案 / Backend simplification plan
 
-> **6.0.0b18 实施进度**　按最新决定移除团队交接，以下涉及交接收尾的设计已被[本机共享](MCP_GUIDE.md#handoff)取代。已实现待办回顾、统一搜索、统一知识入口、按标签和项目主题接续、可选个人模式。批量治理和 Skill 在 full 下保留，尚未独立迁出。
+> **6.0.0b21 实施进度**　按最新决定移除团队交接，以下涉及交接收尾的设计已被[本机共享](MCP_GUIDE.md#handoff)取代。已实现待办回顾、统一搜索、统一知识入口、按标签和项目主题接续、可选个人模式。批量治理和 Skill 在 full 下保留，尚未独立迁出。
 >
 > **Partial rollout.** Local sharing replaces team handoffs. Historical data stays in place.
 

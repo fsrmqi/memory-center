@@ -14,12 +14,28 @@ SCHEMA = 1
 FACTS_VERSION = '6.0.0b17'
 
 
+def _service_config_hash(root, service):
+    material = {'root': str(root), 'service': service, 'schema': SCHEMA, 'engine': FACTS_VERSION}
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+
+
 def source_manifest(root, workspace, digests, owned):
     owners = {str(p): key for key, paths in owned.items() for p in paths}
     entries = {Path(path).relative_to(root).as_posix(): {'hash': digest, 'service': owners.get(path, '')}
                for path, digest in digests.items()}
+    service_configs = {
+        svc['service_id']: _service_config_hash(root, svc)
+        for svc in workspace['services']
+    }
     config = {'root': str(root), 'services': workspace['services'], 'schema': SCHEMA, 'engine': FACTS_VERSION}
-    return {'schema': SCHEMA, 'config': hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(), 'files': entries}
+    return {
+        'schema': SCHEMA,
+        'engine': FACTS_VERSION,
+        'root': str(root),
+        'config': hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
+        'service_configs': service_configs,
+        'files': entries,
+    }
 
 
 def plan_incremental(previous, current, services):
@@ -29,13 +45,40 @@ def plan_incremental(previous, current, services):
     old, new = previous['files'], current['files']
     added, removed = set(new) - set(old), set(old) - set(new)
     changed = {p for p in set(old) & set(new) if old[p] != new[p]}
+    paths = sorted(added | removed | changed)
     if previous.get('config') != current['config']:
-        # Full rebuild scope and the actual number of source edits are independent.
+        prev_sc = previous.get('service_configs')
+        curr_sc = current.get('service_configs')
+        can_narrow = (
+            isinstance(prev_sc, dict)
+            and isinstance(curr_sc, dict)
+            and previous.get('engine') == current.get('engine')
+            and previous.get('root') == current.get('root')
+            and not (set(prev_sc) - set(curr_sc))
+        )
+        if can_narrow:
+            owners = {row['service'] for p in paths for row in (old.get(p), new.get(p)) if isinstance(row, dict)}
+            config_changed = {
+                sid for sid in curr_sc
+                if sid in services and prev_sc.get(sid) != curr_sc.get(sid)
+            }
+            affected = set(services) if '' in owners else (owners | config_changed)
+            affected = {sid for sid in affected if sid in services}
+            if affected or paths:
+                return {'mode': 'incremental', 'reason': '服务级配置与内容哈希比较',
+                        'changed_services': sorted(affected), 'reused_services': sorted(set(services) - affected),
+                        'added_files': len(added), 'modified_files': len(changed), 'deleted_files': len(removed),
+                        'changed_paths': paths}
+            return {'mode': 'unchanged', 'reason': '服务级配置与内容哈希比较',
+                    'changed_services': [], 'reused_services': sorted(services),
+                    'added_files': 0, 'modified_files': 0, 'deleted_files': 0,
+                    'changed_paths': []}
+        # Legacy manifest without per-service hashes, root/engine change, or service removal:
+        # fall back to full rebuild while reporting actual file deltas.
         return {'mode': 'full', 'reason': '配置或分析器版本变化',
                 'changed_services': list(services), 'reused_services': [],
                 'added_files': len(added), 'modified_files': len(changed), 'deleted_files': len(removed),
                 'changed_paths': list(new)}
-    paths = sorted(added | removed | changed)
     owners = {row['service'] for p in paths for row in (old.get(p), new.get(p)) if row}
     # 根级共享配置或资料不属于某个服务时保守重算所有服务。
     affected = set(services) if '' in owners else owners

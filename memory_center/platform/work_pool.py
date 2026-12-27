@@ -28,6 +28,59 @@ from typing import Any
 # 低于该规模时池的启动与消息往返成本超过收益（单文件解析约 4.6ms）。
 MIN_PARALLEL_ITEMS = 32
 DEFAULT_CHUNKSIZE = 16
+# 自动分配文件级 worker 的单项目上限：tree-sitter 多进程收益在 4~8 进程趋于平稳，
+# 继续扩大进程数会线性增加常驻内存占用。
+DEFAULT_AUTO_MAX_FILE_WORKERS = 8
+# 内存压力保护默认预留与单 worker 估算占用（保守值，防容器 OOM）。
+DEFAULT_MEMORY_RESERVE_BYTES = 1024 * 1024 * 1024
+DEFAULT_WORKER_MEMORY_BYTES = 512 * 1024 * 1024
+
+
+def available_memory_bytes() -> int | None:
+    """估算当前进程可用内存字节数（cgroup v2 剩余配额 ∩ /proc/meminfo MemAvailable）。
+
+    非 Linux 或无法读取时返回 ``None``，调用方仅按 CPU 预算决策。
+    """
+    candidates: list[int] = []
+    try:
+        raw_max = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if raw_max != "max":
+            max_bytes = int(raw_max)
+            current_bytes = int(Path("/sys/fs/cgroup/memory.current").read_text().strip())
+            candidates.append(max(0, max_bytes - current_bytes))
+    except (OSError, ValueError):
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    candidates.append(max(0, int(parts[1]) * 1024))
+                break
+    except (OSError, ValueError):
+        pass
+    return min(candidates) if candidates else None
+
+
+def memory_worker_cap(
+    available_bytes: int | None = None,
+    *,
+    limit_bytes: int = 0,
+    reserve_bytes: int = DEFAULT_MEMORY_RESERVE_BYTES,
+    per_worker_bytes: int = DEFAULT_WORKER_MEMORY_BYTES,
+) -> int | None:
+    """按可用内存与可选内存上限计算安全的文件解析 worker 上限。
+
+    可用内存不足预留线时返回 ``0``，让索引自动退回串行而非触发 OOM。
+    """
+    effective = available_memory_bytes() if available_bytes is None else available_bytes
+    if limit_bytes > 0:
+        effective = limit_bytes if effective is None else min(effective, limit_bytes)
+    if effective is None:
+        return None
+    if per_worker_bytes <= 0:
+        return None
+    return max(0, (effective - max(0, reserve_bytes)) // per_worker_bytes)
 
 
 def cpu_budget() -> int:
@@ -149,8 +202,13 @@ def _require_picklable_by_reference(fn: Callable[..., Any]) -> None:
 
 
 __all__: Sequence[str] = (
+    "DEFAULT_AUTO_MAX_FILE_WORKERS",
+    "DEFAULT_MEMORY_RESERVE_BYTES",
+    "DEFAULT_WORKER_MEMORY_BYTES",
     "MIN_PARALLEL_ITEMS",
     "WorkPool",
+    "available_memory_bytes",
     "cpu_budget",
+    "memory_worker_cap",
     "share_budget",
 )

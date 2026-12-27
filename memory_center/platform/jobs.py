@@ -39,7 +39,13 @@ from memory_center.platform.parse_cache import (
 )
 from memory_center.platform.store import PlatformStore, identity, now
 from memory_center.platform.wiki_sources import WikiSources
-from memory_center.platform.work_pool import WorkPool, cpu_budget, share_budget
+from memory_center.platform.work_pool import (
+    DEFAULT_AUTO_MAX_FILE_WORKERS,
+    WorkPool,
+    cpu_budget,
+    memory_worker_cap,
+    share_budget,
+)
 
 _SKIP = {'.git', '.memory-center', '.project-ai', '.claude', '.codex', '.idea', 'node_modules', 'target',
          'build', 'dist', '__pycache__', '.venv', 'venv', 'vendor'}
@@ -256,6 +262,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
     # 向量缓存同样放在工作区目录下、跨代际存活：热跑时块内容不变，命中的块直接复用
     # 上一代算出的向量，一次模型请求都不发。
     embedding_cache_root = data_dir / 'workspaces' / workspace['workspace_id'] / 'embedding-cache'
+    directory = None
     try:
         root = Path(workspace['root'])
         if root.resolve() != root or not root.is_dir():
@@ -321,10 +328,15 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 paths.extend(str(root / p) for p, row in previous_manifest['files'].items() if row['service'] in affected)
             def service_progress(stage, _percent, message):
                 report('services', 0, None, 'services', f'{stage} · {message} · 变化服务 {len(affected)}')
-            reindex_workspace(config, WorkspaceStore(workspace_file), projects=affected,
-                              paths=sorted(set(paths)) or [str(directory / 'empty-scope')], parallel=False,
-                              pool=pool, cache=java_cache, source_digests=source_digests,
-                              materialize_assertions=False, progress=service_progress, resolve_all_relations=True)
+            reindex_counts = reindex_workspace(
+                config, WorkspaceStore(workspace_file), projects=affected,
+                paths=sorted(set(paths)) or [str(directory / 'empty-scope')], parallel=False,
+                pool=pool, cache=java_cache, source_digests=source_digests,
+                materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
+                progress=service_progress, resolve_all_relations=True,
+            )
+            if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
+                store.update('job', job_id, {'service_metrics': reindex_counts['service_metrics']})
         report('services', len(services), len(services), 'services', '服务事实已就绪，跨文件关系已核对')
         (directory / 'source-manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
         report('knowledge', 0, None, 'items')
@@ -403,6 +415,19 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         # 不打印底层连接串、文档或模型响应。
     finally:
         pool.close()
+        if directory is not None:
+            try:
+                final_job = store.get('job', job_id)
+                if final_job.get('status') in {'cancelled', 'failed', 'interrupted'}:
+                    with store.generation_lock(workspace['workspace_id']):
+                        try:
+                            active = store.get('index', workspace['workspace_id'])['generation']
+                        except CatalogError:
+                            active = None
+                        if active != job_id:
+                            Jobs.drop_generation(directory.parent, job_id)
+            except Exception:
+                pass
 
 
 class Jobs:
@@ -430,15 +455,20 @@ class Jobs:
     def file_workers_for(self, concurrent_jobs):
         """本项目可用的文件级 worker 数；0 表示项目内串行。
 
-        ``max_file_workers`` 为 0（默认）时按 CPU 预算在**配置的项目并发槽位**之间预留切分：
-        项目进程本身也占一个槽位，故 ``worker = 份额 - 1``。这一个函数就是
-        「项目并发与文件并发共用资源预算」的落点——任何一侧都不能单独把机器开满。
-        显式配置正数时也是上限，受全局预算与已分配 worker 数约束。
+        按**实际并发项目数**（而非静态最大并发槽位）动态切分全局 CPU 预算：
+        项目进程本身占 1 核，故 ``fair = share_budget(budget, active) - 1``。
+        ``max_file_workers`` 为 0（默认）时受 ``DEFAULT_AUTO_MAX_FILE_WORKERS`` 与
+        内存压力上限共同约束；显式配置正数时作为单项目上限，同样不突破 CPU 与内存预算。
         """
         configured = int(self.settings().get('max_file_workers') or 0)
-        slots = min(self.settings()['max_projects'], cpu_budget())
-        fair = max(0, share_budget(cpu_budget(), max(slots, concurrent_jobs)) - 1)
-        return min(configured, fair) if configured > 0 else fair
+        active = max(1, int(concurrent_jobs))
+        fair = max(0, share_budget(cpu_budget(), active) - 1)
+        limit = min(configured, fair) if configured > 0 else min(DEFAULT_AUTO_MAX_FILE_WORKERS, fair)
+        limits = getattr(self, 'limits', None)
+        mem_cap = memory_worker_cap(limit_bytes=getattr(limits, 'memory_limit_bytes', 0))
+        if mem_cap is not None:
+            limit = min(limit, mem_cap)
+        return max(0, limit)
 
     def configure(self, value):
         with self.lifecycle_lock:
@@ -553,6 +583,27 @@ class Jobs:
         shutil.rmtree(target)
         return freed, True
 
+    def _cleanup_unpublished_generation(self, workspace_id, job_id):
+        """自动回收取消、失败或中断任务的未发布临时代际；绝不触碰当前生效代际。"""
+        try:
+            with self.store.generation_lock(workspace_id):
+                try:
+                    active = self.store.get('index', workspace_id)['generation']
+                except CatalogError:
+                    active = None
+                if active == job_id:
+                    return 0, False
+                generations = self.data_dir / 'workspaces' / workspace_id / 'generations'
+                freed, removed = self.drop_generation(generations, job_id)
+                if removed:
+                    try:
+                        self.store.audit('system', 'job.cleanup_generation', workspace_id, job_id)
+                    except Exception:
+                        pass
+                return freed, removed
+        except Exception:
+            return 0, False
+
     def remove(self, job_id):
         """等待取消进程退出后，保护当前代际并删除终态任务。"""
         with self.lifecycle_lock:
@@ -627,6 +678,7 @@ class Jobs:
         for job in self.pending():
             if job['status'] == 'running':
                 self.store.update('job', job['id'], {'status': 'interrupted', 'finished_at': now()})
+                self._cleanup_unpublished_generation(job['workspace_id'], job['id'])
         self.task = asyncio.create_task(self.loop())
         self.wiki_task = asyncio.create_task(self.wiki_loop())
         self.source_sync.task = asyncio.create_task(self.source_sync.loop())
@@ -685,32 +737,41 @@ class Jobs:
                             'finished_at': now()})
                     if not process.is_alive():
                         process.join(timeout=.1)
-                        if self.store.get('job', job_id)['status'] == 'running':
-                            self.store.update('job', job_id, {'status': 'failed', **failure_receipt(CatalogError('WORKER_EXITED', '索引进程提前退出，请检查资源后手动重试'), phase=job.get('phase', ''), subject=job_id), 'finished_at': now()})
+                        latest = self.store.get('job', job_id)
+                        if latest['status'] == 'running':
+                            latest = self.store.update('job', job_id, {'status': 'failed', **failure_receipt(CatalogError('WORKER_EXITED', '索引进程提前退出，请检查资源后手动重试'), phase=job.get('phase', ''), subject=job_id), 'finished_at': now()})
                         self.processes.pop(job_id)
                         self.started.pop(job_id)
                         self.allocations.pop(job_id, None)
                         process.close()
-                for job in self.pending():
-                    if len(self.processes) >= min(self.settings()['max_projects'], cpu_budget()):
+                        if latest['status'] in {'cancelled', 'failed', 'interrupted'}:
+                            self._cleanup_unpublished_generation(latest['workspace_id'], job_id)
+                pending = self.pending()
+                slots = min(self.settings()['max_projects'], cpu_budget())
+                queued_jobs = [item for item in pending if item['status'] == 'queued']
+                queued_remaining = len(queued_jobs)
+                for job in queued_jobs:
+                    if len(self.processes) >= slots:
                         break
-                    if job['status'] != 'queued':
-                        continue
                     try:
                         workspace = self.catalog.get(job['workspace_id'])
                         if workspace['status'] != 'active' or workspace['config_version'] != job['config_version']:
                             raise CatalogError('WORKSPACE_CHANGED', '项目配置已改变')
                         self.store.update('job', job['id'], {'status': 'running', 'started_at': now()})
-                        # 准入时预留后续项目容量，并扣除仍运行的文件 worker。
+                        # 按当前实际在跑 + 待启动项目数动态切分 CPU，并扣除已分配的文件 worker，
+                        # 既避免空闲核浪费，也不突破全局 CPU 预算。
+                        demand = min(slots, max(1, len(self.processes) + queued_remaining))
                         available = max(0, cpu_budget() - len(self.processes) - 1 - sum(self.allocations.values()))
-                        workers = min(self.file_workers_for(len(self.processes) + 1), available)
+                        workers = min(self.file_workers_for(demand), available)
                         workers = workers if workers > 1 else 0
                         process = context.Process(target=run_index, args=(
                             self.data_dir, self.database_url, workspace, job['id'], self.limits, workers))
                         process.start()
                         self.processes[job['id']], self.started[job['id']] = process, time.monotonic()
                         self.allocations[job['id']] = workers
+                        queued_remaining -= 1
                     except Exception as exc:
+                        queued_remaining -= 1
                         self.store.update('job', job['id'], {'status': 'failed', **failure_receipt(exc, phase='scheduling', subject=job['id']), 'finished_at': now()})
             await asyncio.sleep(.3)
 
@@ -733,8 +794,10 @@ class Jobs:
                 await asyncio.to_thread(process.join, 1)
             process.close()
             try:
-                if self.store.get('job', job_id)['status'] == 'running':
+                job = self.store.get('job', job_id)
+                if job['status'] == 'running':
                     self.store.update('job', job_id, {'status': 'interrupted', 'finished_at': now()})
+                    self._cleanup_unpublished_generation(job['workspace_id'], job_id)
             except Exception:
                 # 下次启动会把残留 running 状态恢复为 interrupted。
                 pass

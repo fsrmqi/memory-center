@@ -144,6 +144,14 @@ class KnowledgeTasks:
                     signature != self.platform.wiki_sources.signature(workspace_id)):
                     raise CatalogError('REVISION_CONFLICT', '来源或源码索引已变化，未发布知识刷新')
                 field = "metadata::jsonb->>'kind'" if self.store.db.url else "json_extract(metadata,'$.kind')"
+                use_fts5 = not self.store.db.url and current.get('term_backend') == 'fts5'
+                if use_fts5:
+                    from memory_center.platform.retrieval import has_chunk_fts
+                    if has_chunk_fts(connection):
+                        connection.execute(
+                            f"DELETE FROM chunk_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')",
+                            (workspace_id,),
+                        )
                 connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
                 connection.execute(f"DELETE FROM chunks WHERE workspace_id=? AND {field}!='code'", (workspace_id,))
                 for c in chunks:
@@ -152,8 +160,15 @@ class KnowledgeTasks:
                          json.dumps(c['metadata'], ensure_ascii=False), c['profile'], json.dumps(c['embedding'])))
                     if self.store.db.url and c['embedding']:
                         connection.execute('UPDATE chunks SET vector_value=?::vector WHERE id=?', (str(c['embedding']), c['id']))
-                    connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
-                        [(c['id'], workspace_id, current['generation'], term, n) for term, n in Counter(tokens(c['content'])).items()])
+                    toks = tokens(c['content'])
+                    if use_fts5:
+                        connection.execute(
+                            'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
+                            (c['id'], workspace_id, current['generation'], ' '.join(toks)),
+                        )
+                    else:
+                        connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
+                            [(c['id'], workspace_id, current['generation'], term, n) for term, n in Counter(toks).items()])
                 rows = connection.execute('SELECT metadata FROM chunks WHERE workspace_id=? AND generation=?', (workspace_id, current['generation'])).fetchall()
                 current.update(wiki_signature=signature, chunk_count=len(rows),
                     embedding_mode=embedding_mode, embedding_profile=profile,
