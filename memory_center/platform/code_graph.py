@@ -359,16 +359,42 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
     return {'schema': 1, 'symbols': symbols, 'edges': edges, 'unresolved': unresolved, 'coverage': coverage}
 
 
+_LIKELY_EXTERNAL_CALLEES = frozenset({
+    # JDK collections / strings / streams / objects / exceptions
+    'get', 'put', 'add', 'addAll', 'remove', 'contains', 'containsKey', 'containsValue',
+    'size', 'isEmpty', 'clear', 'equals', 'hashCode', 'toString', 'clone',
+    'length', 'substring', 'trim', 'strip', 'split', 'replace', 'replaceAll',
+    'startsWith', 'endsWith', 'toLowerCase', 'toUpperCase', 'format', 'valueOf',
+    'stream', 'filter', 'map', 'flatMap', 'collect', 'forEach', 'findFirst', 'orElse',
+    'orElseThrow', 'isPresent', 'of', 'ofNullable', 'empty', 'asList', 'sort',
+    'printStackTrace', 'getMessage', 'getCause', 'append', 'close', 'read', 'write',
+    # Logging / common Java utility libraries (SLF4J, Commons, Hutool, FastJSON/Jackson)
+    'info', 'debug', 'warn', 'error', 'trace', 'isNotEmpty', 'isBlank', 'isNotBlank',
+    'isNull', 'nonNull', 'requireNonNull', 'copyProperties', 'toJSONString', 'parseObject',
+    'parseArray', 'now', 'parse', 'today', 'toInt', 'toStr', 'formatDate', 'parseDate',
+    # Test frameworks (JUnit / Mockito)
+    'assertEquals', 'assertNotNull', 'assertNull', 'assertTrue', 'assertFalse',
+    'assertThrows', 'when', 'thenReturn', 'thenThrow', 'verify', 'any', 'eq', 'mock',
+})
+
+
 def coverage_summary(graph):
     from collections import Counter
 
     statuses = Counter(value['status'] for value in graph['coverage'].values())
     languages = Counter(value['language'] for value in graph['coverage'].values())
     incomplete = sum(count for status, count in statuses.items() if status != 'parsed')
+    unresolved_items = graph['unresolved']
+    external_est = sum(
+        1 for item in unresolved_items
+        if item.get('reason') == 'unresolved' and item.get('callee', '') in _LIKELY_EXTERNAL_CALLEES
+    )
     return {'languages': dict(languages), 'statuses': dict(statuses), 'files': len(graph['coverage']),
             'complete': incomplete == 0, 'incomplete_files': incomplete,
             'symbol_count': len(graph['symbols']), 'resolved_calls': len(graph['edges']),
-            'unresolved_calls': len(graph['unresolved'])}
+            'unresolved_calls': len(unresolved_items),
+            'estimated_external_calls': external_est,
+            'estimated_internal_unresolved': max(0, len(unresolved_items) - external_est)}
 
 
 def claim_boundary(graph, scope_unresolved=(), *, require_no_unresolved=False):

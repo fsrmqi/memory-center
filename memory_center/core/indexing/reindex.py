@@ -1055,12 +1055,19 @@ def _merge_index_rows(
     return kept + refreshed
 
 
+_GENERATED_ARTIFACT_SUFFIXES = (
+    ".min.js", ".min.mjs", ".min.cjs", ".min.css", ".bundle.js", ".js.map", ".css.map",
+)
+
+
 def walk_project(root: Path) -> Iterable[Path]:
     import os
     for dirpath, dirnames, filenames in os.walk(root):
-        # Prune ignored directories so os.walk doesn't descend into them
-        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        # Prune ignored directories and dist-* build outputs so os.walk doesn't descend into them
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS and not d.startswith("dist-")]
         for filename in filenames:
+            if filename.lower().endswith(_GENERATED_ARTIFACT_SUFFIXES):
+                continue
             path = Path(dirpath) / filename
             yield path
 

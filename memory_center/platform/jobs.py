@@ -140,12 +140,26 @@ def _apply_memory_limit(limit_bytes: int) -> None:
         pass
 
 
+_GENERATED_ARTIFACT_SUFFIXES = (
+    '.min.js', '.min.mjs', '.min.cjs', '.min.css', '.bundle.js', '.js.map', '.css.map',
+)
+
+
+def is_ignored_dir_name(name: str) -> bool:
+    return name in _SKIP or name.startswith('.') or name.startswith('dist-')
+
+
+def is_generated_artifact_name(name: str) -> bool:
+    lower = name.lower()
+    return lower.endswith(_GENERATED_ARTIFACT_SUFFIXES)
+
+
 def source_files(root):
     for parent, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in _SKIP and not d.startswith('.') and not (Path(parent) / d).is_symlink())
+        dirs[:] = sorted(d for d in dirs if not is_ignored_dir_name(d) and not (Path(parent) / d).is_symlink())
         for name in sorted(files):
             path = Path(parent) / name
-            if name.startswith('.') or path.suffix.lower() not in _EXTENSIONS or path.is_symlink():
+            if name.startswith('.') or is_generated_artifact_name(name) or path.suffix.lower() not in _EXTENSIONS or path.is_symlink():
                 continue
             resolved = path.resolve()
             if not resolved.is_relative_to(root):

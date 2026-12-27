@@ -780,3 +780,40 @@ def test_code_graph_sqlite_tolerates_duplicate_symbol_ids(tmp_path):
     assert res['state'] == 'FOUND'
     assert len(res['symbols']) == 1
     assert res['symbols'][0]['end_line'] == 2
+
+
+def test_generated_artifacts_excluded_and_external_calls_classified(tmp_path):
+    """验证 dist-* 与压缩 JS/CSS 被排除，正常源码保留，且 coverage_summary 区分外部库调用估算。"""
+    from memory_center.core.indexing.reindex import walk_project
+    from memory_center.platform.code_graph import coverage_summary
+    from memory_center.platform.jobs import source_files
+
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'dist-stage' / 'assets').mkdir(parents=True)
+    keep_java = tmp_path / 'src' / 'OrderService.java'
+    keep_js = tmp_path / 'src' / 'app.js'
+    skip_min = tmp_path / 'src' / 'echarts.min.js'
+    skip_dist = tmp_path / 'dist-stage' / 'assets' / 'vendor.js'
+    skip_bundle = tmp_path / 'src' / 'main.bundle.js'
+    for p in (keep_java, keep_js, skip_min, skip_dist, skip_bundle):
+        p.write_text('// sample\n', encoding='utf-8')
+
+    found_platform = {p.relative_to(tmp_path).as_posix() for p in source_files(tmp_path)}
+    assert found_platform == {'src/OrderService.java', 'src/app.js'}
+    found_core = {p.relative_to(tmp_path).as_posix() for p in walk_project(tmp_path)}
+    assert found_core == {'src/OrderService.java', 'src/app.js'}
+
+    cov = coverage_summary({
+        'symbols': [],
+        'edges': [],
+        'coverage': {'src/OrderService.java': {'status': 'parsed', 'language': 'java'}},
+        'unresolved': [
+            {'reason': 'unresolved', 'callee': 'isNotEmpty'},
+            {'reason': 'unresolved', 'callee': 'info'},
+            {'reason': 'unresolved', 'callee': 'myInternalHelper'},
+            {'reason': 'ambiguous', 'callee': 'get'},
+        ],
+    })
+    assert cov['unresolved_calls'] == 4
+    assert cov['estimated_external_calls'] == 2
+    assert cov['estimated_internal_unresolved'] == 2

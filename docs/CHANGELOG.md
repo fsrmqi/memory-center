@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 6.0.0b29 — 排除构建产物噪声与未解析调用外部分类（B）/ Exclude minified build artifacts and classify external calls
+
+- **排除 `dist-*` 目录与压缩构建产物**（`platform/jobs.py`、`core/indexing/reindex.py`）：统一忽略 `dist-*`（如 `dist-stage`、`dist-prod`）以及 `*.min.js` / `*.min.mjs` / `*.min.cjs` / `*.min.css` / `*.bundle.js` / `*.js.map` / `*.css.map`，清除 `ws_29d0` 中 **61.3%（33,308 个）** 与 `ws_bd8c` 中 **8.6%（12,538 个）** 第三方压缩 JS 符号噪声，同步提升检索相关性与消除大量同行重复 `symbol id`。
+- **未解析调用增加外部库估算分类**（`platform/code_graph.py`）：`coverage_summary()` 增量返回 `estimated_external_calls` 与 `estimated_internal_unresolved`（严格保持 `unresolved_calls` 与 `negative_claim_allowed` 保守边界不变）。
+- **核验确认 `/projects/ucap` Java 覆盖率为 100.0%**：排除 `target/`/`build/`/`dist/`/`node_modules/` 后磁盘 `.java` 文件数与已索引数完全一致（**18,141 / 18,141**，漏扫为 **0**）；所谓 `same_name_class_not_visible` 与 `receiver_type_not_indexed` 头部均来自 JDK/Spring/Hutool/ES/Mongo/Kafka 等外部依赖。
+
 ## 6.0.0b28 — 反向依赖精准真增量（A）/ Reverse-dependency narrow incremental indexing
 
 - **反向依赖影响面计算与局部图重建**（`platform/incremental_index.py`、`core/indexing/reindex.py`、`platform/jobs.py`）：新增 `compute_narrow_graph_paths()`，小范围源码变更（≤ 100 文件且不含配置/构建文件）仅基于 `graph.db` 的 `idx_edges_target_type` 求出「变更文件 ∪ 反向调用方」并启用 `graph_path_only=True` 局部图重建，不再触发 133 服务 / 279 万边的全图重算；配置变化、构建文件改动或影响面超过 500 文件时自动安全回退全量关系重算。
