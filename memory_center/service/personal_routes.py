@@ -1,6 +1,7 @@
 """个人空间的 MCP 和管理 API 共用动作合同。"""
 from typing import Any, Literal
 
+import anyio
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -21,12 +22,17 @@ class Input(BaseModel):
 
 
 class SearchInput(Input):
+    per_source: int = Field(default=0, ge=0, le=8)
     query: str = Field(min_length=1, max_length=200)
     sources: list[Literal['record', 'todo', 'review', 'personal_knowledge', 'project', 'wiki']] = Field(
         default_factory=list, max_length=6)
     workspace_id: str = Field(default='', max_length=100)
     limit: int = Field(default=10, ge=1, le=50)
     cursor: str = Field(default='', max_length=4096)
+
+
+class DesktopSearchInput(SearchInput):
+    full_text: bool = False
 
 
 class RecordInput(Input):
@@ -241,15 +247,24 @@ def todos(service, actor, value):
 
 
 def register_personal(mcp):
-    @mcp.tool()
-    def assistant_search(request: SearchInput) -> dict[str, Any]:
-        """查记录、待办、回顾和可复用知识。项目和全局 Wiki 须显式指定且获授权。"""
-        return search(mcp.platform, mcp.actor(), request)
+    # Preserve the original single-scan CPU budget, leaving the event loop and writes free.
+    scans = anyio.CapacityLimiter(1)
 
     @mcp.tool()
-    def assistant_record(request: RecordInput) -> dict[str, Any]:
+    async def assistant_search(request: SearchInput) -> dict[str, Any]:
+        """查记录、待办、回顾和可复用知识。项目和全局 Wiki 须显式指定且获授权。"""
+        actor = mcp.actor()
+        async with scans:
+            return await anyio.to_thread.run_sync(search, mcp.platform, actor, request)
+
+    @mcp.tool()
+    async def assistant_record(request: RecordInput) -> dict[str, Any]:
         """保存、查询或修订个人记录。接续工作用 context 和 tag 读取最近记录、关联待办及可复用知识。"""
-        return records(mcp.platform, mcp.actor(), request)
+        actor = mcp.actor()
+        if request.action in ('search', 'context'):
+            async with scans:
+                return await anyio.to_thread.run_sync(records, mcp.platform, actor, request)
+        return await anyio.to_thread.run_sync(records, mcp.platform, actor, request)
 
     @mcp.tool()
     def assistant_review(request: ReviewInput) -> dict[str, Any]:
@@ -273,9 +288,9 @@ def personal_router():
     router = APIRouter(prefix='/api/v1/personal', tags=['personal'], dependencies=[Depends(require_admin)])
 
     @router.post('/search')
-    def personal_search(request: Request, body: SearchInput):
+    def personal_search(request: Request, body: DesktopSearchInput):
         platform = request.app.state.platform
-        return search(platform, platform.administrator(), body)
+        return search(platform, platform.administrator(), body, full_text=body.full_text)
 
     @router.post('/records')
     def record(request: Request, body: RecordInput):

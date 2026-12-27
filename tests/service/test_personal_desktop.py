@@ -28,3 +28,34 @@ def test_overview_and_sync_preserve_scope(service):
     assert set(project['letters'][0]) == {'id', 'content', 'title', 'revision'}
     sync = client.post('/api/v1/sync-status', headers=admin, json=body).json()
     assert sync == {a: platform.jobs.source_sync.state(a), b: None}
+
+
+def test_desktop_search_and_capture_retry(service):
+    client, admin, platform, spaces = service
+
+    def post(name, **body):
+        response = client.post('/api/v1/personal/'+name, headers=admin, json=body)
+        assert response.is_success, response.text
+        return response.json()
+
+    actor = platform.administrator()
+    for i in range(3):
+        args = dict(action='capture', content='needle' + str(i) * 400, idempotency_key=f'key-{i}')
+        record = post('records', **args)
+        assert post('records', **args)['id'] == record['id']
+    platform.personal.create_todo(actor, 'needle todo', '', '', 'todo-key')
+    params = dict(query='needle', sources=['record', 'todo', 'project'], workspace_id=spaces[0]['workspace_id'],
+                  limit=3)
+    old = post('search', **params)
+    assert len(old['items'][0]['excerpt']) == 320
+    assert old['sources']['todo'] == 'pending'
+    params.update(limit=48, per_source=2, full_text=True)
+    result = post('search', **params)
+    assert [item['source_kind'] for item in result['items']] == ['record', 'record', 'todo']
+    assert len(result['items'][0]['excerpt']) == 406
+    assert result['sources'] == {'record': 'partial', 'todo': 'complete', 'project': 'unavailable'}
+    more = post('search', cursor=result['next_cursor'], **params)
+    assert len(more['items']) == 1 and not more['next_cursor']
+    assert len({row['id'] for row in result['items'] + more['items']}) == 4
+    archived = post('records', action='archive', record_id=record['id'], revision=record['revision'])
+    assert archived['state'] == 'archived'

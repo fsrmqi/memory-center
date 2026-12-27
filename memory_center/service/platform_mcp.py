@@ -114,19 +114,19 @@ def register_tools(mcp):
         return await anyio.to_thread.run_sync(lambda: service().analyze(actor, workspace_id, target))
 
     @mcp.tool()
-    def mc_start(workspace_id: str, intent: str, topic: str = '') -> dict[str, Any]:
+    async def mc_start(workspace_id: str, intent: str, topic: str = '') -> dict[str, Any]:
         """创建项目会话，附带当前身份在同项目同主题的最近进度和经验。接续时沿用原 topic。"""
         from memory_center.platform.continuity import start_session
-        return start_session(service(), mcp.actor(), workspace_id, intent, topic)
+        return await anyio.to_thread.run_sync(start_session, service(), mcp.actor(), workspace_id, intent, topic)
 
     @mcp.tool()
-    def mc_resume(session_id: str, progress: str = '', next_step: str = '', revision: int = 0) -> dict[str, Any]:
+    async def mc_resume(session_id: str, progress: str = '', next_step: str = '', revision: int = 0) -> dict[str, Any]:
         """默认只读恢复会话。保存进度时提供 progress、当前 revision 和可选 next_step。"""
         from memory_center.platform.continuity import checkpoint
         actor = mcp.actor()
         if progress or next_step or revision:
-            checkpoint(service(), actor, session_id, progress, next_step, revision)
-        return service().resume(actor, session_id)
+            await anyio.to_thread.run_sync(checkpoint, service(), actor, session_id, progress, next_step, revision)
+        return await anyio.to_thread.run_sync(service().resume, actor, session_id)
 
     @mcp.tool()
     def mc_close(session_id: str, outcome: str) -> dict[str, Any]:

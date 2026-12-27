@@ -70,6 +70,7 @@ def _page(platform, actor, source, text, cursor, limit, workspace, skip_publishe
                 freshness=i.get("freshness"),
                 workspace_id=workspace,
                 title=i["source"].get("path") or i["source"].get("title"),
+                line=i["source"].get("line"),
             )
             for i in result.get("items", [])[:limit]
         ], ""
@@ -83,7 +84,7 @@ def _page(platform, actor, source, text, cursor, limit, workspace, skip_publishe
     return page["items"], page["next_cursor"]
 
 
-def search(platform, actor, request):
+def search(platform, actor, request, *, full_text=False):
     require_personal(actor)
     text = request.query.strip()
     allowed = [s for s in SEARCH_SOURCES if s in actor.search_sources]
@@ -117,6 +118,8 @@ def search(platform, actor, request):
     items, states, more = [], {}, {}
     for source, cursor in pending.items():
         remaining = request.limit - len(items)
+        if request.per_source:
+            remaining = min(remaining, request.per_source)
         if not remaining:
             more[source] = cursor
             states[source] = "pending"
@@ -139,7 +142,7 @@ def search(platform, actor, request):
                     id=row["id"],
                     revision=row.get("revision"),
                     title=row.get("title") or body[:80],
-                    excerpt=body[:320],
+                    excerpt=body if full_text else body[:320],
                     **{
                         k: row[k]
                         for k in (
@@ -147,6 +150,7 @@ def search(platform, actor, request):
                             "changed",
                             "freshness",
                             "ref_id",
+                            "line",
                             "workspace_id",
                             "applicability",
                             "due_at",
