@@ -122,6 +122,8 @@ HTTP_ENDPOINTS: tuple[EntryPoint, ...] = (
     _http("DELETE", "/api/v1/workspaces/{workspace_id}", _WORKSPACE_ROUTES),
     _http("POST", "/api/v1/workspaces/{workspace_id}/pause", _WORKSPACE_ROUTES),
     _http("POST", "/api/v1/workspaces/{workspace_id}/resume", _WORKSPACE_ROUTES),
+    _http("POST", "/api/v1/overview", _PLATFORM_ROUTES),
+    _http("POST", "/api/v1/sync-status", _PLATFORM_ROUTES),
     _http("GET", "/api/v1/jobs", _PLATFORM_ROUTES),
     _http("POST", "/api/v1/jobs/{job_id}/retry", _PLATFORM_ROUTES),
     _http("POST", "/api/v1/jobs/{job_id}/cancel", _PLATFORM_ROUTES),

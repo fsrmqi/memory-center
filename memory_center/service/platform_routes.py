@@ -20,6 +20,10 @@ class Input(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
+class OverviewInput(Input):
+    workspace_ids: list[WorkspaceID] = Field(max_length=500)
+
+
 class StoragePolicyInput(Input):
     keep_history: int = Field(ge=0, le=100, strict=True)
     revision: int = Field(ge=0)
@@ -197,6 +201,19 @@ def platform_router(*, personal=False):
         service = platform(request)
         service.access.scope(service.administrator(), workspace_id, write)
         return service
+
+    @router.post('/overview')
+    def overview(body: OverviewInput, request: Request):
+        from memory_center.platform.overview import overview_data
+        return overview_data(platform(request), body.workspace_ids)
+
+    @router.post('/sync-status')
+    def sync_statuses(body: OverviewInput, request: Request):
+        service = platform(request)
+        active = service.catalog.workspace_versions(active_only=True)
+        keys = dict.fromkeys(body.workspace_ids)
+        states = service.jobs.source_sync.states({key: active[key] for key in keys if key in active})
+        return {key: states.get(key) for key in keys}
 
     @router.get('/workspaces/{workspace_id}/sync-settings')
     def source_sync_settings(workspace_id: WorkspaceID, request: Request):

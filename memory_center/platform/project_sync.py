@@ -12,6 +12,9 @@ from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.store import now
 
 
+DEFAULT_SETTINGS = {'enabled': False, 'interval_seconds': 120, 'debounce_seconds': 10, 'revision': 0}
+
+
 class ProjectSync:
     def __init__(self, jobs):
         self.jobs, self.store, self.catalog = jobs, jobs.store, jobs.catalog
@@ -26,7 +29,7 @@ class ProjectSync:
         try:
             return self.store.get('source_sync_settings', 'source_sync_' + workspace_id)
         except CatalogError:
-            return {'enabled': False, 'interval_seconds': 120, 'debounce_seconds': 10, 'revision': 0}
+            return DEFAULT_SETTINGS.copy()
 
     def configure(self, workspace_id, value, revision):
         with self.lock:
@@ -43,53 +46,74 @@ class ProjectSync:
             return result
 
     def state(self, workspace_id):
-        self.catalog.get(workspace_id)
-        try:
-            value = self.store.get('source_sync_state', 'source_state_' + workspace_id)
-        except CatalogError:
-            value = {'state': 'unchecked', 'changed_files': None, 'checked_at': None}
-        settings = self.settings(workspace_id)
+        workspace = self.catalog.get(workspace_id)
+        return self.states({workspace_id: workspace['config_version']})[workspace_id]
+
+    def states(self, versions):
+        # Read the same snapshot for all visible projects. File checks run after
+        # the read transaction so a slow manifest cannot hold a database lock.
+        records = {}
+        ids = [prefix + key for key in versions
+               for prefix in ('source_state_', 'source_sync_', 'wiki_index_attempt_', '')]
+        with self.store.db.connection() as db:
+            if self.store.db.url:
+                db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                rows = db.execute(f"SELECT kind,id,payload FROM records WHERE id IN ({marks})",
+                                  batch).fetchall()
+                for row in rows:
+                    records[row[0], row[1]] = json.loads(row[2])
+            jobs = list({value['generation'] if kind == 'index' else value['job_id']
+                         for (kind, _), value in records.items() if kind in ('index', 'wiki_index_attempt')})
+            for start in range(0, len(jobs), 500):
+                batch = jobs[start:start + 500]
+                marks = ','.join('?' for _ in batch)
+                fields = ("payload::jsonb->>'status',payload::jsonb->>'finished_at'" if self.store.db.url
+                          else "json_extract(payload,'$.status'),json_extract(payload,'$.finished_at')")
+                rows = db.execute(f"SELECT id,{fields} FROM records WHERE kind='job' AND id IN ({marks})",
+                                  batch).fetchall()
+                for row in rows:
+                    records['job', row[0]] = dict(id=row[0], status=row[1], finished_at=row[2])
+        return {key: self._state_from_records(key, version, records) for key, version in versions.items()}
+
+    def _state_from_records(self, workspace_id, version, records):
+        value = records.get(('source_sync_state', 'source_state_' + workspace_id),
+                            {'state': 'unchecked', 'changed_files': None, 'checked_at': None})
+        settings = records.get(('source_sync_settings', 'source_sync_' + workspace_id), DEFAULT_SETTINGS)
         value = dict(value, enabled=settings['enabled'], interval_seconds=settings['interval_seconds'],
                      debounce_seconds=settings['debounce_seconds'])
-        try:
-            index = self.store.get('index', workspace_id)
-            value['last_success_at'] = self.store.get('job', index['generation']).get('finished_at')
-            if value.get('checked_at') and value.get('baseline_generation') != index['generation'] and value['state'] != 'error':
-                try:
-                    path = Path(index['workspace_file']).parent / 'source-manifest.json'
-                    if path.is_symlink():
-                        raise ValueError('基线清单无效')
-                    stat = path.stat()
-                    key = (str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-                    cached = self.baseline_signatures.get(workspace_id)
-                    if not cached or cached[0] != key:
-                        cached = (key, hashlib.sha256(json.dumps(json.loads(path.read_text()), sort_keys=True).encode()).hexdigest())
-                        self.baseline_signatures[workspace_id] = cached
-                    if cached[1] == value.get('observed_signature') and index['config_version'] == self.catalog.get(workspace_id)['config_version']:
-                        value.update(state='current', changed_files=0)
-                    else:
-                        value.update(state='unchecked', changed_files=None)
-                except (OSError, ValueError, KeyError, TypeError):
+        index = records.get(('index', workspace_id))
+        job = index and records.get(('job', index['generation']))
+        value['last_success_at'] = job.get('finished_at') if job else None
+        if job and value.get('checked_at') and value.get('baseline_generation') != index['generation'] and value['state'] != 'error':
+            try:
+                path = Path(index['workspace_file']).parent / 'source-manifest.json'
+                if path.is_symlink():
+                    raise ValueError('基线清单无效')
+                stat = path.stat()
+                key = (str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+                cached = self.baseline_signatures.get(workspace_id)
+                if not cached or cached[0] != key:
+                    cached = (key, hashlib.sha256(json.dumps(json.loads(path.read_text()), sort_keys=True).encode()).hexdigest())
+                    self.baseline_signatures[workspace_id] = cached
+                if cached[1] == value.get('observed_signature') and index['config_version'] == version:
+                    value.update(state='current', changed_files=0)
+                else:
                     value.update(state='unchecked', changed_files=None)
-        except CatalogError:
-            value['last_success_at'] = None
-        attempt = self._attempt(workspace_id)
+            except (OSError, ValueError, KeyError, TypeError):
+                value.update(state='unchecked', changed_files=None)
+        attempt = records.get(('wiki_index_attempt', 'wiki_index_attempt_' + workspace_id))
+        if attempt:
+            job_id = attempt['job_id']
+            attempt = records.get(('job', job_id), {'id': job_id, 'status': 'missing'})
         if attempt and attempt['status'] != 'succeeded':
             value['schedule_state'] = 'pending' if attempt['status'] in {'queued','running'} else 'blocked'
             value['last_job_id'] = attempt['id']
         else:
             value['schedule_state'] = 'disabled' if not settings['enabled'] else 'waiting_capacity' if value.get('waiting_capacity') else 'watching'
         return value
-
-    def _attempt(self, workspace_id):
-        try:
-            attempt = self.store.get('wiki_index_attempt', 'wiki_index_attempt_' + workspace_id)
-            try:
-                return self.store.get('job', attempt['job_id'])
-            except CatalogError:
-                return {'id': attempt['job_id'], 'status': 'missing'}
-        except CatalogError:
-            return None
 
     def _save(self, workspace_id, patch):
         record_id = 'source_state_' + workspace_id

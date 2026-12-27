@@ -61,8 +61,7 @@ class Platform:
         self.call_traces = CallTraces(self.store)
 
     def administrator(self):
-        workspaces = self.catalog.list(1000)['items']
-        return Principal('admin', tuple(w['workspace_id'] for w in workspaces),
+        return Principal('admin', tuple(self.catalog.workspace_versions()),
                          frozenset(WRITE_TOOLS | ASSISTANT_TOOLS | PERSONAL_TOOLS), True, 'write')
 
     def indexed(self, actor, workspace_id):

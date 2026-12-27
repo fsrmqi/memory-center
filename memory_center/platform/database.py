@@ -37,6 +37,15 @@ def pg_connect(url):
 class ManagedCatalog(CatalogStore):
     index_store = None
 
+    def workspace_versions(self, *, active_only=False):
+        """Keep the administrator's original catalog window without hydrating projects."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT workspace_id,status,config_version FROM workspaces WHERE status!='removed' "
+                "AND workspace_id>'' ORDER BY workspace_id LIMIT 1000"
+            ).fetchall()
+        return {row[0]: row[2] for row in rows if not active_only or row[1] == 'active'}
+
     def _project(self, connection, workspace_id):
         result = super()._project(connection, workspace_id)
         if self.index_store:
