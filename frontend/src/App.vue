@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import {readDraft,removeDraft} from './drafts'
+import {confirmAction} from './confirmation'
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WorldDrawerTarget } from './world/biomes/types'
 import { astralMode, toggleAstralTheme } from './world/themeMode'
@@ -15,12 +17,20 @@ import CallTraces from './components/CallTraces.vue'
 import Knowledge from './components/Knowledge.vue'
 import WikiSources from './components/WikiSources.vue'
 import Settings from './components/Settings.vue'
-import { token, api, action, failure, notice, undoAction, type Workspace } from './api'
+import { personalOnly, clearFeedback, noteSession, token, api, action, failure, notice, undoAction, type Workspace } from './api'
 import './theme.css'
 import './style.css'
 import './motion.css'
 import {vArrive} from './motion'
 import {readRoute,navigateTo,rememberRoute,canLeave} from './navigation'
+function availableRoute(){
+  const route=readRoute()
+  if(personalOnly.value && (route.section==='skills'||(route.section==='world'&&route.params.get('island')==='skills'))){
+    history.replaceState(null,'',route.section==='world'?'#/world':'#/personal')
+    return readRoute()
+  }
+  return route
+}
 const personalMenu=[
   {id:'today',label:'今天',icon:'M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 15l2 2 5-5'},
   {id:'records',label:'个人记录',icon:'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'},
@@ -76,7 +86,7 @@ async function runUndo() {
 const icons:Record<string,string>={traces:'M3 12h4l3-8 4 16 3-8h4',projects:'M3 7h7l2-3h9v16H3z',jobs:'M5 4h14v16H5z M8 8h8M8 12h8M8 16h5',document:'M5 3h10l4 4v14H5z M14 3v5h5M8 12h8M8 16h6',wiki:'M3 5q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 6v15',memory:'M12 3a9 9 0 1 0 9 9M12 7v5l4 2', 'wiki-sources':'M3 7h7l2-3h9v16H3z M7 12h10M7 16h6',governance:'M12 3l8 4v6q0 5-8 8q-8-3-8-8V7z M8 12l3 3l5-6',skills:'M13 2L4 14h7l-1 8l10-13h-7z',models:'M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6',credentials:'M8 3v6M16 3v6M5 9h14v3a7 7 0 0 1-14 0z M12 19v3'}
 async function refresh(){const collected:Workspace[]=[];let cursor='';do{const value=await api('/workspaces?limit=100'+(cursor?'&after='+cursor:''));collected.push(...value.items);cursor=value.next_cursor||''}while(cursor);workspaces.value=collected;const desired=readRoute().params.get('workspace');if(desired&&collected.some(w=>w.workspace_id===desired))selected.value=desired;else if(!collected.some(w=>w.workspace_id===selected.value))selected.value=collected[0]?.workspace_id||''}
 let acceptedHash=window.location.hash
-async function restoreRoute(){if(!await canLeave()){history.replaceState(null,'',acceptedHash||'#/projects');return}const route=readRoute();section.value=route.section;personalViewParam.value=route.params.get('view')||'';const id=route.params.get('workspace');if(id&&workspaces.value.some(w=>w.workspace_id===id))selected.value=id;routeRevision.value++;acceptedHash=window.location.hash}
+async function restoreRoute(){if(!await canLeave()){history.replaceState(null,'',acceptedHash||'#/projects');return}const route=availableRoute();if(route.section!==section.value&&!undoAction.value)clearFeedback();section.value=route.section;personalViewParam.value=route.params.get('view')||'';const id=route.params.get('workspace');if(id&&workspaces.value.some(w=>w.workspace_id===id))selected.value=id;routeRevision.value++;acceptedHash=window.location.hash}
 function chooseProject(id:string){navigateTo(section.value,{...Object.fromEntries(readRoute().params),workspace:id,page:1,item:''})}
 function navigate(id:string){navigateTo(id,{workspace:selected.value})}
 function navigatePersonal(view:PersonalView) {
@@ -101,12 +111,26 @@ watch(selected,id=>{rememberRoute({workspace:id});acceptedHash=window.location.h
 function rememberAccepted(){acceptedHash=window.location.hash}
 onMounted(()=>{window.addEventListener('hashchange',restoreRoute);window.addEventListener('mc:route-state',rememberAccepted);window.addEventListener('keydown',handleGlobalShortcut)})
 onUnmounted(()=>{window.removeEventListener('hashchange',restoreRoute);window.removeEventListener('mc:route-state',rememberAccepted);window.removeEventListener('keydown',handleGlobalShortcut)})
-async function login(){busy.value=true;token.value=pending.value;await action(async()=>{await refresh();authenticated.value=true;pending.value=''},'已连接管理服务');if(!authenticated.value)token.value='';busy.value=false}
-function logout(){activities.value=[];token.value='';pending.value='';authenticated.value=false;workspaces.value=[];notice.value='';failure.value=''}
+async function login(){busy.value=true;token.value=pending.value;noteSession.value=crypto.randomUUID();await action(async()=>{await refresh();authenticated.value=true;pending.value=''},'已连接管理服务');if(!authenticated.value)token.value='';busy.value=false}
+async function logout(){
+  if(!await canLeave())return
+  const key='mc:world:note:'+noteSession.value
+  if(readDraft(key)&&!await confirmAction('退出后本次连接的速记草稿将被清除。','清除草稿并退出',{title:'还有未保存的速记',cancel:'保留草稿',destructive:true}))return
+  removeDraft(key)
+  noteSession.value=''
+  clearFeedback()
+  activities.value=[]
+  token.value=pending.value=''
+  authenticated.value=false
+  workspaces.value=[]
+}
 async function connect() {
   connectionState.value='checking'
   try {
     status.value=await api('/service/status')
+    personalOnly.value=status.value.profile==='personal'
+    section.value=availableRoute().section
+    acceptedHash=window.location.hash
     if (status.value.auth_mode==='local') {
       await refresh()
       authenticated.value=true
@@ -211,9 +235,9 @@ details.nav-group button { width: 100%; }
   <button v-for="item in personalMenu" :key="item.id" role="tab" :aria-selected="personalView===item.id" :class="{current:personalView===item.id}" @click="navigatePersonal(item.id)">{{item.label}}</button>
 </div>
 <div v-else-if="isKnowledgeHub" class="sub-strip" role="tablist" aria-label="知识库视图">
-  <button v-for="tab in knowledgeTabs" :key="tab.id" role="tab" :aria-selected="section===tab.id" :class="{current:section===tab.id}" @click="navigate(tab.id)">{{tab.label}}</button>
+  <button v-for="tab in knowledgeTabs.filter(t=>!personalOnly||t.id!=='skills')" :key="tab.id" role="tab" :aria-selected="section===tab.id" :class="{current:section===tab.id}" @click="navigate(tab.id)">{{tab.label}}</button>
 </div>
-<div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="selected" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
+<div class="route-view" v-arrive:heading="[section, personalView, projectScoped ? selected : null].join(':')"><Projects v-if="section==='projects'" :workspaces="workspaces" :selected="selected" @select="chooseProject($event)" @refresh="action(refresh,'')"/><Personal v-else-if="section==='personal'" :workspaces="workspaces" :view="personalView" @select-view="navigatePersonal"/><Jobs :key="'jobs'+routeRevision" v-else-if="section==='jobs'" @storage="navigate('projects')"/><CallTraces v-else-if="section==='traces'" :workspaces="workspaces"/><Governance v-else-if="section==='governance'"/><Skills v-else-if="section==='skills'"/><WikiSources v-else-if="section==='wiki-sources'" :workspaces="workspaces"/><Knowledge v-else-if="section==='document'||section==='wiki'||section==='memory'" :key="section+selected+routeRevision" :workspace="workspaces.some(w=>w.workspace_id===selected&&w.status==='active')?selected:''" :kind="section as 'document'|'wiki'|'memory'"/><Settings v-else-if="section==='models'||section==='credentials'" :key="section" :section="section as 'models'|'credentials'" :workspaces="workspaces" :local="status?.auth_mode==='local'"/></div></template>
 </main></div>
 <Transition name="feedback">
   <div v-if="failure||notice" :class="['message',failure?'error':'success']">

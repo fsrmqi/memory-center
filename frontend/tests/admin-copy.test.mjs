@@ -24,7 +24,8 @@ test('成功的索引任务不能直接删除，失败记录把删除收进更�
 })
 
 test('查找叫查知识，空的长期记忆只提示添加第一条内容', () => {
-  assert.match(knowledge, /在当前项目里查找资料、页面和已确认的记忆/)
+  assert.match(knowledge, /搜索个人记录、待办、日周回顾、个人知识、Wiki 和当前项目/)
+  assert.match(knowledge, /搜索个人记录、待办、日周回顾、个人知识和 Wiki。/)
   assert.match(knowledge, /添加第一条内容/)
   assert.equal(knowledge.includes('添加文档、写下经验'), false)
   assert.match(knowledge, />查知识</)

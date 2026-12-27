@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {personalOnly} from '../api'
 import { computed, onMounted, ref, watch } from 'vue'
 import { confirmAction } from '../confirmation'
 import { action, api, type Workspace, type Item } from '../api'
@@ -82,7 +83,7 @@ onMounted(() => action(async () => {
     else await testConnection()
     return
   }
-  const [value,r,c,j] = await Promise.all([api('/models'),api('/rerank-model'),api('/chat-model'),api('/job-settings')])
+  const [value,r,c,j] = await Promise.all([api('/models'),api('/rerank-model'),personalOnly.value?{items:[]}:api('/chat-model'),api('/job-settings')])
   backend.value=value.backend
   if(r.items[0])rerank.value={enabled:r.items[0].enabled,url:r.items[0].url,model:r.items[0].model}
   if(c.items[0])chat.value={url:c.items[0].url,model:c.items[0].model,protocol:c.items[0].protocol,max_tokens:c.items[0].max_tokens}
@@ -125,7 +126,7 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
     <div class="page-title">
       <div>
         <h1>模型设置</h1>
-        <p>分别配置检索向量模型与用于整理 Wiki、记忆的普通模型。</p>
+        <p>{{personalOnly?'配置检索向量模型与结果排序。':'配置向量检索、结果排序与知识整理模型。'}}</p>
       </div>
       <span class="state">{{ backend === 'postgresql' ? 'PostgreSQL + pgvector' : 'SQLite 轻量存储' }}</span>
     </div>
@@ -149,7 +150,7 @@ function connection() { return JSON.stringify({ mcpServers: { 'memory-center': {
       </form>
     </section>
 
-    <section class="form-panel"><form @submit.prevent="saveChat"><h2>普通模型 · 智能整理</h2>
+    <section v-if="!personalOnly" class="form-panel"><form @submit.prevent="saveChat"><h2>普通模型 · 智能整理</h2>
       <label>模型协议<select v-model="chat.protocol"><option value="ollama">Ollama</option><option value="openai">OpenAI-compatible</option></select></label>
       <label>服务地址<input v-model="chat.url" placeholder="Ollama 根地址，或 OpenAI-compatible 的 /v1 地址"></label>
       <label>模型名称<input v-model="chat.model" placeholder="填写可用于对话的模型名称"></label>

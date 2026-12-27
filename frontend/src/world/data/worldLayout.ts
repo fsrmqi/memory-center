@@ -304,12 +304,12 @@ export function buildContinentBuildings(
     {
       id: 'b-project-hub',
       name: `${island.name} · 指挥中枢`,
-      subtitle: '项目概览 · 交接单 · 存储治理',
+      subtitle: '项目概览 · 存储治理',
       role: 'hub',
       position: [0, 0, 0],
       scale: 1.2,
       accent: '#38bdf8',
-      drawer: { section: 'projects', title: island.name, subtitle: '项目概览与交接', workspace: ws },
+      drawer: { section: 'projects', title: island.name, subtitle: '项目概览与同步', workspace: ws },
     },
     {
       id: 'b-project-wiki',

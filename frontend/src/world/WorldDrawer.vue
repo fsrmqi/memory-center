@@ -83,7 +83,7 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
         <Knowledge
           v-else-if="target.section === 'document' || target.section === 'wiki' || target.section === 'memory'"
           :key="target.section + activeWorkspace"
-          :workspace="activeWorkspace"
+          :workspace="workspaces.some(w=>w.workspace_id===activeWorkspace&&w.status==='active')?activeWorkspace:''"
           :kind="target.section"
         />
         <Settings

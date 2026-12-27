@@ -37,10 +37,13 @@ test('反例可复核，来源变更后不提供直接恢复操作', async () =>
   assert.doesNotMatch(withdrawn, /保存反馈/)
 })
 
-test('项目交接明确可见范围，空目标与下一步不能直接提交', async () => {
-  const panel = await render('HandoffPanel', {workspace:'ws_test', name:'示例项目'})
-  assert.match(panel, /工作交接 · 示例项目/)
-  assert.match(panel, /项目内共享/)
-  assert.match(panel, /<button[^>]*disabled[^>]*>创建交接/)
-  assert.doesNotMatch(panel, /<button[^>]*>完成交接/)
+test('个人模式不加载已停用的对话模型', async t => {
+  globalThis.location=new URL('http://localhost/')
+  t.after(()=>{delete globalThis.location})
+  const {personalOnly} = await server.ssrLoadModule('/src/api.ts')
+  personalOnly.value = true
+  const panel = await render('Settings', {section:'models',workspaces:[]})
+  assert.doesNotMatch(panel, /普通模型 · 智能整理/)
+  personalOnly.value = false
+  assert.match(await render('Settings', {section:'models',workspaces:[]}), /普通模型 · 智能整理/)
 })

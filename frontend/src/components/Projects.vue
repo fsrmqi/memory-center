@@ -8,8 +8,8 @@ import { routeHash } from '../navigation'
 import Pagination from './Pagination.vue'
 import StorageUsage from './StorageUsage.vue'
 import ProjectSync from './ProjectSync.vue'
-import HandoffPanel from './HandoffPanel.vue'
 import { usePagination } from '../pagination'
+const detailsOpen=ref(false), detailsLoaded=ref(false)
 const props = defineProps<{ workspaces: Workspace[]; selected: string }>()
 const emit = defineEmits<{ refresh: []; select: [id:string] }>()
 const filter = ref(''), status = ref(''), editing = ref<Workspace|null>(null), form = ref(false)
@@ -33,10 +33,11 @@ const preparationLabels:Record<string,string>={queued:'正在准备查询',runni
 let freshnessSequence=0, freshnessTimer:ReturnType<typeof setInterval>
 async function loadFreshness() {
   const seq=++freshnessSequence
-  const rows=await Promise.all(projectPager.rows.value.map(async item=>{
-    try { return [item.workspace_id,await api(`/workspaces/${item.workspace_id}/sync-status`)] as const }
-    catch { return [item.workspace_id,null] as const }
-  }))
+  const workspace_ids=projectPager.rows.value.map(row=>row.workspace_id)
+  if(!workspace_ids.length)return
+  let rows: [string,any][]
+  try { rows=Object.entries(await api('/sync-status','POST',{workspace_ids})) }
+  catch { return }
   if (seq!==freshnessSequence) return
   let changed=false
   for (const [id,value] of rows) {
@@ -56,7 +57,7 @@ function projectStatus(item:Workspace) {
   return preparationLabels[item.index_status||'']||freshLabels[current?.state]||states[item.index_status||'not_indexed']
 }
 watch(()=>projectPager.rows.value.map(row=>row.workspace_id).join(','),()=>{void loadFreshness()},{immediate:true})
-onMounted(()=>{freshnessTimer=setInterval(()=>{void loadFreshness()},15000)})
+onMounted(()=>{freshnessTimer=setInterval(()=>{if(!document.hidden)void loadFreshness()},15000)})
 onUnmounted(()=>{freshnessSequence++;clearInterval(freshnessTimer)})
 const serviceFilter=ref('')
 const servicePager=usePagination(()=>props.workspaces.find(w=>w.workspace_id===props.selected)?.services.filter(s=>(s.name+s.service_id+s.path+s.type).toLowerCase().includes(serviceFilter.value.toLowerCase()))||[])
@@ -210,11 +211,11 @@ async function index(item:Workspace) {
       </details></td></tr></tbody></table></div>
   <Pagination v-if="projectPager.pages.value>1" :page="projectPager.page.value" :page-size="projectPager.pageSize.value" :total="projectPager.total.value" :pages="projectPager.pages.value" label="项目列表" @change="projectPager.page.value=$event" @size="projectPager.pageSize.value=$event;projectPager.reset()"/>
   <p v-if="!projectPager.total.value" class="empty">{{workspaces.length?'没有匹配的项目，请调整筛选条件。':'添加一个源码目录，即可准备项目查询。'}}</p>
-  <HandoffPanel v-if="workspaces.some(w=>w.workspace_id===selected&&w.status==='active')" :key="selected" :workspace="selected" :name="workspaces.find(w=>w.workspace_id===selected)!.name"/>
-  <details v-if="selected&&workspaces.some(w=>w.workspace_id===selected)" class="project-details">
+
+  <details v-if="selected&&workspaces.some(w=>w.workspace_id===selected)" class="project-details" @toggle="detailsOpen=($event.target as HTMLDetailsElement).open;detailsLoaded = detailsLoaded || detailsOpen">
   <summary>项目详情和高级设置</summary>
-  <ProjectSync v-if="selected&&workspaces.find(w=>w.workspace_id===selected)" :key="selected" :workspace="selected" @checked="loadFreshness"/>
-  <StorageUsage v-if="workspaces.find(w=>w.workspace_id===selected)" :workspace-id="selected" :name="workspaces.find(w=>w.workspace_id===selected)!.name"/>
+  <ProjectSync :visible="detailsOpen" v-if="detailsLoaded&&workspaces.some(w=>w.workspace_id===selected&&w.status==='active')" :key="selected" :workspace="selected" @checked="loadFreshness"/>
+  <StorageUsage v-if="detailsLoaded&&workspaces.find(w=>w.workspace_id===selected)" :workspace-id="selected" :name="workspaces.find(w=>w.workspace_id===selected)!.name"/>
   <section v-if="workspaces.find(w=>w.workspace_id===selected)" class="detail"><h2>服务划分</h2><input v-model="serviceFilter" aria-label="筛选服务" placeholder="搜索服务名称、类型或路径"><p class="muted">索引代际：{{workspaces.find(w=>w.workspace_id===selected)?.generation||'尚未建立'}}</p><table><thead><tr><th>服务名称</th><th>服务 ID</th><th>类型</th><th>相对路径</th></tr></thead><tbody><tr v-for="service in servicePager.rows.value" :key="service.service_id"><td>{{service.name}}</td><td class="mono">{{service.service_id}}</td><td>{{service.type}}</td><td>{{service.path}}</td></tr></tbody></table><Pagination :page="servicePager.page.value" :page-size="servicePager.pageSize.value" :total="servicePager.total.value" :pages="servicePager.pages.value" label="服务划分" @change="servicePager.page.value=$event" @size="servicePager.pageSize.value=$event;servicePager.reset()"/><p class="muted">源码目录只读，索引和记忆保存在服务数据目录。</p></section>
   </details>
   <dialog ref="dialog" v-if="form" :aria-label="editing?'编辑项目':'添加项目'" @cancel.prevent="closeForm"><form @submit.prevent="save"><h2>{{editing?'编辑项目':'添加项目'}}</h2><label>项目目录<input ref="pathField" v-model="root" required placeholder="填写服务可访问的目录"

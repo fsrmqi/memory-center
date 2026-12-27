@@ -2,7 +2,7 @@
 import {onMounted,onUnmounted,ref,watch} from 'vue'
 import {api,action} from '../api'
 const emit=defineEmits<{checked:[]}>()
-const props=defineProps<{workspace:string}>()
+const props=defineProps<{workspace:string;visible?:boolean}>()
 const settings=ref<any>(null),state=ref<any>(null),busy=ref(false),loading=ref(false)
 const labels:Record<string,string>={config_changed:'项目配置需更新',unchecked:'尚未检查',current:'索引最新',changed:'源码已变化',not_indexed:'待建立索引',baseline_required:'待更新增量基线',error:'检查失败',waiting_capacity:'等待队列空位',pending:'索引已排队或运行',blocked:'自动调度已停止',disabled:'自动同步已关闭',watching:'等待源码变化'}
 let sequence=0,timer:ReturnType<typeof setInterval>
@@ -11,7 +11,7 @@ async function save(){busy.value=true;await action(async()=>{settings.value=awai
 async function check(){if(busy.value)return;busy.value=true;const w=props.workspace;await action(async()=>{const result=await api(`/workspaces/${w}/sync-check`,'POST');if(w===props.workspace){state.value=result;emit('checked')}},'源码检查完成');busy.value=false}
 function date(value:string){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'尚无记录'}
 watch(()=>props.workspace,()=>{sequence++;settings.value=null;state.value=null;action(load,'')},{immediate:true})
-onMounted(()=>{timer=setInterval(async()=>{if(busy.value||loading.value||!props.workspace)return;try{const w=props.workspace,data=await api(`/workspaces/${w}/sync-status`);if(w===props.workspace)state.value=data}catch{}},5000)})
+onMounted(()=>{timer=setInterval(async()=>{if(document.hidden||props.visible===false||busy.value||loading.value||!props.workspace)return;try{const w=props.workspace,data=await api(`/workspaces/${w}/sync-status`);if(w===props.workspace)state.value=data}catch{}},5000)})
 onUnmounted(()=>{sequence++;clearInterval(timer)})
 </script>
 <template>

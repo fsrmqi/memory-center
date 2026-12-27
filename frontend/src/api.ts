@@ -1,4 +1,6 @@
 import { ref } from 'vue'
+export const personalOnly = ref(false)
+export const noteSession = ref('')
 export const token = ref('')
 export const notice = ref('')
 export const failure = ref('')
@@ -11,10 +13,23 @@ export async function api(path: string, method = 'GET', body?: unknown) {
   const response = await fetch('/api/v1' + path, {
     method, headers: { Authorization: 'Bearer ' + token.value, ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }) },
     body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(120000),
+  }).catch(error => {
+    throw new Error(error?.name === 'TimeoutError' ? '等待服务响应超时，请核对保存状态后重试' : '无法连接服务，请检查连接后重试')
   })
-  const value = await response.json()
-  if (!response.ok) throw new Error(value.error?.message || '请求失败，请重试')
+  const raw = await response.text()
+  let value
+  try { value = raw ? JSON.parse(raw) : null }
+  catch { throw new Error('服务未返回有效数据，请检查连接后重试') }
+  if (!response.ok) {
+    const fallback: Record<number,string> = {403:'当前连接无权执行此操作',404:'内容不存在或当前模式不支持此操作',422:'请检查输入内容和长度'}
+    throw new Error(value?.error?.message || fallback[response.status] || '请求失败，请重试')
+  }
   return value
+}
+export function clearFeedback() {
+  feedbackVersion++
+  failure.value = notice.value = ''
+  undoAction.value = null
 }
 export async function action(
   task: () => Promise<void>,
