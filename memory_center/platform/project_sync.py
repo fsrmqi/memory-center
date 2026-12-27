@@ -125,7 +125,7 @@ class ProjectSync:
                 raise
             return self.store.create('source_sync_state', {'id': record_id, 'workspace_id': workspace_id, **patch})
 
-    def check(self, workspace_id, manual=False, stamp=None):
+    def check(self, workspace_id, manual=False, stamp=None, *, inspect_only=False):
         from memory_center.platform.jobs import scan_source_files
         from memory_center.platform.incremental_index import source_manifest, plan_incremental
         stamp = time.time() if stamp is None else stamp
@@ -133,6 +133,14 @@ class ProjectSync:
             workspace = self.catalog.get(workspace_id)
             settings = self.settings(workspace_id)
             previous_state = self.state(workspace_id)
+            if inspect_only:
+                # A second tab can arrive while the first check holds the lock.
+                checked_at = previous_state.get('checked_at')
+                recent = checked_at and stamp - datetime.fromisoformat(checked_at).timestamp() < 300
+                if (settings['enabled'] or workspace['status'] != 'active' or
+                        previous_state['schedule_state'] in {'pending', 'blocked'} or
+                        previous_state['state'] == 'error' or (recent and previous_state['state'] != 'unchecked')):
+                    return previous_state
             if not manual and (not settings['enabled'] or workspace['status'] != 'active' or previous_state.get('state') == 'error'):
                 return previous_state
             try:
@@ -171,12 +179,14 @@ class ProjectSync:
                 changed = plan['mode'] != 'unchanged' or config_changed
                 same = previous_state.get('observed_signature') == signature
                 since = previous_state.get('changed_since_epoch', stamp) if same else stamp
+                comparable = baseline and baseline.get('schema') == manifest['schema']
+                change_count = sum(plan[k] for k in ('added_files', 'modified_files', 'deleted_files'))
                 patch = {'state': 'not_indexed' if not index else 'config_changed' if config_changed else 'baseline_required' if plan['mode']=='full' else 'changed' if changed else 'current',
-                         'changed_files': None if plan['mode']=='full' else sum(plan[k] for k in ['added_files','modified_files','deleted_files']),
+                         'changed_files': change_count if comparable else None,
                          'added_files': plan['added_files'], 'modified_files': plan['modified_files'], 'deleted_files': plan['deleted_files'],
                          'baseline_generation':index['generation'] if index else None, 'checked_at': now(), 'observed_signature': signature, 'changed_since_epoch': since, 'waiting_capacity':False, 'error': ''}
                 self._save(workspace_id, patch)
-                if settings['enabled'] and workspace['status']=='active' and changed and stamp-since>=settings['debounce_seconds']:
+                if not inspect_only and settings['enabled'] and workspace['status']=='active' and changed and stamp-since>=settings['debounce_seconds']:
                     try:
                         job = self.jobs.enqueue(workspace_id, 'admin', automatic=True, trigger='source_sync')
                     except CatalogError as exc:

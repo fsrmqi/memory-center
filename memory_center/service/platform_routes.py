@@ -231,9 +231,9 @@ def platform_router(*, personal=False):
         return service.jobs.source_sync.state(workspace_id)
 
     @router.post('/workspaces/{workspace_id}/sync-check')
-    def source_sync_check(workspace_id: WorkspaceID, request: Request):
+    def source_sync_check(workspace_id: WorkspaceID, request: Request, inspect_only: bool = False):
         service = scoped(request, workspace_id, True)
-        return service.jobs.source_sync.check(workspace_id, manual=True)
+        return service.jobs.source_sync.check(workspace_id, manual=True, inspect_only=inspect_only)
 
     @router.get('/workspaces/{workspace_id}/knowledge-index-status')
     def knowledge_freshness(workspace_id: WorkspaceID, request: Request,

@@ -149,3 +149,24 @@ def test_queue_capacity_defers_without_blocking_source_checks(service):
     platform.jobs.cancel(occupied['id'])
     result=platform.jobs.source_sync.check(wid,stamp=4)
     assert result['schedule_state']=='pending'
+
+
+def test_details_check_reuses_result_and_never_enqueues(service):
+    client, headers, platform, spaces = service
+    space = spaces[0]
+    wid = space['workspace_id']
+    platform.jobs.stopping = True
+    settings(platform, wid, 'off')
+    build(platform, space)
+    path = f'/api/v1/workspaces/{wid}/sync-check'
+    first = client.post(path, json={}, headers=headers, params={'inspect_only': True}).json()
+    assert first['state'] == 'current'
+    (Path(space['root']) / 'Entry.java').write_text('class Edited {}')
+    cached = client.post(path, json={}, headers=headers, params={'inspect_only': True}).json()
+    assert cached['checked_at'] == first['checked_at']
+    checked = client.post(path, json={}, headers=headers).json()
+    assert checked['state'] == 'changed' and checked['changed_files'] == 1
+    enable(platform, wid)
+    result = platform.jobs.source_sync.check(wid, manual=True, inspect_only=True, stamp=time.time()+600)
+    assert result['checked_at'] == checked['checked_at']
+    assert not platform.jobs.pending()
