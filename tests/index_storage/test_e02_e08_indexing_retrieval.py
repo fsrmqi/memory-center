@@ -1495,3 +1495,25 @@ class TestE07VectorRetrievalIntegration:
         assert len(results) == 1
         assert results[0].node_id == "demo-node"
         assert diagnostics["vector"]["status"] == "active"
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_posting_table_legacy_and_compact(tmp_path, legacy):
+    from memory_center.core.retrieval.inverted import InvertedIndex
+
+    from memory_center.core.storage.runtime import RuntimeStore
+
+    with RuntimeStore(tmp_path / 'postings.db') as unified_store:
+        if legacy:
+            with unified_store.pool.connection() as conn:
+                conn.execute('''CREATE TABLE inv_postings (
+                    token TEXT NOT NULL, doc_idx INTEGER NOT NULL, tf_idf REAL, bm25_score REAL,
+                    PRIMARY KEY(token, doc_idx))''')
+                conn.execute('CREATE INDEX idx_inv_postings_token ON inv_postings(token)')
+        index = InvertedIndex(unified_store)
+        index.rebuild([dict(id='a', name='AccountService', type='Service', project='demo', metadata={})])
+        assert InvertedIndex(unified_store).query('account')[0]['node_id'] == 'a'
+        with unified_store.pool.connection() as conn:
+            ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='inv_postings'").fetchone()[0]
+            assert ('WITHOUT ROWID' in ddl) == (not legacy)
+            assert bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_inv_postings_token'").fetchone()) == legacy

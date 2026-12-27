@@ -50,8 +50,9 @@ class InvertedIndex:
                     bm25_score REAL DEFAULT 0.0,
                     term_count REAL DEFAULT 0.0,
                     PRIMARY KEY (token, doc_idx)
-                );
-                CREATE INDEX IF NOT EXISTS idx_inv_postings_token ON inv_postings(token);
+                ) WITHOUT ROWID;
+                -- The composite primary key also serves token-only lookups.
+                -- IF NOT EXISTS keeps legacy rowid tables and their indexes intact.
                 CREATE TABLE IF NOT EXISTS inv_terms (
                     token TEXT PRIMARY KEY,
                     doc_freq INTEGER NOT NULL
