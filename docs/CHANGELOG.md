@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b18 — 项目索引与源码核对 / Project indexes and freshness
+
+- 新建倒排表使用复合主键直接存储，旧库继续原格式。解析器、文件归属或图结构变化时需更新 FACTS_VERSION。兼容的服务版本沿用 b17 的源码清单签名。
+- New SQLite posting tables use WITHOUT ROWID. Existing tables remain readable. Bump FACTS_VERSION when parser, ownership or graph semantics change.
+- 关闭自动同步时，展开已有索引的项目详情会核对源码，五分钟内复用结果。手动检查可立即复查。项目列表区分未检查、上次一致和需更新。
+- Opening an indexed project’s details checks sources when auto-sync is off. Checks are reused for five minutes and never enqueue a rebuild. Manual checks bypass this interval.
+
 ## 6.0.0b17 — 个人工作台与检索 / Personal workspace and search
 
 - 个人模式按能力显示入口。世界速记与搜索分开，支持恢复草稿与撤销速记。两处搜索共用统一检索，新增可选 per_source，默认 0 保持原有总量分配。
