@@ -59,3 +59,34 @@ def test_desktop_search_and_capture_retry(service):
     assert len({row['id'] for row in result['items'] + more['items']}) == 4
     archived = post('records', action='archive', record_id=record['id'], revision=record['revision'])
     assert archived['state'] == 'archived'
+
+
+def test_keyword_cutoff_and_lazy_visibility(service, monkeypatch):
+    _, _, platform, spaces = service
+    if platform.store.db.url:
+        return  # SQLite query-plan regression.
+    workspace = spaces[0]
+    key, actor = workspace['workspace_id'], platform.administrator()
+    platform.store.create('index', dict(id=key, workspace_id=key, config_version=workspace['config_version'],
+                                        generation='g', chunk_count=2500, avg_length=2))
+    with platform.store.db.connection(True) as db:
+        db.executemany('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)', [
+            (f'c{i:05}', key, 'g', 'file', 'common rare' if i == 1 else 'common',
+             '{"kind":"code","length":2}', '', '[]') for i in range(2500)])
+        db.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)', [
+            (f'c{i:05}', key, 'g', 'common', 1) for i in range(2500)])
+        db.execute('INSERT INTO chunk_terms VALUES(?,?,?,?,?)', ('c00001', key, 'g', 'rare', 1))
+    calls = []
+    monkeypatch.setattr(platform.knowledge, 'active', lambda wid: calls.append(wid) or [])
+
+    def hits(query):
+        return platform.retrieval.search(workspace, actor, query, 'keyword')['items']
+
+    assert not hits('absent')
+    assert hits('rare')[0]['chunk_id'] == 'c00001'
+    assert hits('common rare')[0]['chunk_id'] == 'c00001'
+    assert not calls
+    with platform.store.db.connection(True) as db:
+        db.execute('UPDATE chunks SET metadata=? WHERE id=?', ('{"kind":"memory","source_revision":1}', 'c00001'))
+    assert not hits('rare')
+    assert calls == [key]

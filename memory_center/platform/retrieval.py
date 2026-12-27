@@ -61,12 +61,16 @@ class Retrieval:
             return {'state': 'NOT_INDEXED', 'items': [], 'negative_claim_allowed': False}
         if index['config_version'] != workspace['config_version']:
             return {'state': 'STALE', 'items': [], 'negative_claim_allowed': False}
-        live = {item['id']: item for _, item in self.knowledge.active(workspace_id)}
-        replaced = {item['replaces'] for item in live.values() if item.get('replaces')}
+        # Code-only hits and empty queries do not need the project knowledge corpus.
+        live, replaced = None, set()
 
         def visible(row):
+            nonlocal live, replaced
             metadata = json.loads(row['metadata'])
             if metadata.get('kind') != 'code':
+                if live is None:
+                    live = {item['id']: item for _, item in self.knowledge.active(workspace_id)}
+                    replaced = {item['replaces'] for item in live.values() if item.get('replaces')}
                 current = live.get(row['source_id'])
                 if not current or current['revision'] != metadata['source_revision'] or current['id'] in replaced:
                     return False
@@ -83,15 +87,22 @@ class Retrieval:
                 terms = sorted(set(tokens(query)))[:40]
                 if terms:
                     marks = ','.join('?' for _ in terms)
-                    # 候选只来自倒排匹配；限定 2000，避免加载整个库。
+                    params = (workspace_id, generation, *terms)
+                    counts = {row[0]: row[1] for row in connection.execute(
+                        f'''SELECT term,count(*) FROM chunk_terms WHERE workspace_id=? AND generation=?
+                            AND term IN ({marks}) GROUP BY term''', params).fetchall()}
+                    # SQLite reads a single snapshot. Changing join order on a truncated
+                    # candidate set could drop rare terms, so retain the original plan there.
+                    scope = ''
+                    if not self.store.db.url and sum(counts.values()) <= 2000:
+                        scope = ' AND t.workspace_id=c.workspace_id AND t.generation=c.generation'
                     rows = connection.execute(f'''SELECT c.*,t.term,t.frequency FROM chunks c JOIN chunk_terms t ON c.id=t.chunk_id
-                        WHERE c.workspace_id=? AND c.generation=? AND t.term IN ({marks}) LIMIT 2000''',
-                                              (workspace_id, generation, *terms)).fetchall()
+                        WHERE c.workspace_id=? AND c.generation=? AND t.term IN ({marks}){scope} LIMIT 2000''',
+                                              params).fetchall()
                     n = max(1, index['chunk_count'])
                     candidates, scores = {}, collections.defaultdict(float)
                     for term in terms:
-                        df = connection.execute('''SELECT count(*) FROM chunk_terms WHERE workspace_id=? AND generation=? AND term=?''',
-                                                (workspace_id, generation, term)).fetchone()[0]
+                        df = counts.get(term, 0)
                         idf = math.log(1 + (n - df + .5) / (df + .5))
                         for row in rows:
                             if row['term'] == term and visible(row):
