@@ -1,5 +1,17 @@
 # Changelog / 更新日志
 
+## 6.0.0b25 — 增量发布、连接复用与热路径全面提速 / Delta publishing, connection reuse, and hot-path speedups
+
+- **确定性 chunk_id 与增量 FTS5 / chunks 发布**（`platform/jobs.py`、`platform/store.py`、`platform/retrieval.py`）：SQLite 模式下按内容哈希生成确定性 `chunk_id`，`publish()` 仅对新增/变更分块分词、删除与插入，`chunks` 与 `chunk_fts` 在同一事务内原子推进 `generation`；无变化与少量修改不再触发 16 万级全表删除重写；查询侧去掉 `SELECT c.*` 避免关键词检索加载 `embedding` JSON。
+- **SQLite 控制面线程局部连接复用**（`platform/database.py`）：按 PID 与 `(dev, ino)` 复用空闲连接（自动防嵌套事务冲突与 VACUUM/文件替换失效），消除每查必建连接与重复执行 PRAGMA。
+- **发布后黑盒尾段子计时与高速预算扫描**（`platform/jobs.py`、`platform/parse_cache.py`）：持久化 `post_publish_ms` 分项耗时（`publish` / `stat_cache_save` / `health_budget` / `parse_cache_enforce` / `embedding_cache_enforce`）；`enforce_budget()` 改用 `os.scandir()` 减少 6 万级文件 `stat` 开销。
+- **代码图、分片与解析器热路径优化**（`platform/code_graph.py`、`core/indexing/shards.py`、`core/indexing/staging.py`、`core/indexing/structural_parser.py`、`core/indexing/tree_sitter_parser.py`、`core/indexing/java_regex_parser.py`、`core/storage/graph.py`）：自定义 `_clone_json_value()` 替代缓存 `json.loads(json.dumps())`；`write_generation_shards()` 预分组 `O(N)` 替代 `O(S×N)`；`IndexStaging.publish()` 移除冗余 `deepcopy`；`structural_parser` 单次 UTF-8 编码复用；`tree_sitter_parser` 元组规范键去重；`java_regex_parser` 增加 `bisect_right` 行号索引；`graph.counts()` 按文件指纹缓存。
+- **清理空 `chunk_terms` 扫描**（`platform/retrieval.py`、`platform/knowledge_tasks.py`）：SQLite 仅在表存在且非空时执行删除。
+- **修复现网实测发现的 3 个关键问题**：
+  - `platform/retrieval.py` / `platform/knowledge_tasks.py`：`chunk_fts` 的 `chunk_id` 为 `UNINDEXED`，按 `chunk_id` 删除退化为 `O(M×N)` 全表扫描；改为按主键 `rowid` 删除（`O(log N)`），完全不相交的首次 ID 迁移单次按 `workspace_id` 清空。
+  - `platform/code_graph.py`：真实项目压缩 JS 等文件可能产出重复 `symbol id`，`write_code_graph_sqlite()` 改为 `INSERT OR REPLACE`（与 JSON `by_id` 后写覆盖语义一致）。
+  - `core/indexing/reindex.py`：将 `old_*.clear()` 改为重新绑定空列表，避免误清空 `WorkspaceStore._runtime_index_cache` 或调用方持有的列表。
+
 ## 6.0.0b24 — 通用代码图 SQLite 点查、解析缓存压缩与性能预算护栏 / SQLite code-graph lookup, compressed parse cache, and budget guards
 
 - **通用代码图迁移只读 SQLite 点查**：新增 `code-graph.db`（`Load-then-Index`、`auto_vacuum=INCREMENTAL`、256 MiB `mmap`），`query_code_graph()` 优先使用索引点查，兼容回退旧 `code-graph.json`。

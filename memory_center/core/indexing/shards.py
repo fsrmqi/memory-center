@@ -80,6 +80,14 @@ def write_generation_shards(
         service_dir.mkdir(parents=True, exist_ok=True)
         inherited_finished = time.perf_counter()
 
+        # 预分组一次（O(N)），避免 133 个服务反复线性扫描 6 份全量索引（O(S × N)）。
+        files_by_project = _group_by_project(file_index)
+        symbols_by_project = _group_by_project(symbol_index)
+        apis_by_project = _group_by_project(api_index)
+        feigns_by_project = _group_by_project(feign_index)
+        mq_by_project = _group_by_project(mq_index)
+        configs_by_project = _group_by_project(config_index)
+
         service_files: dict[str, str] = {}
         graph_jobs: list[tuple[Path, str]] = []
         for project in projects:
@@ -90,12 +98,12 @@ def write_generation_shards(
                 "schema_version": 1,
                 "generation": generation,
                 "project": project,
-                "files": _by_project(file_index, project),
-                "symbols": _by_project(symbol_index, project, path_key="file"),
-                "apis": _by_project(api_index, project, path_key="file"),
-                "feigns": _by_project(feign_index, project, path_key="file"),
-                "mq": _by_project(mq_index, project, path_key="file"),
-                "configs": _by_project(config_index, project),
+                "files": files_by_project.get(project, []),
+                "symbols": symbols_by_project.get(project, []),
+                "apis": apis_by_project.get(project, []),
+                "feigns": feigns_by_project.get(project, []),
+                "mq": mq_by_project.get(project, []),
+                "configs": configs_by_project.get(project, []),
             }
             _atomic_json(service_dir / f"{_safe_name(project)}.json", payload)
             graph_jobs.append((service_dir / f"{_safe_name(project)}.graph.db", project))
@@ -173,6 +181,15 @@ def cleanup_generations(store: WorkspaceStore, *, active_generation: str, previo
             for path in candidates:
                 shutil.rmtree(path, ignore_errors=True)
     return {"active_generation": active_generation, "retained": sorted(retained), "candidates": [path.name for path in candidates], "removed": len(candidates) if apply else 0}
+
+
+def _group_by_project(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in rows:
+        project = str(item.get("project", "") or "")
+        if project:
+            grouped.setdefault(project, []).append(item)
+    return grouped
 
 
 def _by_project(rows: list[dict[str, Any]], project: str, path_key: str = "path") -> list[dict[str, Any]]:

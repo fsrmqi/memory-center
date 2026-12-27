@@ -127,21 +127,47 @@ class PlatformStore:
 
     def publish(self, workspace_id, job_id, chunks, workspace_file, config_version):
         # 在进入 SQLite 写事务前完成分词和 JSON 序列化，避免长持全局写锁阻塞其它操作。
-        # SQLite 模式下写入原生 FTS5（替代千万级手工 B-Tree chunk_terms），PostgreSQL 保留原路径。
+        # SQLite 模式下按确定性 chunk_id 做增量同步（未变分块零分词、零 FTS5/chunks 重写）；
+        # PostgreSQL 保留原路径。
         from memory_center.platform.retrieval import (
+            has_chunk_fts,
             prepare_fts_rows,
             prepare_terms,
-            write_prepared_fts,
+            tokens,
+            write_delta_fts,
             write_prepared_terms,
         )
         use_fts5 = not self.db.url
         if use_fts5:
-            prepared_fts = prepare_fts_rows(workspace_id, job_id, chunks)
+            existing_fts_ids = set()
+            known_lengths = {}
+            with self.db.connection() as ro_conn:
+                if has_chunk_fts(ro_conn):
+                    existing_fts_ids = {
+                        row[0] for row in ro_conn.execute(
+                            'SELECT chunk_id FROM chunk_fts WHERE workspace_id=?', (workspace_id,)
+                        ).fetchall()
+                    }
+                for row in ro_conn.execute(
+                    'SELECT id, metadata FROM chunks WHERE workspace_id=?', (workspace_id,)
+                ).fetchall():
+                    try:
+                        meta = json.loads(row[1])
+                        if isinstance(meta, dict) and 'length' in meta:
+                            known_lengths[row[0]] = int(meta['length'])
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+            prepared_fts = prepare_fts_rows(
+                workspace_id, job_id, chunks,
+                skip_ids=existing_fts_ids, known_lengths=known_lengths,
+            )
+            prepared_fts_map = {row[0]: row for row in prepared_fts}
             prepared_terms = []
         else:
             prepared_terms = prepare_terms(workspace_id, job_id, chunks)
             prepared_terms.sort(key=lambda row: (row[0], row[3]))
             prepared_fts = []
+            prepared_fts_map = {}
         chunk_rows = [
             (chunk['id'], workspace_id, job_id, chunk['source_id'], chunk['content'],
              json.dumps(chunk['metadata'], ensure_ascii=False), chunk.get('profile', ''),
@@ -150,6 +176,7 @@ class PlatformStore:
         ]
         # Sort-Merge Bulk Load：按主键顺序排序后批量写入，将随机 B-Tree 页分裂转化为顺序追加。
         chunk_rows.sort(key=lambda row: row[0])
+        new_chunk_ids = {row[0] for row in chunk_rows}
         vector_rows = (
             [(str(chunk['embedding']), chunk['id']) for chunk in chunks if chunk.get('embedding')]
             if self.db.url else []
@@ -173,14 +200,64 @@ class PlatformStore:
                     if embedding_settings(self, workspace_id)['revision'] != job['embedding_settings_revision']:
                         raise CatalogError('EMBEDDING_SETTINGS_CHANGED', '项目向量设置已改变，未发布索引，请重新提交任务')
                 if use_fts5:
-                    write_prepared_fts(connection, workspace_id, prepared_fts)
+                    # 兜底处理写锁外快照到取锁之间被并发移除的 chunk_id。
+                    if has_chunk_fts(connection):
+                        live_fts_ids = {
+                            r[0] for r in connection.execute(
+                                'SELECT chunk_id FROM chunk_fts WHERE workspace_id=?', (workspace_id,)
+                            ).fetchall()
+                        }
+                    else:
+                        live_fts_ids = set()
+                    missing_for_fts = [
+                        c for c in chunks
+                        if c['id'] not in live_fts_ids and c['id'] not in prepared_fts_map
+                    ]
+                    for chunk in missing_for_fts:
+                        toks = tokens(chunk['content'])
+                        row_fts = (chunk['id'], workspace_id, job_id, ' '.join(toks))
+                        prepared_fts.append(row_fts)
+                        prepared_fts_map[chunk['id']] = row_fts
+                    write_delta_fts(connection, workspace_id, job_id, new_chunk_ids, prepared_fts)
+                    # chunks 表增量更新：仅删改变动行，未变行只原地推进 generation。
+                    existing_chunks = {
+                        r[0]: (r[1], r[2], r[3], r[4])
+                        for r in connection.execute(
+                            'SELECT id, source_id, metadata, profile, embedding FROM chunks WHERE workspace_id=?',
+                            (workspace_id,),
+                        ).fetchall()
+                    }
+                    keep_ids = set()
+                    to_insert_chunks = []
+                    for crow in chunk_rows:
+                        cid = crow[0]
+                        prev = existing_chunks.get(cid)
+                        if prev is not None and prev == (crow[3], crow[5], crow[6], crow[7]):
+                            keep_ids.add(cid)
+                        else:
+                            to_insert_chunks.append(crow)
+                    to_delete_ids = [(cid,) for cid in existing_chunks if cid not in keep_ids]
+                    for offset in range(0, len(to_delete_ids), 5000):
+                        connection.executemany(
+                            'DELETE FROM chunks WHERE id=?',
+                            to_delete_ids[offset:offset + 5000],
+                        )
+                    for offset in range(0, len(to_insert_chunks), 5000):
+                        connection.executemany(
+                            'INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)',
+                            to_insert_chunks[offset:offset + 5000],
+                        )
+                    if keep_ids:
+                        connection.execute(
+                            'UPDATE chunks SET generation=? WHERE workspace_id=? AND generation!=?',
+                            (job_id, workspace_id, job_id),
+                        )
                 else:
                     write_prepared_terms(connection, workspace_id, prepared_terms)
-                insert_sql = ('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)' if not self.db.url else
-                              '''INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding)
-                                 VALUES(?,?,?,?,?,?,?,?)''')
-                for offset in range(0, len(chunk_rows), 5000):
-                    connection.executemany(insert_sql, chunk_rows[offset:offset + 5000])
+                    insert_sql = '''INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding)
+                                    VALUES(?,?,?,?,?,?,?,?)'''
+                    for offset in range(0, len(chunk_rows), 5000):
+                        connection.executemany(insert_sql, chunk_rows[offset:offset + 5000])
                 if vector_rows:
                     for offset in range(0, len(vector_rows), 5000):
                         connection.executemany('UPDATE chunks SET vector_value=?::vector WHERE id=?',
@@ -205,7 +282,8 @@ class PlatformStore:
                 self._put(connection, 'index', index)
                 job.update(status='succeeded', progress=100, finished_at=now(), revision=job['revision'] + 1)
                 self._put(connection, 'job', job)
-                connection.execute('DELETE FROM chunks WHERE workspace_id=? AND generation!=?', (workspace_id, job_id))
+                if not use_fts5:
+                    connection.execute('DELETE FROM chunks WHERE workspace_id=? AND generation!=?', (workspace_id, job_id))
             finally:
                 if previous_cache is not None:
                     try:

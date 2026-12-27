@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -73,6 +74,11 @@ class GraphEdge:
     type: str
     confidence: float = 1.0
     metadata: dict[str, Any] | None = None
+
+
+_COUNTS_CACHE: dict[tuple[str, int, int, int, int], dict[str, int]] = {}
+_COUNTS_CACHE_LOCK = threading.Lock()
+_COUNTS_CACHE_MAX = 128
 
 
 class _GraphOperations:
@@ -271,6 +277,7 @@ class _GraphOperations:
                 for _index_name, ddl in secondary_indexes:
                     conn.execute(ddl)
             conn.commit()
+        self._invalidate_counts_cache()
 
     def upsert_node(self, node: GraphNode) -> None:
         self.bulk_write([node], [])
@@ -279,6 +286,7 @@ class _GraphOperations:
         self.bulk_write([], [edge])
 
     def bulk_write(self, nodes: Iterable[GraphNode], edges: Iterable[GraphEdge]) -> None:
+        self._invalidate_counts_cache()
         with self.connect() as conn:
             node_list = list(nodes)
             edge_list = list(edges)
@@ -988,11 +996,41 @@ class _GraphOperations:
                     "fts_elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
                 }
 
+    def _invalidate_counts_cache(self) -> None:
+        prefix = str(self.db_path)
+        with _COUNTS_CACHE_LOCK:
+            for key in [k for k in _COUNTS_CACHE if k[0] == prefix]:
+                _COUNTS_CACHE.pop(key, None)
+
+    def _counts_cache_key(self) -> tuple[str, int, int, int, int, int, int] | None:
+        try:
+            st = os.stat(self.db_path)
+        except OSError:
+            return None
+        try:
+            wal = os.stat(f"{self.db_path}-wal")
+            wal_sig = (wal.st_mtime_ns, wal.st_size)
+        except OSError:
+            wal_sig = (0, 0)
+        return (str(self.db_path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
+
     def counts(self) -> dict[str, int]:
+        cache_key = self._counts_cache_key()
+        if cache_key is not None:
+            with _COUNTS_CACHE_LOCK:
+                cached = _COUNTS_CACHE.get(cache_key)
+                if cached is not None:
+                    return dict(cached)
         with self.connect() as conn:
             nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
             edges = conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
-        return {"nodes": nodes, "edges": edges}
+        result = {"nodes": nodes, "edges": edges}
+        if cache_key is not None:
+            with _COUNTS_CACHE_LOCK:
+                if len(_COUNTS_CACHE) >= _COUNTS_CACHE_MAX:
+                    _COUNTS_CACHE.clear()
+                _COUNTS_CACHE[cache_key] = dict(result)
+        return result
 
     def community_projection(self, *, limit: int = 30) -> dict[str, list[dict[str, Any]]]:
         """Aggregate cross-project relationships and central nodes in SQLite.

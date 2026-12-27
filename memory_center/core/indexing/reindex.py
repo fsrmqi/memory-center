@@ -319,12 +319,13 @@ def _reindex_workspace_unlocked(
         merged_feign_index = feign_index
         merged_mq_index = mq_index
         merged_config_index = config_index
-    old_file_index.clear()
-    old_symbol_index.clear()
-    old_api_index.clear()
-    old_feign_index.clear()
-    old_mq_index.clear()
-    old_config_index.clear()
+    # 解除本地引用即可释放内存，避免原地 clear() 误清空 WorkspaceStore 缓存或调用方持有的列表。
+    old_file_index = []
+    old_symbol_index = []
+    old_api_index = []
+    old_feign_index = []
+    old_mq_index = []
+    old_config_index = []
     pending_feigns.clear()
 
     _report_progress(progress, "graph", 50, "正在构建契约、拓扑和知识图谱")

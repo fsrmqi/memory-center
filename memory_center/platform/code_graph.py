@@ -510,10 +510,12 @@ def write_code_graph_sqlite(directory: Path, graph: dict) -> Path:
                 line INTEGER NOT NULL, reason TEXT NOT NULL
             )'''
         )
-        conn.executemany('INSERT INTO cg_meta VALUES(?,?)', meta_rows)
+        conn.executemany('INSERT OR REPLACE INTO cg_meta VALUES(?,?)', meta_rows)
+        # 真实大项目可能存在同名重载/重复声明产生相同 symbol id，使用 INSERT OR REPLACE
+        # 与 JSON 路径 by_id = {s['id']: s for s in symbols} 的后写覆盖语义保持一致。
         for offset in range(0, len(symbol_rows), 50_000):
             conn.executemany(
-                'INSERT INTO cg_symbols VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT OR REPLACE INTO cg_symbols VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                 symbol_rows[offset:offset + 50_000],
             )
         for offset in range(0, len(edge_rows), 50_000):
@@ -656,6 +658,15 @@ def _query_code_graph_sqlite(db_path: Path, query: str, mode: str, limit: int) -
     return result
 
 
+def _clone_json_value(value):
+    """快速深拷贝 JSON 结构（仅复制 dict/list），避免缓存命中/写入时反复 json.dumps/loads。"""
+    if isinstance(value, dict):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_json_value(item) for item in value]
+    return value
+
+
 def query_code_graph(workspace_file, query, mode, limit=10):
     gen_dir = Path(workspace_file).parent
     cache_key = (str(gen_dir), query, mode, limit)
@@ -663,7 +674,7 @@ def query_code_graph(workspace_file, query, mode, limit=10):
         cached = _CG_QUERY_CACHE.get(cache_key)
         if cached is not None:
             _CG_QUERY_CACHE.move_to_end(cache_key)
-            return json.loads(json.dumps(cached))
+            return _clone_json_value(cached)
     db_path = gen_dir / 'code-graph.db'
     if db_path.is_file() and not db_path.is_symlink():
         result = _query_code_graph_sqlite(db_path, query, mode, limit)
@@ -711,7 +722,7 @@ def query_code_graph(workspace_file, query, mode, limit=10):
             result['negative_claim_allowed'] = (not links) and allowed
             result['negative_claim_reason'] = '' if links else reason
     with _CG_QUERY_CACHE_LOCK:
-        _CG_QUERY_CACHE[cache_key] = json.loads(json.dumps(result))
+        _CG_QUERY_CACHE[cache_key] = _clone_json_value(result)
         _CG_QUERY_CACHE.move_to_end(cache_key)
         while len(_CG_QUERY_CACHE) > _CG_QUERY_CACHE_MAX:
             _CG_QUERY_CACHE.popitem(last=False)

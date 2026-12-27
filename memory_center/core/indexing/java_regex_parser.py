@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import bisect
 import re
+import threading
 from typing import Any
 
 from .base import JavaParseResult
@@ -43,37 +45,41 @@ class RegexJavaParser:
 
     def parse(self, text: str, file_path: str) -> JavaParseResult:
         cleaned = _strip_comments(text)
-        package = _first_group(r"package\s+([\w\.]+)\s*;", cleaned)
-        imports = [
-            f"{'static ' if static else ''}{target}"
-            for static, target in re.findall(r"import\s+(static\s+)?([\w\.\*]+)\s*;", cleaned)
-        ]
-        classes, class_lines = _parse_type_declarations(cleaned, ("class", "enum", "record"))
-        interfaces, interface_lines = _parse_type_declarations(cleaned, ("interface",))
-        type_kinds = _parse_type_kinds(cleaned)
-        type_supertypes = _parse_type_supertypes(cleaned)
-        annotations = sorted(set(re.findall(r"@(\w+)(?:\(|\s|\n)", cleaned)))
+        prev_line_ctx = _install_line_index(cleaned)
+        try:
+            package = _first_group(r"package\s+([\w\.]+)\s*;", cleaned)
+            imports = [
+                f"{'static ' if static else ''}{target}"
+                for static, target in re.findall(r"import\s+(static\s+)?([\w\.\*]+)\s*;", cleaned)
+            ]
+            classes, class_lines = _parse_type_declarations(cleaned, ("class", "enum", "record"))
+            interfaces, interface_lines = _parse_type_declarations(cleaned, ("interface",))
+            type_kinds = _parse_type_kinds(cleaned)
+            type_supertypes = _parse_type_supertypes(cleaned)
+            annotations = sorted(set(re.findall(r"@(\w+)(?:\(|\s|\n)", cleaned)))
 
-        fields, field_types, field_lines = _parse_fields(cleaned)
-        generic_field_types = _parse_generic_field_types(cleaned)
-        constants = _parse_interface_constants(cleaned)
-        field_types.update(constants)
-        method_spans = _parse_method_spans(cleaned, type_names=classes)
-        iface_methods = _parse_interface_methods(cleaned)
-        method_spans.extend(iface_methods)
-        methods = sorted({item["name"] for item in method_spans})
-        method_signatures = _build_method_signatures(method_spans)
-        method_lines = {
-            item["name"]: int(item.get("line", 0) or 0)
-            for item in sorted(method_spans, key=lambda span: int(span.get("line", 0) or 0))
-            if item.get("name") and int(item.get("line", 0) or 0) > 0
-        }
-        method_variable_types = _parse_method_variable_types(cleaned, method_spans)
-        bean_injections = _parse_bean_injections(cleaned, classes, field_types)
-        method_calls = _parse_method_calls(cleaned, method_spans, field_types, generic_field_types)
-        dto_field_usages = _parse_dto_field_usages(cleaned, method_spans, field_types, generic_field_types)
-        config_usages = _parse_config_usages(cleaned)
-        data_resources = _parse_data_resources(cleaned)
+            fields, field_types, field_lines = _parse_fields(cleaned)
+            generic_field_types = _parse_generic_field_types(cleaned)
+            constants = _parse_interface_constants(cleaned)
+            field_types.update(constants)
+            method_spans = _parse_method_spans(cleaned, type_names=classes)
+            iface_methods = _parse_interface_methods(cleaned)
+            method_spans.extend(iface_methods)
+            methods = sorted({item["name"] for item in method_spans})
+            method_signatures = _build_method_signatures(method_spans)
+            method_lines = {
+                item["name"]: int(item.get("line", 0) or 0)
+                for item in sorted(method_spans, key=lambda span: int(span.get("line", 0) or 0))
+                if item.get("name") and int(item.get("line", 0) or 0) > 0
+            }
+            method_variable_types = _parse_method_variable_types(cleaned, method_spans)
+            bean_injections = _parse_bean_injections(cleaned, classes, field_types)
+            method_calls = _parse_method_calls(cleaned, method_spans, field_types, generic_field_types)
+            dto_field_usages = _parse_dto_field_usages(cleaned, method_spans, field_types, generic_field_types)
+            config_usages = _parse_config_usages(cleaned)
+            data_resources = _parse_data_resources(cleaned)
+        finally:
+            _LINE_INDEX_CTX.current = prev_line_ctx
 
         return JavaParseResult(
             package=package,
@@ -131,38 +137,42 @@ class RegexJavaParser:
         from tree-sitter; supplements use them as analysis context.
         """
         cleaned = _strip_comments(text)
-        constants = _parse_interface_constants(cleaned)
-        # Always run ``_parse_fields`` to keep supplements self-healing when
-        # tree-sitter under-reports fields (e.g. fake parsers in tests, or
-        # future Java syntax tree-sitter does not yet model). Tree-sitter
-        # field info still wins when provided.
-        _fields_local, regex_field_types, _field_lines = _parse_fields(cleaned)
-        # Downstream analyzers (``_parse_method_calls``,
-        # ``_parse_dto_field_usages``, ``_parse_bean_injections``) match
-        # legacy behaviour exactly only when they see the same field-type
-        # dict ``RegexJavaParser.parse`` historically built:
-        # ``field_types.update(constants)``. Mixing tree-sitter's
-        # ``field_types`` in changes the receivers/types these analyzers
-        # see and can introduce duplicate or shifted entries vs the legacy
-        # path. Keep the analyzer seed regex-only, and let the tree-sitter
-        # ``field_types`` be merged in at the final ``_merge_supplements``
-        # step instead.
-        seed_field_types: dict[str, str] = dict(regex_field_types)
-        seed_field_types.update(constants)
-        generic_field_types = _parse_generic_field_types(cleaned)
-        known_types = list(classes or _parse_type_declarations(cleaned, ("class", "enum", "record"))[0])
-        type_supertypes = _parse_type_supertypes(cleaned)
-        method_spans = _parse_method_spans(cleaned, type_names=known_types)
-        method_spans.extend(_parse_interface_methods(cleaned))
-        method_signatures = _build_method_signatures(method_spans)
-        method_variable_types = _parse_method_variable_types(cleaned, method_spans)
-        bean_injections = _parse_bean_injections(cleaned, list(classes or []), seed_field_types)
-        method_calls = _parse_method_calls(cleaned, method_spans, seed_field_types, generic_field_types)
-        dto_field_usages = _parse_dto_field_usages(
-            cleaned, method_spans, seed_field_types, generic_field_types
-        )
-        config_usages = _parse_config_usages(cleaned)
-        data_resources = _parse_data_resources(cleaned)
+        prev_line_ctx = _install_line_index(cleaned)
+        try:
+            constants = _parse_interface_constants(cleaned)
+            # Always run ``_parse_fields`` to keep supplements self-healing when
+            # tree-sitter under-reports fields (e.g. fake parsers in tests, or
+            # future Java syntax tree-sitter does not yet model). Tree-sitter
+            # field info still wins when provided.
+            _fields_local, regex_field_types, _field_lines = _parse_fields(cleaned)
+            # Downstream analyzers (``_parse_method_calls``,
+            # ``_parse_dto_field_usages``, ``_parse_bean_injections``) match
+            # legacy behaviour exactly only when they see the same field-type
+            # dict ``RegexJavaParser.parse`` historically built:
+            # ``field_types.update(constants)``. Mixing tree-sitter's
+            # ``field_types`` in changes the receivers/types these analyzers
+            # see and can introduce duplicate or shifted entries vs the legacy
+            # path. Keep the analyzer seed regex-only, and let the tree-sitter
+            # ``field_types`` be merged in at the final ``_merge_supplements``
+            # step instead.
+            seed_field_types: dict[str, str] = dict(regex_field_types)
+            seed_field_types.update(constants)
+            generic_field_types = _parse_generic_field_types(cleaned)
+            known_types = list(classes or _parse_type_declarations(cleaned, ("class", "enum", "record"))[0])
+            type_supertypes = _parse_type_supertypes(cleaned)
+            method_spans = _parse_method_spans(cleaned, type_names=known_types)
+            method_spans.extend(_parse_interface_methods(cleaned))
+            method_signatures = _build_method_signatures(method_spans)
+            method_variable_types = _parse_method_variable_types(cleaned, method_spans)
+            bean_injections = _parse_bean_injections(cleaned, list(classes or []), seed_field_types)
+            method_calls = _parse_method_calls(cleaned, method_spans, seed_field_types, generic_field_types)
+            dto_field_usages = _parse_dto_field_usages(
+                cleaned, method_spans, seed_field_types, generic_field_types
+            )
+            config_usages = _parse_config_usages(cleaned)
+            data_resources = _parse_data_resources(cleaned)
+        finally:
+            _LINE_INDEX_CTX.current = prev_line_ctx
         return JavaParseResult(
             type_supertypes=type_supertypes,
             method_signatures=method_signatures,
@@ -550,7 +560,25 @@ def _matching_brace_end(text: str, open_pos: int) -> int:
     return n
 
 
+_LINE_INDEX_CTX = threading.local()
+
+
+def _install_line_index(text: str):
+    prev = getattr(_LINE_INDEX_CTX, "current", None)
+    if len(text) >= 2048:
+        offsets: list[int] = []
+        idx = text.find("\n")
+        while idx != -1:
+            offsets.append(idx)
+            idx = text.find("\n", idx + 1)
+        _LINE_INDEX_CTX.current = (text, offsets)
+    return prev
+
+
 def _line_of(text: str, pos: int) -> int:
+    ctx = getattr(_LINE_INDEX_CTX, "current", None)
+    if ctx is not None and ctx[0] is text:
+        return bisect.bisect_right(ctx[1], pos - 1) + 1
     return text.count("\n", 0, pos) + 1
 
 

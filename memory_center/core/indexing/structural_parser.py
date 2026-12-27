@@ -119,8 +119,9 @@ class TreeSitterStructuralParser:
         if self.language_name == "vue":
             return _parse_vue(source, file_path)
         try:
+            source_bytes = source.encode("utf-8")
             with self._parse_lock:
-                tree = self._parser.parse(source.encode("utf-8"))
+                tree = self._parser.parse(source_bytes)
         except Exception:
             with self._diagnostics_lock:
                 self._fail_count += 1
@@ -128,10 +129,15 @@ class TreeSitterStructuralParser:
         walker = _WALKERS.get(self.language_name)
         if walker is None:
             return empty
-        result = walker(tree.root_node, source)
-        result.raw['parse_status'] = 'partial' if tree.root_node.has_error else 'parsed'
-        result.raw['syntax_errors'] = bool(tree.root_node.has_error)
-        _import_bindings(tree.root_node, source, result)
+        prev_ctx = getattr(_SOURCE_BYTES_CTX, "current", None)
+        _SOURCE_BYTES_CTX.current = (source, source_bytes)
+        try:
+            result = walker(tree.root_node, source)
+            result.raw['parse_status'] = 'partial' if tree.root_node.has_error else 'parsed'
+            result.raw['syntax_errors'] = bool(tree.root_node.has_error)
+            _import_bindings(tree.root_node, source, result)
+        finally:
+            _SOURCE_BYTES_CTX.current = prev_ctx
         with self._diagnostics_lock:
             self._parse_count += 1
         return result
@@ -139,19 +145,25 @@ class TreeSitterStructuralParser:
 
 # ── Walker helpers ──────────────────────────────────────────────────────────
 
+_SOURCE_BYTES_CTX = threading.local()
+
 
 def _node_text(node: Any, source: str) -> str:
     """Decode the slice of ``source`` covered by ``node``.
 
-    Tree-sitter exposes ``node.text`` (bytes) but the encoding round-trip
-    is wasteful when we already have the source string in hand. Slicing
-    by byte offset is exact because tree-sitter operates on the same
-    UTF-8 bytes.
+    Reuses the pre-encoded UTF-8 buffer captured once per ``parse()`` call so
+    large files are not re-encoded on every AST node.
     """
     if node is None:
         return ""
     try:
         start, end = node.start_byte, node.end_byte
+        ctx = getattr(_SOURCE_BYTES_CTX, "current", None)
+        if ctx is not None and ctx[0] is source:
+            return ctx[1][start:end].decode("utf-8", errors="replace")
+        raw = getattr(node, "text", None)
+        if isinstance(raw, (bytes, bytearray)):
+            return raw.decode("utf-8", errors="replace")
         return source.encode("utf-8")[start:end].decode("utf-8", errors="replace")
     except Exception:
         value = getattr(node, "text", b"")

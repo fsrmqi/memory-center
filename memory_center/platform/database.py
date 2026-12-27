@@ -1,6 +1,7 @@
 """SQLite/PG 连接适配；PG 控制面串行写锁保持目录冲突合同。"""
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -92,6 +93,65 @@ class Database:
     def __init__(self, data_dir: Path, url: str = ''):
         self.data_dir, self.url = data_dir, url
         self.path = data_dir / 'platform.db'
+        self._local = threading.local()
+
+    def _open_sqlite(self):
+        raw = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        raw.row_factory = sqlite3.Row
+        # 与 core/storage/pragmas.py 对齐：避免 4+ GiB 大库退化到 SQLite 默认 2 MiB 缓存
+        # 和 synchronous=FULL 导致随机 B-Tree 写入抖动与长时间 WAL 膨胀。
+        raw.execute('PRAGMA busy_timeout=10000')
+        raw.execute('PRAGMA synchronous=NORMAL')
+        raw.execute('PRAGMA cache_size=-65536')
+        raw.execute('PRAGMA temp_store=MEMORY')
+        raw.execute('PRAGMA mmap_size=268435456')
+        return raw
+
+    def _sqlite_identity(self):
+        try:
+            st = os.stat(self.path)
+            return (os.getpid(), str(self.path), st.st_dev, st.st_ino)
+        except OSError:
+            return (os.getpid(), str(self.path), 0, 0)
+
+    def _acquire_sqlite(self):
+        slot = getattr(self._local, 'conn_slot', None)
+        ident = self._sqlite_identity()
+        if slot is not None:
+            # 取出空闲连接（防止同线程嵌套 with connection() 触发事务重入）。
+            self._local.conn_slot = None
+            conn, cached_ident = slot
+            if cached_ident == ident:
+                return conn, ident, True
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return self._open_sqlite(), ident, True
+
+    def _release_sqlite(self, conn, ident, reusable):
+        if not reusable or ident != self._sqlite_identity():
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        if getattr(self._local, 'conn_slot', None) is None:
+            self._local.conn_slot = (conn, ident)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_thread_connection(self):
+        slot = getattr(self._local, 'conn_slot', None)
+        if slot is not None:
+            self._local.conn_slot = None
+            try:
+                slot[0].close()
+            except Exception:
+                pass
 
     @contextmanager
     def connection(self, write=False):
@@ -101,24 +161,19 @@ class Database:
                     raw.execute('SELECT pg_advisory_xact_lock(53002)')
                 yield PGConnection(raw)
         else:
-            raw = sqlite3.connect(self.path, timeout=10, isolation_level=None)
-            raw.row_factory = sqlite3.Row
-            # 与 core/storage/pragmas.py 对齐：避免 4+ GiB 大库退化到 SQLite 默认 2 MiB 缓存
-            # 和 synchronous=FULL 导致随机 B-Tree 写入抖动与长时间 WAL 膨胀。
-            raw.execute('PRAGMA busy_timeout=10000')
-            raw.execute('PRAGMA synchronous=NORMAL')
-            raw.execute('PRAGMA cache_size=-65536')
-            raw.execute('PRAGMA temp_store=MEMORY')
-            raw.execute('PRAGMA mmap_size=268435456')
+            raw, ident, reusable = self._acquire_sqlite()
             try:
                 raw.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
                 yield raw
                 raw.commit()
             except BaseException:
-                raw.rollback()
+                try:
+                    raw.rollback()
+                except Exception:
+                    reusable = False
                 raise
             finally:
-                raw.close()
+                self._release_sqlite(raw, ident, reusable)
 
     def initialize(self):
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -51,29 +51,90 @@ def has_chunk_fts(connection):
     ).fetchone() is not None
 
 
-def prepare_fts_rows(workspace_id, generation, chunks):
-    """在写锁外预分词并生成 FTS5 写入行，替代 2500 万行级手工 B-Tree chunk_terms。"""
-    rows = []
-    for chunk in chunks:
-        toks = tokens(chunk['content'])
-        chunk['metadata']['length'] = len(toks)
-        rows.append((chunk['id'], workspace_id, generation, ' '.join(toks)))
-    return rows
+def has_chunk_terms(connection):
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_terms'"
+    ).fetchone() is not None
 
 
-def write_prepared_fts(connection, workspace_id, prepared_rows):
+def _cleanup_legacy_chunk_terms(connection, workspace_id):
+    if has_chunk_terms(connection):
+        if connection.execute(
+            'SELECT 1 FROM chunk_terms WHERE workspace_id=? LIMIT 1', (workspace_id,)
+        ).fetchone() is not None:
+            connection.execute('DELETE FROM chunk_terms WHERE workspace_id=?', (workspace_id,))
+
+
+def ensure_chunk_fts(connection):
     if not has_chunk_fts(connection):
         connection.execute('''CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
             chunk_id UNINDEXED, workspace_id UNINDEXED, generation UNINDEXED, content,
             tokenize="unicode61 tokenchars '_'")''')
+
+
+def prepare_fts_rows(workspace_id, generation, chunks, *, skip_ids=None, known_lengths=None):
+    """在写锁外预分词并生成 FTS5 写入行，支持跳过内容未变的确定性 chunk_id。"""
+    rows = []
+    skip = skip_ids or ()
+    lengths = known_lengths or {}
+    for chunk in chunks:
+        chunk_id = chunk['id']
+        if chunk_id in skip and chunk_id in lengths:
+            chunk['metadata']['length'] = lengths[chunk_id]
+            continue
+        toks = tokens(chunk['content'])
+        chunk['metadata']['length'] = len(toks)
+        if chunk_id not in skip:
+            rows.append((chunk_id, workspace_id, generation, ' '.join(toks)))
+    return rows
+
+
+def write_prepared_fts(connection, workspace_id, prepared_rows):
+    ensure_chunk_fts(connection)
     connection.execute('DELETE FROM chunk_fts WHERE workspace_id=?', (workspace_id,))
-    # 顺带清理该工作区升级前遗留的旧 chunk_terms 行，避免无效数据长期占用空间。
-    connection.execute('DELETE FROM chunk_terms WHERE workspace_id=?', (workspace_id,))
+    _cleanup_legacy_chunk_terms(connection, workspace_id)
     for offset in range(0, len(prepared_rows), FTS_BATCH_SIZE):
         connection.executemany(
             'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
             prepared_rows[offset:offset + FTS_BATCH_SIZE],
         )
+
+
+def write_delta_fts(connection, workspace_id, generation, new_ids, prepared_rows):
+    """增量同步 FTS5：仅删除失效行与插入新增行，内容未变的分块零重写。
+
+    确定性 chunk_id 已包含 workspace_id、source_id 与 content 哈希；只要 ID 相同，
+    FTS5 中已有分词载荷必定字节等价。查询侧以 chunks.generation 为快照边界，
+    同一写事务内原子提交，因此无需重写未变行的 generation 列。
+    """
+    ensure_chunk_fts(connection)
+    _cleanup_legacy_chunk_terms(connection, workspace_id)
+    current_rows = connection.execute(
+        'SELECT rowid, chunk_id FROM chunk_fts WHERE workspace_id=?', (workspace_id,)
+    ).fetchall()
+    current_ids = {row[1] for row in current_rows}
+    kept_ids = current_ids & new_ids
+    obsolete_rowids = [(row[0],) for row in current_rows if row[1] not in new_ids]
+    # chunk_id 是 FTS5 UNINDEXED 列，按 chunk_id 删除会退化为 O(M×N) 全表扫描；
+    # 完全不相交（如旧随机 ID 首次迁移）时单次按 workspace_id 清空，否则严格按主键 rowid 删除（O(log N)）。
+    if current_rows and not kept_ids and len(prepared_rows) == len(new_ids):
+        connection.execute('DELETE FROM chunk_fts WHERE workspace_id=?', (workspace_id,))
+        to_insert = prepared_rows
+    else:
+        if obsolete_rowids:
+            for offset in range(0, len(obsolete_rowids), FTS_BATCH_SIZE):
+                connection.executemany(
+                    'DELETE FROM chunk_fts WHERE rowid=?',
+                    obsolete_rowids[offset:offset + FTS_BATCH_SIZE],
+                )
+        to_insert = [row for row in prepared_rows if row[0] not in current_ids]
+    if to_insert:
+        for offset in range(0, len(to_insert), FTS_BATCH_SIZE):
+            connection.executemany(
+                'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
+                to_insert[offset:offset + FTS_BATCH_SIZE],
+            )
+    return kept_ids
 
 
 def prepare_terms(workspace_id, generation, chunks):
@@ -144,17 +205,17 @@ class Retrieval:
                     if not self.store.db.url and index.get('term_backend') == 'fts5' and has_chunk_fts(connection):
                         match_expr = ' OR '.join(f'"{term}"' for term in terms)
                         rows = connection.execute(
-                            '''SELECT c.*, bm25(chunk_fts) AS fts_score
+                            '''SELECT c.id, c.workspace_id, c.generation, c.source_id, c.content, c.metadata,
+                                      bm25(chunk_fts) AS fts_score
                                FROM chunk_fts
                                JOIN chunks c ON c.id = chunk_fts.chunk_id
                                WHERE chunk_fts MATCH ?
                                  AND chunk_fts.workspace_id = ?
-                                 AND chunk_fts.generation = ?
                                  AND c.workspace_id = ?
                                  AND c.generation = ?
                                ORDER BY bm25(chunk_fts), c.id
                                LIMIT 500''',
-                            (match_expr, workspace_id, generation, workspace_id, generation),
+                            (match_expr, workspace_id, workspace_id, generation),
                         ).fetchall()
                         keyword_rows = [row for row in rows if visible(row)][:100]
                     else:

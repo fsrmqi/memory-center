@@ -146,13 +146,33 @@ class KnowledgeTasks:
                 field = "metadata::jsonb->>'kind'" if self.store.db.url else "json_extract(metadata,'$.kind')"
                 use_fts5 = not self.store.db.url and current.get('term_backend') == 'fts5'
                 if use_fts5:
-                    from memory_center.platform.retrieval import has_chunk_fts
+                    from memory_center.platform.retrieval import has_chunk_fts, has_chunk_terms
                     if has_chunk_fts(connection):
-                        connection.execute(
-                            f"DELETE FROM chunk_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')",
-                            (workspace_id,),
-                        )
-                connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
+                        old_non_code = {
+                            r[0] for r in connection.execute(
+                                f"SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code'",
+                                (workspace_id,),
+                            ).fetchall()
+                        }
+                        if old_non_code:
+                            del_rowids = [
+                                (r[0],) for r in connection.execute(
+                                    'SELECT rowid, chunk_id FROM chunk_fts WHERE workspace_id=?',
+                                    (workspace_id,),
+                                ).fetchall()
+                                if r[1] in old_non_code
+                            ]
+                            for offset in range(0, len(del_rowids), 5000):
+                                connection.executemany(
+                                    'DELETE FROM chunk_fts WHERE rowid=?',
+                                    del_rowids[offset:offset + 5000],
+                                )
+                    if has_chunk_terms(connection) and connection.execute(
+                        'SELECT 1 FROM chunk_terms WHERE workspace_id=? LIMIT 1', (workspace_id,)
+                    ).fetchone() is not None:
+                        connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
+                else:
+                    connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
                 connection.execute(f"DELETE FROM chunks WHERE workspace_id=? AND {field}!='code'", (workspace_id,))
                 for c in chunks:
                     connection.execute('INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding) VALUES(?,?,?,?,?,?,?,?)',

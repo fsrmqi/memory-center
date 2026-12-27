@@ -153,14 +153,28 @@ def source_files(root):
             yield path
 
 
-def split_text(text, metadata):
+def split_text(text, metadata, workspace_id=''):
     lines = text.splitlines()
     chunks = []
+    seen_ids = set()
     buffer, start, size, fenced = [], 1, 0, False
 
     def append_chunk(content, first, last, **position):
         if content.strip():
-            chunks.append({'id': identity('chunk'), 'source_id': metadata['source_id'],
+            if workspace_id:
+                col = position.get('column', 0)
+                end_col = position.get('end_column', 0)
+                key = f"{workspace_id}\x00{metadata['source_id']}\x00{first}\x00{last}\x00{col}\x00{end_col}\x00{content}"
+                chunk_id = 'chunk_' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:32]
+                if chunk_id in seen_ids:
+                    occ = 1
+                    while f"{chunk_id}_{occ}" in seen_ids:
+                        occ += 1
+                    chunk_id = f"{chunk_id}_{occ}"
+                seen_ids.add(chunk_id)
+            else:
+                chunk_id = identity('chunk')
+            chunks.append({'id': chunk_id, 'source_id': metadata['source_id'],
                            'content': content, 'metadata': dict(metadata, line=first, end_line=last, **position)})
 
     for number, line in enumerate(lines, 1):
@@ -550,7 +564,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             if _stat_tuple(st_before) == _stat_tuple(st_after):
                 new_stat_cache[str(path)] = (*_stat_tuple(st_before), digest)
             chunks.extend(split_text(text, {'kind': 'code', 'source_id': 'code:' + relative,
-                                           'path': relative, 'hash': digest}))
+                                           'path': relative, 'hash': digest},
+                                     workspace_id=workspace['workspace_id']))
             report('chunking', number, len(files))
         directory = data_dir / 'workspaces' / workspace['workspace_id'] / 'generations' / job_id
         directory.mkdir(parents=True, exist_ok=True)
@@ -608,7 +623,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             chunks.extend(split_text(item['content'], {'kind': kind, 'source_id': item['id'],
                           'source_revision': item['revision'], 'title': item['title'], 'owner': item.get('owner', ''),
                           **({k: item[k] for k in ['wiki_source_id', 'relative_path', 'hash', 'source_name']} |
-                             {'path': item['source_name'] + '/' + item['relative_path']} if item.get('wiki_source_id') else {})}))
+                             {'path': item['source_name'] + '/' + item['relative_path']} if item.get('wiki_source_id') else {})},
+                          workspace_id=workspace['workspace_id']))
         settings = store.list('model', limit=1)
         embedder = Embedder(settings[0] if settings else {})
         from memory_center.platform.project_embedding import embedding_settings, effective_embedding_mode
@@ -662,26 +678,39 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         if knowledge_signature != knowledge.signature(workspace['workspace_id']):
             raise CatalogError('WIKI_CHANGED', '知识或 Wiki 来源已变化，等待下一轮自动索引')
         report('publishing', 0, None, 'chunks')
+        post_publish_ms = {}
+        t_pub = time.monotonic()
         store.publish(workspace['workspace_id'], job_id, chunks, str(workspace_file), workspace['config_version'])
+        post_publish_ms['publish'] = round((time.monotonic() - t_pub) * 1000, 1)
+        t_stat = time.monotonic()
         _save_stat_cache(stat_cache_file, fresh_stat)
+        post_publish_ms['stat_cache_save'] = round((time.monotonic() - t_stat) * 1000, 1)
         # 只读性能预算与空间健康护栏：仅记录告警，不中断已成功发布的索引。
+        t_budget = time.monotonic()
+        budget_warnings = []
         try:
             from memory_center.platform.health_budget import evaluate_job_budget, inspect_database_budget
             finished_job = store.get('job', job_id)
             budget_warnings = evaluate_job_budget(finished_job)
             db_health = inspect_database_budget(db)
             budget_warnings.extend(db_health.get('warnings', []))
-            if budget_warnings:
-                store.update('job', job_id, {'budget_warnings': budget_warnings})
         except Exception:
             pass
+        post_publish_ms['health_budget'] = round((time.monotonic() - t_budget) * 1000, 1)
         # 只在发布成功后维护缓存：失败或取消的索引不应改动跨代际的缓存目录。
+        tail_updates = {'post_publish_ms': post_publish_ms}
+        if budget_warnings:
+            tail_updates['budget_warnings'] = budget_warnings
         if cache_budget:
-            store.update('job', job_id, {'parse_cache': {'budget_bytes': cache_budget,
-                                                         **enforce_budget(cache_root, cache_budget)}})
+            t_pc = time.monotonic()
+            tail_updates['parse_cache'] = {'budget_bytes': cache_budget, **enforce_budget(cache_root, cache_budget)}
+            post_publish_ms['parse_cache_enforce'] = round((time.monotonic() - t_pc) * 1000, 1)
         if embedding_budget:
-            store.update('job', job_id, {'embedding_cache': {'budget_bytes': embedding_budget,
-                                                             **enforce_budget(embedding_cache_root, embedding_budget)}})
+            t_ec = time.monotonic()
+            tail_updates['embedding_cache'] = {'budget_bytes': embedding_budget, **enforce_budget(embedding_cache_root, embedding_budget)}
+            post_publish_ms['embedding_cache_enforce'] = round((time.monotonic() - t_ec) * 1000, 1)
+        post_publish_ms['total'] = round((time.monotonic() - t_pub) * 1000, 1)
+        store.update('job', job_id, tail_updates)
     except Exception as exc:
         current = store.get('job', job_id)
         if current['status'] == 'running':

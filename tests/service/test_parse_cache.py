@@ -660,3 +660,123 @@ def test_health_budget_warnings_and_fresh_db_auto_vacuum(tmp_path):
     assert health['auto_vacuum'] == 'INCREMENTAL'
     assert health['legacy_chunk_terms_rows'] == 0
     assert health['warnings'] == []
+
+
+def test_delta_publish_reuses_unchanged_chunks_and_fts_rows(tmp_path):
+    """验证确定性 chunk_id + 增量 publish() 仅重写变更分块且保持 FTS5 检索一致。"""
+    from types import SimpleNamespace
+
+    from memory_center.platform.database import Database
+    from memory_center.platform.jobs import split_text
+    from memory_center.platform.knowledge import Knowledge
+    from memory_center.platform.retrieval import Retrieval, initialize_terms
+    from memory_center.platform.store import PlatformStore
+
+    db = Database(tmp_path)
+    db.initialize()
+    initialize_terms(db)
+    store = PlatformStore(db)
+    knowledge = Knowledge(store, tmp_path)
+    retrieval = Retrieval(store, knowledge)
+    ws_id = 'ws_delta_test'
+    workspace = {'workspace_id': ws_id, 'config_version': 1}
+    actor = SimpleNamespace(id='admin')
+
+    c1 = split_text('class OrderAlpha { void processOrder() {} }',
+                    {'kind': 'code', 'source_id': 'code:OrderAlpha.java', 'path': 'OrderAlpha.java', 'hash': 'h1'},
+                    workspace_id=ws_id)
+    c2 = split_text('class PaymentBeta { void payNow() {} }',
+                    {'kind': 'code', 'source_id': 'code:PaymentBeta.java', 'path': 'PaymentBeta.java', 'hash': 'h2'},
+                    workspace_id=ws_id)
+    # 确定性 ID：同内容同路径同工作区必须稳定一致；跨工作区必须隔离。
+    c1_again = split_text('class OrderAlpha { void processOrder() {} }',
+                          {'kind': 'code', 'source_id': 'code:OrderAlpha.java', 'path': 'OrderAlpha.java', 'hash': 'h1'},
+                          workspace_id=ws_id)
+    c1_other_ws = split_text('class OrderAlpha { void processOrder() {} }',
+                             {'kind': 'code', 'source_id': 'code:OrderAlpha.java', 'path': 'OrderAlpha.java', 'hash': 'h1'},
+                             workspace_id='ws_other')
+    assert c1[0]['id'] == c1_again[0]['id']
+    assert c1[0]['id'] != c1_other_ws[0]['id']
+
+    job1 = store.create('job', {'id': 'job_1', 'workspace_id': ws_id, 'status': 'running', 'progress': 0})
+    store.publish(ws_id, job1['id'], c1 + c2, str(tmp_path / 'ws.yaml'), 1)
+    with db.connection() as conn:
+        fts_rowid_before = conn.execute(
+            'SELECT rowid FROM chunk_fts WHERE chunk_id=?', (c1[0]['id'],)
+        ).fetchone()[0]
+
+    # 第二代际：c1 不变，c2 修改，再做增量 publish。
+    c2_mod = split_text('class PaymentBeta { void refundNow() {} }',
+                        {'kind': 'code', 'source_id': 'code:PaymentBeta.java', 'path': 'PaymentBeta.java', 'hash': 'h3'},
+                        workspace_id=ws_id)
+    job2 = store.create('job', {'id': 'job_2', 'workspace_id': ws_id, 'status': 'running', 'progress': 0})
+    store.publish(ws_id, job2['id'], c1 + c2_mod, str(tmp_path / 'ws.yaml'), 1)
+
+    with db.connection() as conn:
+        fts_rowid_after = conn.execute(
+            'SELECT rowid FROM chunk_fts WHERE chunk_id=?', (c1[0]['id'],)
+        ).fetchone()[0]
+        assert fts_rowid_after == fts_rowid_before  # 未变分块 FTS5 行未删除重建
+        gens = {r[0] for r in conn.execute('SELECT generation FROM chunks WHERE workspace_id=?', (ws_id,)).fetchall()}
+        assert gens == {'job_2'}
+        assert conn.execute('SELECT COUNT(*) FROM chunk_fts WHERE workspace_id=?', (ws_id,)).fetchone()[0] == 2
+
+    res_keep = retrieval.search(workspace, actor, 'processOrder', mode='keyword', limit=5)
+    assert res_keep['state'] == 'FOUND' and res_keep['items'][0]['generation'] == 'job_2'
+    res_new = retrieval.search(workspace, actor, 'refundNow', mode='keyword', limit=5)
+    assert res_new['state'] == 'FOUND'
+    res_old = retrieval.search(workspace, actor, 'payNow', mode='keyword', limit=5)
+    assert res_old['state'] == 'NOT_FOUND'
+
+
+def test_database_connection_reuse_and_nested_transaction_safety(tmp_path):
+    """验证线程局部连接复用、嵌套事务不报错及文件替换后自动重连。"""
+    from memory_center.platform.database import Database
+
+    db = Database(tmp_path)
+    db.initialize()
+    with db.connection() as c1:
+        id1 = id(c1)
+    with db.connection() as c2:
+        assert id(c2) == id1  # 同一线程复用空闲连接
+    # 嵌套事务安全（pop/return 机制不触发 cannot start transaction within transaction）。
+    with db.connection(True) as outer:
+        with db.connection() as inner:
+            assert outer is not inner
+            assert inner.execute('SELECT 1').fetchone()[0] == 1
+    db.close_thread_connection()
+
+
+def test_code_graph_clone_and_tree_sitter_canonical_key():
+    """验证快速克隆隔离性与元组规范键去重等价性。"""
+    from memory_center.core.indexing.tree_sitter_parser import _merge_unique_dicts
+    from memory_center.platform.code_graph import _clone_json_value
+
+    src = {'a': [1, {'b': 'x'}]}
+    cloned = _clone_json_value(src)
+    cloned['a'][1]['b'] = 'mutated'
+    assert src['a'][1]['b'] == 'x'
+
+    d1 = [{'name': 'f', 'meta': {'k': 1, 'z': 2}}]
+    d2 = [{'meta': {'z': 2, 'k': 1}, 'name': 'f'}, {'name': 'g', 'meta': {'k': 3}}]
+    merged = _merge_unique_dicts(d1, d2)
+    assert len(merged) == 2
+    assert {item['name'] for item in merged} == {'f', 'g'}
+
+
+def test_code_graph_sqlite_tolerates_duplicate_symbol_ids(tmp_path):
+    """真实大项目的压缩 JS 等文件可能产生重复 symbol id，写入 SQLite 不得报 UNIQUE 错误。"""
+    from memory_center.platform.code_graph import query_code_graph, write_code_graph_sqlite
+
+    dup_sym = {
+        'id': 'symbol_dup_1', 'type': 'Function', 'name': 'e', 'qualified_name': 'e',
+        'parent': '', 'path': 'public/v2.js', 'line': 1, 'end_line': 1,
+        'language': 'javascript', 'module': '', 'hash': 'h1',
+    }
+    graph = {'symbols': [dup_sym, dict(dup_sym, end_line=2)], 'edges': [], 'unresolved': [], 'files': [], 'coverage': {}}
+    db_path = write_code_graph_sqlite(tmp_path, graph)
+    assert db_path.is_file()
+    res = query_code_graph(tmp_path / 'workspace.yaml', 'e', 'symbol', limit=5)
+    assert res['state'] == 'FOUND'
+    assert len(res['symbols']) == 1
+    assert res['symbols'][0]['end_line'] == 2

@@ -93,13 +93,10 @@ class IndexStaging:
     def publish(self, *, publication: dict[str, str] | None = None) -> None:
         """Atomically commit all staged intermediates into the canonical store."""
         with self._lock:
-            payloads = [(name, copy.deepcopy(value)) for name, value in sorted(self._overlay.items())]
+            payloads = [(name, self._overlay[name]) for name in sorted(self._overlay.keys())]
+            self._overlay.clear()
         if payloads:
             self._store.publish_generation_payloads(payloads, publication=publication)
-        # Diagnostics written through during the run stay as-is; staged
-        # overlays are cleared after commit (they are no longer authoritative).
-        with self._lock:
-            self._overlay.clear()
 
     # -- introspection -------------------------------------------------
 

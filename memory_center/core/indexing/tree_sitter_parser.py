@@ -481,11 +481,24 @@ def _merge_unique_strings(primary: list[str], secondary: list[str]) -> list[str]
     return merged
 
 
+def _canonical_key(value: Any) -> Any:
+    """将 dict/list 转为可哈希的规范元组键，避免 json.dumps(sort_keys=True) 的序列化开销。"""
+    if isinstance(value, dict):
+        return ("d", tuple((str(k), _canonical_key(value[k])) for k in sorted(value)))
+    if isinstance(value, list):
+        return ("l", tuple(_canonical_key(item) for item in value))
+    if isinstance(value, tuple):
+        return ("t", tuple(_canonical_key(item) for item in value))
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return (type(value).__name__, value)
+    return ("o", str(value))
+
+
 def _merge_unique_dicts(primary: list[dict[str, Any]], secondary: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: set[Any] = set()
     for item in primary + secondary:
-        key = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+        key = _canonical_key(item)
         if key in seen:
             continue
         seen.add(key)

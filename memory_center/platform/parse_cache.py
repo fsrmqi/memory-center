@@ -98,40 +98,47 @@ def configured_budget_bytes(env: Mapping[str, str] | None = None, source_bytes: 
 def enforce_budget(directory: str | Path, max_bytes: int = DEFAULT_MAX_BYTES) -> dict[str, int]:
     """按最近使用时间淘汰，把缓存目录压回字节预算内。
 
-    命中会刷新时间戳（见 :meth:`ParseCache.get`），所以一轮索引结束后，
-    **仍在用的**条目时间都是新的、**已不再被任何文件引用的**条目（源码改过或
-    删掉的旧内容）时间停在最后一次被读到的时刻，先于在用条目被淘汰。预算足够时
-    不做任何删除。
+    使用 ``os.scandir`` 复用目录项元数据（避免 6 万级文件重复构造 ``Path`` 与额外
+    ``lstat`` 系统调用）。预算足够时不做任何排序或删除。
     """
     root = Path(directory)
     outcome = {"evicted": 0, "freed_bytes": 0, "remaining_bytes": 0, "kept": 0}
     if max_bytes <= 0 or not root.is_dir():
         return outcome
-    entries: list[tuple[float, int, Path]] = []
+    entries: list[tuple[float, int, str]] = []
     total = 0
-    for parent, _dirs, files in os.walk(root, followlinks=False):
-        for name in files:
-            if not name.endswith(".json") or name.startswith(".tmp-"):
-                continue
-            path = Path(parent) / name
-            if path.is_symlink():
-                continue
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            entries.append((stat.st_mtime, stat.st_size, path))
-            total += stat.st_size
+    stack = [str(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if not name.endswith(".json") or name.startswith(".tmp-"):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append((stat.st_mtime, stat.st_size, entry.path))
+                    total += stat.st_size
+        except OSError:
+            continue
     outcome["kept"] = len(entries)
     outcome["remaining_bytes"] = total
     if total <= max_bytes:
         return outcome
     entries.sort(key=lambda item: item[0])
-    for _mtime, size, path in entries:
+    for _mtime, size, path_str in entries:
         if total <= max_bytes:
             break
         try:
-            path.unlink()
+            os.unlink(path_str)
         except OSError:
             continue
         total -= size
