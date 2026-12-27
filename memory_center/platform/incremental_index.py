@@ -6,27 +6,35 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from memory_center import __version__
 from memory_center.core.foundation.catalog import CatalogError
 
 SCHEMA = 1
+# Preserve the existing b17 signature across UI and service releases.
+# Bump when parser output, ownership or persisted graph semantics change.
+FACTS_VERSION = '6.0.0b17'
 
 
 def source_manifest(root, workspace, digests, owned):
     owners = {str(p): key for key, paths in owned.items() for p in paths}
     entries = {Path(path).relative_to(root).as_posix(): {'hash': digest, 'service': owners.get(path, '')}
                for path, digest in digests.items()}
-    config = {'root': str(root), 'services': workspace['services'], 'schema': SCHEMA, 'engine': __version__}
+    config = {'root': str(root), 'services': workspace['services'], 'schema': SCHEMA, 'engine': FACTS_VERSION}
     return {'schema': SCHEMA, 'config': hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(), 'files': entries}
 
 
 def plan_incremental(previous, current, services):
-    if not previous or previous.get('schema') != SCHEMA or previous.get('config') != current['config']:
+    if not previous or previous.get('schema') != SCHEMA:
         return {'mode': 'full', 'reason': '基线缺失或配置／分析器版本变化', 'changed_services': list(services), 'reused_services': [],
                 'added_files': len(current['files']), 'modified_files': 0, 'deleted_files': 0, 'changed_paths': list(current['files'])}
     old, new = previous['files'], current['files']
     added, removed = set(new) - set(old), set(old) - set(new)
     changed = {p for p in set(old) & set(new) if old[p] != new[p]}
+    if previous.get('config') != current['config']:
+        # Full rebuild scope and the actual number of source edits are independent.
+        return {'mode': 'full', 'reason': '配置或分析器版本变化',
+                'changed_services': list(services), 'reused_services': [],
+                'added_files': len(added), 'modified_files': len(changed), 'deleted_files': len(removed),
+                'changed_paths': list(new)}
     paths = sorted(added | removed | changed)
     owners = {row['service'] for p in paths for row in (old.get(p), new.get(p)) if row}
     # 根级共享配置或资料不属于某个服务时保守重算所有服务。

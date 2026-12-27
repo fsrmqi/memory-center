@@ -135,3 +135,12 @@ def test_only_changed_service_parsed_and_global_graph_matches_cold(service, monk
         with sqlite3.connect(directory/'graph/graph.db') as db:
             return db.execute('SELECT source_id,target_id,type FROM edges ORDER BY source_id,target_id,type').fetchall()
     assert edges(delta)==edges(cold)
+
+
+def test_full_rebuild_counts_actual_source_edits():
+    old = {'schema': 1, 'config': 'old', 'files': {'same': 1, 'edited': 1, 'gone': 1}}
+    new = {'schema': 1, 'config': 'new', 'files': {'same': 1, 'edited': 2, 'new': 1}}
+    plan = plan_incremental(old, new, ['a', 'b'])
+    assert plan['mode'] == 'full'
+    assert plan['changed_services'] == ['a', 'b']
+    assert (plan['added_files'], plan['modified_files'], plan['deleted_files']) == (1, 1, 1)
