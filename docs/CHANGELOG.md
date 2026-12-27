@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b22 — 零拷贝无变化复用与 stat-cache / Zero-copy unchanged fast-path and stat-cache
+
+- 新增工作区级 `stat-cache.json`（`(mtime_ns, size) -> sha256`，保留 2 秒 `racy` 防护窗口），消除无变化确认和发布前复查的重复全盘读取。
+- 源码、配置、Wiki、向量设置与 `term_backend` 均无变化时走零拷贝快速通道：不再拷贝 `graph.db`，不再重写 `chunks` / `chunk_fts`，秒级完成确认并保留原生效代际。
+- Add workspace-level `stat-cache.json` (`(mtime_ns, size) -> sha256` with a 2-second racy-git guard) to eliminate redundant full-disk reads on unchanged checks and pre-publish validation.
+- Short-circuit `run_index()` on unchanged source, config, Wiki, embedding settings, and `term_backend` without copying `graph.db` or rewriting `chunks`/`chunk_fts`.
+
 ## 6.0.0b21 — SQLite 原生 FTS5 检索与发布提速 / Native SQLite FTS5 search and publish speedup
 
 - SQLite 模式将 `chunk_terms`（大项目可达 2,500 万行手工 B-Tree、撑大 `platform.db` 至 4.7 GiB）迁移为原生 `chunk_fts`（FTS5，`unicode61 tokenchars '_'` + 预分词保留中文二元词），`index.term_backend` 标记为 `fts5`；发布时自动清理该工作区遗留的旧 `chunk_terms` 行。

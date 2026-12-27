@@ -235,6 +235,77 @@ def stop_process(process, force=False):
     process.kill() if force else process.terminate()
 
 
+def _load_stat_cache(path: Path) -> dict[str, tuple[int, int, str]]:
+    """读取工作区级 stat-cache（path -> (mtime_ns, size, sha256)）；损坏时安全降级为空。"""
+    import json
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, tuple[int, int, str]] = {}
+        for key, value in raw.items():
+            if (isinstance(key, str) and isinstance(value, list) and len(value) == 3
+                    and isinstance(value[0], int) and isinstance(value[1], int) and isinstance(value[2], str)):
+                out[key] = (value[0], value[1], value[2])
+        return out
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_stat_cache(path: Path, cache: dict[str, tuple[int, int, str]]) -> None:
+    """原子落盘 stat-cache，写入失败不影响索引结果。"""
+    import json
+    import tempfile
+    tmp = ''
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({k: [v[0], v[1], v[2]] for k, v in cache.items()}, ensure_ascii=False)
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=str(path.parent),
+                                         prefix='.tmp-stat-', suffix='.json', delete=False) as handle:
+            handle.write(payload)
+            tmp = handle.name
+        os.replace(tmp, path)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+_RACY_WINDOW_NS = 2_000_000_000  # 2 秒 racy-git 防护窗口
+
+
+def _digest_with_stat_cache(
+    files,
+    stat_cache: dict[str, tuple[int, int, str]],
+    *,
+    now_ns: int | None = None,
+) -> tuple[dict[str, str], dict[str, tuple[int, int, str]]]:
+    """按 (mtime_ns, size) 复用内容哈希；命中且不在 racy 窗口内时零文件读取。"""
+    stamp = time.time_ns() if now_ns is None else now_ns
+    digests: dict[str, str] = {}
+    updated: dict[str, tuple[int, int, str]] = {}
+    for path in files:
+        key = str(path)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        cached = stat_cache.get(key)
+        is_racy = abs(stamp - st.st_mtime_ns) < _RACY_WINDOW_NS
+        if cached is not None and not is_racy and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            digest = cached[2]
+        else:
+            text = path.read_text(encoding='utf-8', errors='replace')
+            digest = hashlib.sha256(text.encode()).hexdigest()
+        digests[key] = digest
+        updated[key] = (st.st_mtime_ns, st.st_size, digest)
+    return digests, updated
+
+
 def run_index(data_dir, database_url, workspace, job_id, limits=None, file_workers=0):
     """子进程内装配旧事实引擎；派生 YAML 位于新服务 generation，绝不读源码旧配置。
 
@@ -259,6 +330,9 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
     # 解析缓存落在**工作区级**目录，不在 generation 内：generation 会被 prune 清理，
     # 而缓存必须跨代际存活，「只改了几个文件的再次索引」才能跳过其余文件的解析。
     cache_root = data_dir / 'workspaces' / workspace['workspace_id'] / 'parse-cache'
+    stat_cache_file = data_dir / 'workspaces' / workspace['workspace_id'] / 'stat-cache.json'
+    stat_cache = _load_stat_cache(stat_cache_file)
+    new_stat_cache: dict[str, tuple[int, int, str]] = {}
     # 向量缓存同样放在工作区目录下、跨代际存活：热跑时块内容不变，命中的块直接复用
     # 上一代算出的向量，一次模型请求都不发。
     embedding_cache_root = data_dir / 'workspaces' / workspace['workspace_id'] / 'embedding-cache'
@@ -273,6 +347,73 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         # 默认完整扫描；仅当超过软上限且未显式批准时才拒绝，且不发布任何索引。
         report('scanning')
         files = scan_source_files(root, limits, report)
+        import json
+
+        services = [ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']]
+        config = WorkspaceConfig(workspace=workspace['workspace_id'], root=str(root), services=services)
+        # 零拷贝 unchanged 快速通道：源码、配置、Wiki、向量设置与 term_backend 全一致时，
+        # 直接复用现有生效代际（不拷贝 5 GiB graph.db、不重写 12.8 万 chunks/chunk_fts）。
+        try:
+            active_index = store.get('index', workspace['workspace_id'])
+        except CatalogError:
+            active_index = None
+        if active_index is not None and active_index.get('config_version') == workspace['config_version']:
+            prev_dir = Path(active_index['workspace_file']).parent
+            prev_manifest_file = prev_dir / 'source-manifest.json'
+            term_backend_ready = bool(database_url) or active_index.get('term_backend') == 'fts5'
+            if term_backend_ready and prev_manifest_file.is_file() and not prev_manifest_file.is_symlink():
+                try:
+                    prev_manifest = json.loads(prev_manifest_file.read_text(encoding='utf-8'))
+                    fast_digests, fast_stat = _digest_with_stat_cache(files, stat_cache)
+                    owned_fast = assign_services(config, files)
+                    from memory_center.platform.incremental_index import plan_incremental, source_manifest
+                    curr_manifest = source_manifest(root, workspace, fast_digests, owned_fast)
+                    fast_plan = plan_incremental(prev_manifest, curr_manifest, [s.name for s in services])
+                    if fast_plan['mode'] == 'unchanged':
+                        wiki_sig_fast = WikiSources(store).signature(workspace['workspace_id'])
+                        if wiki_sig_fast == active_index.get('wiki_signature', ''):
+                            model_rows = store.list('model', limit=1)
+                            embedder_fast = Embedder(model_rows[0] if model_rows else {})
+                            from memory_center.platform.project_embedding import (
+                                effective_embedding_mode,
+                                embedding_settings,
+                            )
+                            proj_emb_fast = embedding_settings(store, workspace['workspace_id'])
+                            emb_mode_fast = effective_embedding_mode(proj_emb_fast, embedder_fast.enabled)
+                            emb_profile_fast = embedder_fast.profile if emb_mode_fast != 'off' else ''
+                            if (
+                                emb_mode_fast == active_index.get('embedding_mode', 'off')
+                                and proj_emb_fast['revision'] == active_index.get('embedding_settings_revision', 0)
+                                and emb_profile_fast == active_index.get('embedding_profile', '')
+                            ):
+                                # 复核一次源码（走 stat-cache，命中时仅做 stat() 零读盘），
+                                # 防止模型/设置读取期间源码发生变更却误报 unchanged。
+                                recheck_digests, fast_stat = _digest_with_stat_cache(files, fast_stat)
+                                if recheck_digests != fast_digests:
+                                    raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
+                                _save_stat_cache(stat_cache_file, fast_stat)
+                                fast_plan_summary = {
+                                    k: v for k, v in fast_plan.items() if k != 'changed_paths'
+                                }
+                                fast_plan_summary['baseline_generation'] = active_index['generation']
+                                fast_plan_summary['fast_path'] = True
+                                store.update('job', job_id, {
+                                    'status': 'succeeded',
+                                    'phase': 'publishing',
+                                    'progress': 100,
+                                    'detail': '源码、知识与配置均无变化，已零拷贝复用当前生效索引',
+                                    'incremental': fast_plan_summary,
+                                    'wiki_signature': wiki_sig_fast,
+                                    'embedding_mode': emb_mode_fast,
+                                    'embedding_settings_revision': proj_emb_fast['revision'],
+                                    'embedding_profile': emb_profile_fast,
+                                    'finished_at': now(),
+                                })
+                                return
+                except CatalogError:
+                    raise
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
         # 缓存预算按**可解析源码规模**自适应：载荷约为源码的 6 倍，固定 512 MiB 会让
         # 大工作区每轮都淘汰刚写下的条目。显式设置 MEMORY_CENTER_PARSE_CACHE_MB 时
         # （含 0 关闭）以它为准，故这里只在未设置 env 时受益。
@@ -295,6 +436,11 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             # 同一份源码不再被「切块」与「解析」各读一遍、各算一次哈希。
             digest = hashlib.sha256(text.encode()).hexdigest()
             source_digests[str(path)] = digest
+            try:
+                st = path.stat()
+                new_stat_cache[str(path)] = (st.st_mtime_ns, st.st_size, digest)
+            except OSError:
+                pass
             chunks.extend(split_text(text, {'kind': 'code', 'source_id': 'code:' + relative,
                                            'path': relative, 'hash': digest}))
             report('chunking', number, len(files))
@@ -389,7 +535,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         for chunk, vector in zip(selected, vectors, strict=True):
             chunk.update(profile=embedder.profile, embedding=vector)
         fresh_files = scan_source_files(root, limits)
-        fresh_digests = {str(path): hashlib.sha256(path.read_text(encoding='utf-8', errors='replace').encode()).hexdigest() for path in fresh_files}
+        fresh_digests, fresh_stat = _digest_with_stat_cache(fresh_files, new_stat_cache)
         if fresh_digests != source_digests:
             raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
         current = catalog.get(workspace['workspace_id'])
@@ -399,6 +545,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             raise CatalogError('WIKI_CHANGED', 'Wiki 来源已变化，等待下一轮自动索引')
         report('publishing', 0, None, 'chunks')
         store.publish(workspace['workspace_id'], job_id, chunks, str(workspace_file), workspace['config_version'])
+        _save_stat_cache(stat_cache_file, fresh_stat)
         # 只在发布成功后维护缓存：失败或取消的索引不应改动跨代际的缓存目录。
         if cache_budget:
             store.update('job', job_id, {'parse_cache': {'budget_bytes': cache_budget,

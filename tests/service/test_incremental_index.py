@@ -47,7 +47,9 @@ def test_cold_warm_delta_and_delete(service, monkeypatch):
     snapshot = stable_snapshot()
     warm, second = build(platform, space)
     assert warm['incremental']['mode'] == 'unchanged' and len(calls) == 1
-    assert (first/'graph/graph.db').stat().st_ino != (second/'graph/graph.db').stat().st_ino
+    assert warm['incremental'].get('fast_path') is True
+    # 零拷贝快速通道直接复用上一代只读 graph.db，避免无变化时重复拷贝与全量重写。
+    assert (first/'graph/graph.db').stat().st_ino == (second/'graph/graph.db').stat().st_ino
     root = Path(space['root'])
     source = root/'Entry.java'
     source.write_text('package demo; public class Entry { public void changed() {} }')
@@ -109,6 +111,33 @@ def test_service_level_config_invalidation_only_rebuilds_changed_service():
     ws_removed = {'services': [ws_v1['services'][0]]}
     m_rem = source_manifest(root, ws_removed, digests, {'a': [str(root / 'a' / 'X.java')]})
     assert plan_incremental(m1, m_rem, ['a'])['mode'] == 'full'
+
+
+def test_stat_cache_skips_reread_and_respects_racy_window(tmp_path):
+    """stat-cache 命中且不在 racy 窗口内时不读盘；窗口内或大小变化时重新哈希。"""
+    import hashlib
+    import os
+    import time
+
+    from memory_center.platform.jobs import _RACY_WINDOW_NS, _digest_with_stat_cache
+
+    f = tmp_path / 'Sample.java'
+    f.write_text('class Sample {}', encoding='utf-8')
+    real_digest = hashlib.sha256(b'class Sample {}').hexdigest()
+    old_ns = time.time_ns() - (_RACY_WINDOW_NS * 10)
+    os.utime(f, ns=(old_ns, old_ns))
+    st = f.stat()
+
+    # 1. 非 racy 窗口 + (mtime_ns, size) 命中：直接复用缓存哈希，不再读盘。
+    fake_cache = {str(f): (st.st_mtime_ns, st.st_size, 'cached-digest')}
+    digests, updated = _digest_with_stat_cache([f], fake_cache, now_ns=old_ns + _RACY_WINDOW_NS * 10)
+    assert digests[str(f)] == 'cached-digest'
+    assert updated[str(f)][2] == 'cached-digest'
+
+    # 2. racy 窗口内：强制重新读盘计算真实哈希。
+    digests_racy, updated_racy = _digest_with_stat_cache([f], fake_cache, now_ns=st.st_mtime_ns + 100)
+    assert digests_racy[str(f)] == real_digest
+    assert updated_racy[str(f)][2] == real_digest
 
 
 def test_source_change_during_build_does_not_publish(service, monkeypatch):
