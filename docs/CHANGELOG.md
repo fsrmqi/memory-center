@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b27 — P3a + P3b 冗余表退役与图数据库深度紧凑化 / P3a + P3b storage compaction
+
+- **退役服务模式冗余 `inv_postings` / `inv_docs`**（`core/indexing/reindex.py`、`platform/jobs.py`）：新增 `materialize_bm25=False`（默认保留 `True` 兼容遗留调用），服务模式由 `node_search` FTS5 统一承担稀疏检索，省去 `ws_bd8c` 上 **456.6 MiB** 表空间与 **~36 s** 重建耗时。
+- **`index_mirror` 载荷透明 `MCZ1` zlib-6 压缩**（`core/storage/memory_backend.py`、`core/storage/workspace.py`）：大载荷（≥ 4 KiB，如 495 MiB `java-symbol-index.json`）自动压缩存储，小记录保留明文 JSON，读取端零改动兼容旧明文与新压缩格式。
+- **消除 `node_search_content` 重复拼接与精简边元数据**（`core/storage/graph.py`）：`node_search.content` 不再重复拼接 `id / type / name / project / file_path`；`_edge_metadata()` 递归剔除空字符串/`None`/空容器噪声键（保留 `evidence_level` 与所有有效事实）。
+- **未发布代际 `graph.db` 自动空间回收**（`platform/jobs.py`）：当 `freelist > 20%` 时对尚未发布的临时 `graph.db` 执行 `VACUUM`，立即归还空间而不阻塞线上读流量。
+
 ## 6.0.0b26 — P2 统一图模式去分片与冗余索引精简 / P2 unified-graph mode and redundant index removal
 
 - **服务模式停写 133 份重复服务分片**（`core/indexing/shards.py`、`core/indexing/reindex.py`、`platform/jobs.py`、`platform/incremental_index.py`）：新增 `write_service_shards=False` 与 `keep_inner_generations=1`（默认保持旧行为兼容遗留调用）；服务模式不再重复生成 `*.graph.db` 与 `*.json` 分片，也不再跨代际复制 `index/generations/`，消除 `ws_bd8c` 上 **6.3 GiB** 冗余分片与百秒级导出开销。

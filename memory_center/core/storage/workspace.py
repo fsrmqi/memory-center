@@ -490,6 +490,7 @@ class WorkspaceStore:
         critical section. Callers refresh exports after commit.
         """
         from datetime import datetime, timezone
+        from .memory_backend import encode_mirror_payload
 
         conn = sqlite3.connect(str(self.graph_db_path), timeout=30.0)
         try:
@@ -504,7 +505,7 @@ class WorkspaceStore:
                         VALUES(?, ?, ?)
                         ON CONFLICT(name) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
                         """,
-                        (name, json.dumps(payload, ensure_ascii=False), updated_at),
+                        (name, encode_mirror_payload(payload), updated_at),
                     )
                 if publication:
                     # Table created lazily so legacy databases need no migration.

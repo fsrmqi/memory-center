@@ -610,6 +610,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
                 progress=service_progress, resolve_all_relations=True,
                 write_service_shards=False, keep_inner_generations=1,
+                materialize_bm25=False,
             )
             if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
                 sm = dict(reindex_counts['service_metrics'])
@@ -621,6 +622,18 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                             merged_timing[k] = outer_timing[k]
                     sm['timing_ms'] = merged_timing
                 store.update('job', job_id, {'service_metrics': sm})
+            # 仅对未发布的临时代际 graph.db 检查空闲页；清理冗余表或压缩后回收空间给操作系统。
+            staging_graph = directory / 'graph' / 'graph.db'
+            if staging_graph.is_file() and not staging_graph.is_symlink():
+                try:
+                    import sqlite3 as _sqlite3
+                    with _sqlite3.connect(str(staging_graph), isolation_level=None) as _gc:
+                        pc = int(_gc.execute('PRAGMA page_count').fetchone()[0] or 0)
+                        fc = int(_gc.execute('PRAGMA freelist_count').fetchone()[0] or 0)
+                        if pc > 0 and (fc / pc) > 0.20:
+                            _gc.execute('VACUUM')
+                except Exception:
+                    pass
         report('services', len(services), len(services), 'services', '服务事实已就绪，跨文件关系已核对')
         (directory / 'source-manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
         report('knowledge', 0, None, 'items')

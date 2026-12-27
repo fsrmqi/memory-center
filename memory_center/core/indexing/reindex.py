@@ -84,6 +84,7 @@ def _reindex_workspace_unlocked(
     resolve_all_relations: bool = False,
     materialize_ir: bool = True,
     materialize_semantic: bool = True,
+    materialize_bm25: bool = True,
 ) -> dict[str, Any]:
     """Rebuild deterministic indexes and the local evidence graph."""
     pipeline_started = time.perf_counter()
@@ -416,6 +417,7 @@ def _reindex_workspace_unlocked(
         store,
         semantic_counts,
         changed_node_ids=changed_ids if partial and not resolve_all_relations else None,
+        materialize_bm25=materialize_bm25,
     )
     mark("retrieval_update")
     parser_diagnostics = _parser_diagnostics(total_java_records)
@@ -666,6 +668,7 @@ def reindex_workspace(
     resolve_all_relations: bool = False,
     write_service_shards: bool = True,
     keep_inner_generations: int = 2,
+    materialize_bm25: bool = True,
 ) -> dict[str, Any]:
     """Rebuild workspace indexes with one writer per workspace.
 
@@ -748,6 +751,8 @@ def reindex_workspace(
                 reindex_kwargs['materialize_ir'] = False
             if not materialize_semantic:
                 reindex_kwargs['materialize_semantic'] = False
+            if not materialize_bm25:
+                reindex_kwargs['materialize_bm25'] = False
             counts = _reindex_workspace_unlocked(config, staging_store, **reindex_kwargs)
             _report_progress(progress, "finalizing", 94, "正在发布索引代际")
             publication_started = time.perf_counter()
@@ -1293,6 +1298,7 @@ def _sync_retrieval_indexes(
     semantic_index: dict[str, Any],
     *,
     changed_node_ids: set[str] | None = None,
+    materialize_bm25: bool = True,
 ) -> dict[str, int | str]:
     """Synchronize BM25 and dense vector indexes from the rebuilt graph."""
     from ..retrieval.inverted import InvertedIndex
@@ -1312,17 +1318,33 @@ def _sync_retrieval_indexes(
     ]
 
     with RuntimeStore(store.graph_db_path) as unified:
-        bm25_index = InvertedIndex(unified)
-        if changed_node_ids is not None and bm25_index.can_incrementally_update():
-            changed_nodes = unified.nodes_by_ids(changed_node_ids)
-            bm25_stats = bm25_index.replace_nodes(changed_nodes, changed_node_ids)
+        if not materialize_bm25:
+            # P3a：服务模式由 node_search FTS5 统一承担稀疏检索，清空冗余 inv_postings/inv_docs。
+            conn = unified.connect()
+            cleared = False
+            for tbl in ("inv_postings", "inv_docs", "inv_terms"):
+                try:
+                    has_row = conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone()
+                    if has_row is not None:
+                        conn.execute(f"DELETE FROM {tbl}")
+                        cleared = True
+                except Exception:
+                    continue
+            if cleared:
+                conn.commit()
+            bm25_stats = {"doc_count": 0, "mode": "disabled_fts5"}
         else:
-            # First partial refresh after an upgrade has no persisted raw term
-            # frequencies. Rebuild once, then later scoped refreshes stay local.
-            bm25_stats = {
-                **bm25_index.rebuild(unified.all_nodes()),
-                "mode": "full" if changed_node_ids is None else "full-legacy-fallback",
-            }
+            bm25_index = InvertedIndex(unified)
+            if changed_node_ids is not None and bm25_index.can_incrementally_update():
+                changed_nodes = unified.nodes_by_ids(changed_node_ids)
+                bm25_stats = bm25_index.replace_nodes(changed_nodes, changed_node_ids)
+            else:
+                # First partial refresh after an upgrade has no persisted raw term
+                # frequencies. Rebuild once, then later scoped refreshes stay local.
+                bm25_stats = {
+                    **bm25_index.rebuild(unified.all_nodes()),
+                    "mode": "full" if changed_node_ids is None else "full-legacy-fallback",
+                }
 
         # Only touch VectorIndex when the rebuilt semantic_index actually
         # produced dense vectors. A reindex run with the default ``sparse``

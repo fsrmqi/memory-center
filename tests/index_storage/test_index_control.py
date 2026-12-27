@@ -286,3 +286,50 @@ def test_unified_graph_mode_skips_shards_isolates_projects_and_drops_redundant_i
     assert shard_available is True
     assert result["index_source"] == "unified_graph_project_scoped"
     assert all(str((row.get("node") or row).get("project", "")) == "common-api" for row in result["results"])
+
+
+def test_p3_compaction_mirror_zlib_edge_metadata_and_no_bm25(tmp_path: Path) -> None:
+    """P3a+P3b：index_mirror 透明 zlib 压缩、边元数据去空噪点、关闭 inv_postings 后仍可检索。"""
+    from memory_center.core.storage.graph import _edge_metadata
+    from memory_center.core.storage.memory_backend import decode_mirror_payload, encode_mirror_payload
+    from tests.fixtures import copy_demo_workspace
+
+    # 1. index_mirror 透明压缩与旧明文兼容
+    large = [{"symbol": f"OrderService_{i}", "file": f"svc/Order_{i}.java"} for i in range(400)]
+    enc = encode_mirror_payload(large)
+    assert isinstance(enc, bytes) and enc.startswith(b"MCZ1")
+    assert len(enc) < len(json.dumps(large)) * 0.35
+    assert decode_mirror_payload(enc) == large
+    small = {"ok": True}
+    assert isinstance(encode_mirror_payload(small), str)
+    assert decode_mirror_payload('{"legacy": 1}') == {"legacy": 1}
+
+    # 2. _edge_metadata 去空噪声但保留 evidence_level 与有效证据
+    meta = _edge_metadata("CALLS_METHOD", {
+        "receiver": "",
+        "receiver_type": "OrderService",
+        "target_file": "",
+        "evidence": {"receiver": "", "line": 42, "method_name": "save"},
+    })
+    assert "receiver" not in meta
+    assert "target_file" not in meta
+    assert meta["receiver_type"] == "OrderService"
+    assert meta["evidence"] == {"line": 42, "method_name": "save"}
+    assert meta["evidence_level"]
+
+    # 3. materialize_bm25=False 清空/跳过 inv_postings 与 inv_docs，检索仍走 node_search FTS5
+    workspace = copy_demo_workspace(tmp_path)
+    store = WorkspaceStore(workspace)
+    reindex_workspace(
+        load_workspace_config(workspace),
+        store,
+        parallel=False,
+        write_service_shards=False,
+        keep_inner_generations=1,
+        materialize_bm25=False,
+    )
+    with RuntimeStore(store.graph_db_path) as graph:
+        conn = graph.connect()
+        assert conn.execute("SELECT COUNT(*) FROM inv_docs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM inv_postings").fetchone()[0] == 0
+        assert graph.find_nodes("ArticleFeignClient", limit=5)

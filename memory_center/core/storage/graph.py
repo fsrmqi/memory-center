@@ -342,8 +342,6 @@ class _GraphOperations:
                         """
                         INSERT INTO node_search(id, type, name, project, file_path, content)
                         SELECT id, type, name, project, file_path,
-                               id || ' ' || type || ' ' || name || ' ' ||
-                               COALESCE(project, '') || ' ' || COALESCE(file_path, '') || ' ' ||
                                COALESCE(metadata_json, '')
                         FROM nodes
                         """
@@ -1313,9 +1311,26 @@ def _row_edge(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+_PRESERVED_EMPTY_EDGE_KEYS = frozenset({"unresolved_reason"})
+
+
+def _compact_dict(data: dict[str, Any], *, keep_empty: frozenset[str] = frozenset()) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in keep_empty and (value == "" or value is None or value == [] or value == {}):
+            continue
+        if isinstance(value, dict):
+            nested = _compact_dict(value)
+            if nested:
+                out[key] = nested
+        else:
+            out[key] = value
+    return out
+
+
 def _edge_metadata(edge_type: str, metadata: dict[str, Any] | None) -> dict[str, Any]:
-    """Persist an additive evidence level on newly written graph edges."""
-    result = dict(metadata or {})
+    """Persist compact edge metadata with additive evidence_level (drops empty noise keys)."""
+    result = _compact_dict(dict(metadata or {}), keep_empty=_PRESERVED_EMPTY_EDGE_KEYS)
     result.setdefault(
         "evidence_level",
         evidence_level_for(result, semantic_strength=edge_strength(edge_type)),

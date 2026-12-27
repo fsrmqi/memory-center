@@ -3,12 +3,35 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import zlib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 DELIVERY_RECEIPT_PROJECTION_VERSION = 3
 _DELIVERY_RECEIPT_BATCH_SIZE = 500
+
+
+_MIRROR_COMPRESS_PREFIX = b"MCZ1"
+_MIRROR_COMPRESS_THRESHOLD = 4096
+
+
+def encode_mirror_payload(payload: Any) -> str | bytes:
+    """Serialize an ``index_mirror`` value; compress large blobs with ``MCZ1`` + zlib-6."""
+    encoded = json.dumps(payload, ensure_ascii=False)
+    if len(encoded) >= _MIRROR_COMPRESS_THRESHOLD:
+        return _MIRROR_COMPRESS_PREFIX + zlib.compress(encoded.encode("utf-8"), level=6)
+    return encoded
+
+
+def decode_mirror_payload(raw: Any) -> Any:
+    """Decode either ``MCZ1`` compressed bytes or legacy plain JSON text."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = bytes(raw)
+        if data.startswith(_MIRROR_COMPRESS_PREFIX):
+            return json.loads(zlib.decompress(data[len(_MIRROR_COMPRESS_PREFIX):]).decode("utf-8"))
+        return json.loads(data.decode("utf-8"))
+    return json.loads(str(raw))
 
 
 class _MemoryRecordOperations:
@@ -1139,7 +1162,7 @@ class _MemoryRecordOperations:
                 VALUES(?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at
                 """,
-                (name, json.dumps(payload, ensure_ascii=False), updated_at),
+                (name, encode_mirror_payload(payload), updated_at),
             )
         return updated_at
 
@@ -1159,8 +1182,8 @@ class _MemoryRecordOperations:
         if row is None:
             return {"found": False, "value": None, "updated_at": ""}
         try:
-            return {"found": True, "value": json.loads(row["payload_json"]), "updated_at": str(row["updated_at"] or "")}
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {"found": True, "value": decode_mirror_payload(row["payload_json"]), "updated_at": str(row["updated_at"] or "")}
+        except (zlib.error, json.JSONDecodeError, UnicodeDecodeError):
             return {"found": False, "value": None, "updated_at": str(row["updated_at"] or ""), "error": "invalid_json"}
 
     def query_refs(
