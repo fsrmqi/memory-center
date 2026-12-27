@@ -149,3 +149,33 @@ class Knowledge:
                 if item['status'] == 'active' or (kind == 'memory' and item['status'] == 'confirmed'):
                     result.append((kind, item))
         return result
+
+    def signature(self, workspace_id):
+        """统一知识内容版本标识：覆盖 Wiki 来源、受管文档、受管 Wiki 与已确认记忆。"""
+        import hashlib
+        from memory_center.platform.wiki_sources import WikiSources
+
+        items = []
+        for kind, item in self.active(workspace_id):
+            content_hash = item.get('hash') or hashlib.sha256(
+                str(item.get('content', '')).encode('utf-8')
+            ).hexdigest()
+            items.append((
+                kind,
+                str(item.get('id', '')),
+                int(item.get('revision', 0) or 0),
+                str(item.get('status', '')),
+                str(item.get('replaces', '')),
+                str(item.get('expires_at', '')),
+                str(item.get('owner', '')),
+                str(item.get('title', '')),
+                content_hash,
+            ))
+        items.sort()
+        payload = {
+            'wiki_signature': WikiSources(self.store).signature(workspace_id),
+            'items': items,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        ).hexdigest()

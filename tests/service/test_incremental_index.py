@@ -114,7 +114,8 @@ def test_service_level_config_invalidation_only_rebuilds_changed_service():
 
 
 def test_stat_cache_skips_reread_and_respects_racy_window(tmp_path):
-    """stat-cache 命中且不在 racy 窗口内时不读盘；窗口内或大小变化时重新哈希。"""
+    """stat-cache 使用 (dev, ino, mtime_ns, ctime_ns, size)：命中且不在 racy 窗口时不读盘；
+    racy 窗口内、等长保留 mtime 改写（ctime 变更）或 force_content=True 时重新哈希。"""
     import hashlib
     import os
     import time
@@ -122,22 +123,103 @@ def test_stat_cache_skips_reread_and_respects_racy_window(tmp_path):
     from memory_center.platform.jobs import _RACY_WINDOW_NS, _digest_with_stat_cache
 
     f = tmp_path / 'Sample.java'
-    f.write_text('class Sample {}', encoding='utf-8')
-    real_digest = hashlib.sha256(b'class Sample {}').hexdigest()
+    f.write_text('class before {}', encoding='utf-8')
+    real_digest = hashlib.sha256(b'class before {}').hexdigest()
     old_ns = time.time_ns() - (_RACY_WINDOW_NS * 10)
     os.utime(f, ns=(old_ns, old_ns))
     st = f.stat()
 
-    # 1. 非 racy 窗口 + (mtime_ns, size) 命中：直接复用缓存哈希，不再读盘。
-    fake_cache = {str(f): (st.st_mtime_ns, st.st_size, 'cached-digest')}
-    digests, updated = _digest_with_stat_cache([f], fake_cache, now_ns=old_ns + _RACY_WINDOW_NS * 10)
+    # 1. 非 racy 窗口 + 全 5 项元数据命中：直接复用缓存哈希，不再读盘。
+    fake_cache = {str(f): (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, 'cached-digest')}
+    now_safe = max(st.st_mtime_ns, st.st_ctime_ns) + _RACY_WINDOW_NS * 10
+    digests, updated = _digest_with_stat_cache([f], fake_cache, now_ns=now_safe)
     assert digests[str(f)] == 'cached-digest'
-    assert updated[str(f)][2] == 'cached-digest'
+    assert updated[str(f)][5] == 'cached-digest'
 
-    # 2. racy 窗口内：强制重新读盘计算真实哈希。
-    digests_racy, updated_racy = _digest_with_stat_cache([f], fake_cache, now_ns=st.st_mtime_ns + 100)
+    # 2. racy 窗口内（mtime 或 ctime 刚更新）：强制重新读盘计算真实哈希。
+    digests_racy, updated_racy = _digest_with_stat_cache([f], fake_cache, now_ns=st.st_ctime_ns + 100)
     assert digests_racy[str(f)] == real_digest
-    assert updated_racy[str(f)][2] == real_digest
+    assert updated_racy[str(f)][5] == real_digest
+
+    # 3. P0-2：等长改写 + 保留原 mtime_ns，内核更新 ctime_ns 后必然失效并重读。
+    f.write_text('class afterX {}', encoding='utf-8')
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    edited_digest = hashlib.sha256(b'class afterX {}').hexdigest()
+    digests_edited, _ = _digest_with_stat_cache([f], fake_cache, now_ns=now_safe)
+    assert digests_edited[str(f)] == edited_digest
+
+    # 4. force_content=True 始终跳过缓存全量哈希。
+    digests_forced, _ = _digest_with_stat_cache([f], fake_cache, now_ns=now_safe, force_content=True)
+    assert digests_forced[str(f)] == edited_digest
+
+
+def test_overlapping_parent_child_incremental_updates_both_services(service):
+    """P0-1：父子服务重叠时修改同一 Java 文件，增量更新后父子两边符号必须同步更新。"""
+    _, _, platform, spaces = service
+    space = spaces[0]
+    root = Path(space['root'])
+    child_dir = root / 'parent' / 'child'
+    child_dir.mkdir(parents=True)
+    target = child_dir / 'Svc.java'
+    target.write_text('package demo; public class Svc { public void before() {} }', encoding='utf-8')
+    services = [
+        {'service_id': 'parent', 'name': 'parent', 'path': 'parent', 'type': 'spring-boot-service', 'exclude_paths': []},
+        {'service_id': 'child', 'name': 'child', 'path': 'parent/child', 'type': 'spring-boot-service', 'exclude_paths': []},
+    ]
+    space = platform.catalog.update(space['workspace_id'], space['revision'], services=services)
+    settings(platform, space['workspace_id'], 'off')
+    build(platform, space)
+
+    target.write_text('package demo; public class Svc { public void afterX() {} }', encoding='utf-8')
+    delta, gen_dir = build(platform, space)
+    expected_ids = sorted(s['service_id'] for s in space['services'])
+    assert sorted(delta['incremental']['changed_services']) == expected_ids
+    symbols = WorkspaceStore(gen_dir / 'workspace.yaml').read_json_prefer_backend('java-symbol-index.json', [])
+    by_project = {row['project']: row['methods'] for row in symbols}
+    assert sorted(by_project) == expected_ids
+    assert all(methods == ['afterX'] for methods in by_project.values())
+
+
+def test_new_knowledge_document_invalidates_fast_path(service):
+    """P0-3：源码未变但新增受管知识文档后，不得误走快速复用，新文档必须可被检索。"""
+    _, _, platform, spaces = service
+    space = spaces[0]
+    wid = space['workspace_id']
+    settings(platform, wid, 'off')
+    build(platform, space)
+
+    platform.store.create('document', {
+        'workspace_id': wid, 'owner': 'admin', 'title': 'UniqueDocTitle',
+        'content': 'specialuniqueknowledgeword42', 'status': 'active',
+    })
+    rebuilt, _ = build(platform, space)
+    assert not (rebuilt.get('incremental') or {}).get('fast_path')
+    res = platform.retrieval.search(space, platform.administrator(), 'specialuniqueknowledgeword42', 'keyword', 5)
+    assert res['state'] == 'FOUND' and len(res['items']) >= 1
+
+
+def test_missing_graph_db_bypasses_fast_path_and_rebuilds(service):
+    """P0-4：底层 graph.db 丢失时快速通道必须拦截并自动回退重建，不得误报成功。"""
+    _, _, platform, spaces = service
+    space = spaces[0]
+    settings(platform, space['workspace_id'], 'off')
+    _, first_dir = build(platform, space)
+    (first_dir / 'graph' / 'graph.db').unlink()
+
+    repaired, second_dir = build(platform, space)
+    assert not (repaired.get('incremental') or {}).get('fast_path')
+    assert (second_dir / 'graph' / 'graph.db').is_file()
+
+
+def test_finish_running_job_never_overwrites_cancelled(service):
+    """P1-5：任务已 cancelled 后，条件结束函数不得将其覆盖为 succeeded。"""
+    _, _, platform, spaces = service
+    job = platform.store.create('job', {'workspace_id': spaces[0]['workspace_id'], 'status': 'running', 'progress': 50})
+    platform.jobs.cancel(job['id'])
+    ok, current = platform.store.finish_running_job(job['id'], {'phase': 'publishing', 'detail': 'fast'})
+    assert ok is False
+    assert current['status'] == 'cancelled'
+    assert platform.store.get('job', job['id'])['status'] == 'cancelled'
 
 
 def test_source_change_during_build_does_not_publish(service, monkeypatch):

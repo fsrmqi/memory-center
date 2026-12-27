@@ -2,7 +2,7 @@
 
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
-> **当前实现：6.0.0b22（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
+> **当前实现：6.0.0b23（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
 
 候选来源与本机共享 / Evidence and local sharing
 

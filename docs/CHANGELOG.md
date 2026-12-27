@@ -1,5 +1,20 @@
 # Changelog / 更新日志
 
+## 6.0.0b23 — 正确性收敛与索引完整性保护 / Correctness hardening and index integrity guards
+
+- **修复 P0-1（多服务重叠增量）**：`source-manifest.json` 新增 `services` 保存文件全部重叠归属集合（保留 `service` 兼容字段）；增量规划与服务重建取新旧归属并集，父子服务共享文件变更时同步更新两边符号且仍只解析一次。
+- **修复 P0-2（`stat-cache` 漏检）**：指纹升级为 `(dev, ino, mtime_ns, ctime_ns, size, sha256)`，读取前后双次 `stat()` 校验防止缓存撕裂，racy 窗口覆盖 `mtime_ns` 与 `ctime_ns`，并新增 `MEMORY_CENTER_FORCE_CONTENT_HASH=1` 强制全量内容校验开关。
+- **修复 P0-3（知识变更漏刷）**：新增统一 `Knowledge.signature()`（覆盖 Wiki 来源、受管文档、受管 Wiki 与已确认记忆），快速通道与普通发布均核对 `knowledge_signature`，避免新增知识后误走复用。
+- **修复 P0-4（损坏索引误报成功）**：新增 `_active_index_healthy()`，快速复用前校验 `workspace.yaml`、`graph.db` 关键表、`chunk_fts` 与 `chunks` 存在性；缺失或损坏时自动回退重建。
+- **修复 P1-5（取消状态被覆盖）**：新增 `PlatformStore.finish_running_job()` 条件更新，仅当任务仍为 `running` 时原子转换为 `succeeded`。
+- 收紧 `Jobs.loop()` 统一 CPU 准入预算，防止已分配文件 worker 占满核心时继续启动新项目主进程；快速通道最终复核改为重新扫描文件列表并复核配置与知识签名。
+- **Fix P0-1 (overlapping multi-service incremental)**: store full `services` ownership sets in `source-manifest.json` (keeping `service` for compatibility) and union old/new owners so parent and child services stay consistent while parsing each Java file once.
+- **Fix P0-2 (`stat-cache` blind spot)**: fingerprint `(dev, ino, mtime_ns, ctime_ns, size, sha256)` with before/after `stat()` verification, racy checks on both `mtime_ns` and `ctime_ns`, and `MEMORY_CENTER_FORCE_CONTENT_HASH=1` bypass.
+- **Fix P0-3 (knowledge invalidation)**: add unified `Knowledge.signature()` covering Wiki sources, managed documents, managed Wiki, and confirmed memories; validate `knowledge_signature` on both fast-path and full publish.
+- **Fix P0-4 (missing index false success)**: run `_active_index_healthy()` before fast-path reuse to verify `workspace.yaml`, `graph.db` tables, `chunk_fts`, and `chunks`, automatically falling back to rebuild if missing or corrupt.
+- **Fix P1-5 (cancel race)**: add atomic `PlatformStore.finish_running_job()` so only `running` jobs transition to `succeeded`.
+- Enforce unified CPU admission budgeting in `Jobs.loop()`, and re-scan source files plus config/knowledge signatures on the fast-path final check.
+
 ## 6.0.0b22 — 零拷贝无变化复用与 stat-cache / Zero-copy unchanged fast-path and stat-cache
 
 - 新增工作区级 `stat-cache.json`（`(mtime_ns, size) -> sha256`，保留 2 秒 `racy` 防护窗口），消除无变化确认和发布前复查的重复全盘读取。

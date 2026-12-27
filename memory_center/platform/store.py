@@ -98,6 +98,24 @@ class PlatformStore:
                 raise CatalogError('RECORD_NOT_FOUND', '记录不存在')
         return {'id': record_id, 'kind': kind, 'deleted': True}
 
+    def finish_running_job(self, job_id, changes):
+        """条件更新：仅当任务仍处于 running 状态时才原子转换为 succeeded。
+
+        防止快速复用或发布收尾期间覆盖用户已发出的 cancelled / failed / interrupted 状态。
+        返回 ``(是否成功转换, 最新任务记录)``。
+        """
+        with self.db.connection(True) as connection:
+            row = connection.execute("SELECT payload FROM records WHERE kind='job' AND id=?", (job_id,)).fetchone()
+            if not row:
+                raise CatalogError('RECORD_NOT_FOUND', '记录不存在')
+            current = json.loads(row[0])
+            if current['status'] != 'running':
+                return False, current
+            result = dict(current, **changes, status='succeeded', progress=100, finished_at=now())
+            result['revision'], result['updated_at'] = current['revision'] + 1, now()
+            self._put(connection, 'job', result)
+            return True, result
+
     def audit(self, actor, action, workspace_id='', record_id=''):
         return self.create('audit', {'owner': actor, 'workspace_id': workspace_id,
                                      'action': action, 'target': record_id})
@@ -177,6 +195,7 @@ class PlatformStore:
                 index = {'id': workspace_id, 'workspace_id': workspace_id, 'generation': job_id,
                          'workspace_file': workspace_file, 'config_version': config_version, 'revision': 1,
                          'wiki_signature': job.get('wiki_signature', ''),
+                         'knowledge_signature': job.get('knowledge_signature', ''),
                          'code_coverage': job.get('code_coverage', {}),
                          'embedding_profile': job.get('embedding_profile', next((c.get('profile', '') for c in chunks if c.get('profile')), '')),
                          'embedding_mode': job.get('embedding_mode', 'all' if any(c.get('profile') for c in chunks) else 'off'),

@@ -170,7 +170,9 @@ class KnowledgeTasks:
                         connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
                             [(c['id'], workspace_id, current['generation'], term, n) for term, n in Counter(toks).items()])
                 rows = connection.execute('SELECT metadata FROM chunks WHERE workspace_id=? AND generation=?', (workspace_id, current['generation'])).fetchall()
-                current.update(wiki_signature=signature, chunk_count=len(rows),
+                current.update(wiki_signature=signature,
+                    knowledge_signature=self.platform.knowledge.signature(workspace_id),
+                    chunk_count=len(rows),
                     embedding_mode=embedding_mode, embedding_profile=profile,
                     embedding_settings_revision=project_settings['revision'],
                     avg_length=sum(json.loads(r[0])['length'] for r in rows) / max(1, len(rows)),

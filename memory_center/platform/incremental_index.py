@@ -20,9 +20,24 @@ def _service_config_hash(root, service):
 
 
 def source_manifest(root, workspace, digests, owned):
-    owners = {str(p): key for key, paths in owned.items() for p in paths}
-    entries = {Path(path).relative_to(root).as_posix(): {'hash': digest, 'service': owners.get(path, '')}
-               for path, digest in digests.items()}
+    # 支持多服务重叠归属：同一物理文件可能同时属于父服务与子服务，
+    # 'services' 保存全部归属集合（排序），'service' 保留首个（最具体）归属以兼容旧读者。
+    all_owners: dict[str, set[str]] = {}
+    primary_owner: dict[str, str] = {}
+    for key, paths in owned.items():
+        for p in paths:
+            p_str = str(p)
+            all_owners.setdefault(p_str, set()).add(key)
+            primary_owner.setdefault(p_str, key)
+    entries = {}
+    for path, digest in digests.items():
+        rel = Path(path).relative_to(root).as_posix()
+        svc_list = sorted(all_owners.get(path, ()))
+        entries[rel] = {
+            'hash': digest,
+            'service': primary_owner.get(path, ''),
+            'services': svc_list,
+        }
     service_configs = {
         svc['service_id']: _service_config_hash(root, svc)
         for svc in workspace['services']
@@ -36,6 +51,17 @@ def source_manifest(root, workspace, digests, owned):
         'service_configs': service_configs,
         'files': entries,
     }
+
+
+def _row_owners(row):
+    """提取清单文件条目的完整归属服务集合，兼容旧清单单字段 'service'。"""
+    if not isinstance(row, dict):
+        return set()
+    multi = row.get('services')
+    if isinstance(multi, list) and multi:
+        return {str(s) for s in multi}
+    single = row.get('service', '')
+    return {str(single)}
 
 
 def plan_incremental(previous, current, services):
@@ -57,7 +83,7 @@ def plan_incremental(previous, current, services):
             and not (set(prev_sc) - set(curr_sc))
         )
         if can_narrow:
-            owners = {row['service'] for p in paths for row in (old.get(p), new.get(p)) if isinstance(row, dict)}
+            owners = {svc for p in paths for row in (old.get(p), new.get(p)) if isinstance(row, dict) for svc in _row_owners(row)}
             config_changed = {
                 sid for sid in curr_sc
                 if sid in services and prev_sc.get(sid) != curr_sc.get(sid)
@@ -79,7 +105,7 @@ def plan_incremental(previous, current, services):
                 'changed_services': list(services), 'reused_services': [],
                 'added_files': len(added), 'modified_files': len(changed), 'deleted_files': len(removed),
                 'changed_paths': list(new)}
-    owners = {row['service'] for p in paths for row in (old.get(p), new.get(p)) if row}
+    owners = {svc for p in paths for row in (old.get(p), new.get(p)) if row for svc in _row_owners(row)}
     # 根级共享配置或资料不属于某个服务时保守重算所有服务。
     affected = set(services) if '' in owners else owners
     return {'mode': 'unchanged' if not paths else 'incremental', 'reason': '内容哈希比较',
@@ -138,6 +164,9 @@ def load_baseline(store, workspace_id, directory, current, services):
                 relative = Path(path)
                 if relative.is_absolute() or '..' in relative.parts or not isinstance(row, dict) or not isinstance(row.get('hash'), str) or row.get('service') not in ['', *services]:
                     raise ValueError('基线文件无效')
+                multi = row.get('services')
+                if multi is not None and (not isinstance(multi, list) or any(svc not in services for svc in multi)):
+                    raise ValueError('基线多服务归属无效')
             plan = plan_incremental(previous, current, services)
             if plan['mode'] != 'full':
                 seed_facts(previous_dir, directory)
