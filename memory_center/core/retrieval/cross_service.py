@@ -131,13 +131,20 @@ def evaluate_cross_shard_replay(
 
 
 def _query_one_shard(store: WorkspaceStore, generation: str, project: str, query: str, limit: int) -> list[dict[str, Any]]:
+    from ..indexing.shards import unified_graph_mode_enabled
+
     graph_path = service_shard_graph_path(store, generation, project)
     nodes = []
+    source_tag = "service_graph_shard"
     if graph_path:
         with RuntimeStore(graph_path) as graph:
             nodes = graph.find_nodes(query, limit=limit)
+    elif unified_graph_mode_enabled(store) and store.graph_db_path.is_file():
+        source_tag = "unified_graph_project_scoped"
+        with RuntimeStore(store.graph_db_path) as graph:
+            nodes = graph.find_nodes(query, limit=limit, project=project)
     if nodes:
-        return [{"project": project, "name": node.get("name", ""), "type": node.get("type", ""), "file_path": node.get("file_path", ""), "line": node.get("line", 0), "score": 10.0 - index, "source": "service_graph_shard"} for index, node in enumerate(nodes)]
+        return [{"project": project, "name": node.get("name", ""), "type": node.get("type", ""), "file_path": node.get("file_path", ""), "line": node.get("line", 0), "score": 10.0 - index, "source": source_tag} for index, node in enumerate(nodes)]
     shard = load_service_shard(store, generation, project) or {}
     tokens = [token.lower() for token in base_tokenize(query) if len(token) > 1]
     rows = []

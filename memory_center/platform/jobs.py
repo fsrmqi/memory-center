@@ -609,9 +609,18 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 pool=pool, cache=java_cache, source_digests=source_digests,
                 materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
                 progress=service_progress, resolve_all_relations=True,
+                write_service_shards=False, keep_inner_generations=1,
             )
             if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
-                store.update('job', job_id, {'service_metrics': reindex_counts['service_metrics']})
+                sm = dict(reindex_counts['service_metrics'])
+                outer_timing = reindex_counts.get('timing_ms') or {}
+                if isinstance(outer_timing, dict):
+                    merged_timing = dict(sm.get('timing_ms') or {})
+                    for k in ('generation_publish', 'total', 'generation_inherit', 'generation_service_payloads', 'generation_graph_shards', 'generation_shared_shards'):
+                        if k in outer_timing:
+                            merged_timing[k] = outer_timing[k]
+                    sm['timing_ms'] = merged_timing
+                store.update('job', job_id, {'service_metrics': sm})
         report('services', len(services), len(services), 'services', '服务事实已就绪，跨文件关系已核对')
         (directory / 'source-manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
         report('knowledge', 0, None, 'items')

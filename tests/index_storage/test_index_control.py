@@ -234,3 +234,55 @@ def test_cross_shard_fusion_deduplicates_evidence_and_checks_generation(tmp_path
     assert fused["normalized_matches"]
     assert fused["conclusions"]
     assert gate["passed"] is True
+
+
+def test_unified_graph_mode_skips_shards_isolates_projects_and_drops_redundant_indexes(tmp_path: Path) -> None:
+    """P2 统一图模式：不生成服务分片、只保留 1 个内层代际、查询严格按项目隔离、删除冗余边索引。"""
+    from memory_center.core.indexing.shards import unified_graph_mode_enabled
+    from memory_center.core.orchestrator.lookup_execution import execute_hybrid_retrieval
+    from memory_center.core.retrieval.cross_service import _query_one_shard
+    from tests.fixtures import copy_demo_workspace
+
+    workspace = copy_demo_workspace(tmp_path)
+    store = WorkspaceStore(workspace)
+    config = load_workspace_config(workspace)
+    reindex_workspace(config, store, parallel=False, write_service_shards=False, keep_inner_generations=1)
+
+    control = index_control_status(store)
+    generation = control["active_generation"]
+    gen_root = store.index_dir / "generations" / generation
+    assert unified_graph_mode_enabled(store) is True
+    assert not (gen_root / "services").exists()
+    assert len([p for p in (store.index_dir / "generations").iterdir() if p.is_dir()]) == 1
+
+    # 验证冗余单列索引 idx_edges_source / idx_edges_target 已移除，复合索引仍存在。
+    with RuntimeStore(store.graph_db_path) as graph:
+        idx_names = {
+            r[0] for r in graph.connect().execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_edges_source" not in idx_names
+        assert "idx_edges_target" not in idx_names
+        assert "idx_edges_source_type" in idx_names
+        assert "idx_edges_target_type" in idx_names
+
+    # 验证项目隔离：统一图模式下跨服务查询与混合检索不得泄漏兄弟项目节点。
+    hits = _query_one_shard(store, generation, "common-api", "ArticleFeignClient", limit=10)
+    assert hits
+    assert all(h["project"] == "common-api" for h in hits)
+    assert all(h["source"] in {"unified_graph_project_scoped", "service_json_shard"} for h in hits)
+
+    result, shard_used, shard_available = execute_hybrid_retrieval(
+        store,
+        workspace,
+        "ArticleFeignClient",
+        config=None,
+        node_types=None,
+        limit=10,
+        freshness={},
+        learned_weights={},
+        effective_project="common-api",
+    )
+    assert shard_used is False
+    assert shard_available is True
+    assert result["index_source"] == "unified_graph_project_scoped"
+    assert all(str((row.get("node") or row).get("project", "")) == "common-api" for row in result["results"])

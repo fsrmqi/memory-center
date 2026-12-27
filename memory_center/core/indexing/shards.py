@@ -22,8 +22,6 @@ _GRAPH_SECONDARY_INDEXES = (
     "idx_nodes_project",
     "idx_nodes_file_path",
     "idx_nodes_name",
-    "idx_edges_source",
-    "idx_edges_target",
     "idx_edges_type",
     "idx_edges_source_type",
     "idx_edges_target_type",
@@ -33,8 +31,6 @@ _GRAPH_SECONDARY_INDEX_DDL = (
     "CREATE INDEX idx_nodes_project ON nodes(project)",
     "CREATE INDEX idx_nodes_file_path ON nodes(file_path)",
     "CREATE INDEX idx_nodes_name ON nodes(name)",
-    "CREATE INDEX idx_edges_source ON edges(source_id)",
-    "CREATE INDEX idx_edges_target ON edges(target_id)",
     "CREATE INDEX idx_edges_type ON edges(type)",
     "CREATE INDEX idx_edges_source_type ON edges(source_id, type)",
     "CREATE INDEX idx_edges_target_type ON edges(target_id, type)",
@@ -54,8 +50,15 @@ def write_generation_shards(
     topology: dict[str, Any],
     reuse_generation: str = "",
     affected_projects: set[str] | None = None,
+    write_service_shards: bool = True,
 ) -> dict[str, Any]:
-    """Build immutable shard files before the generation is activated."""
+    """Build immutable shard files before the generation is activated.
+
+    When ``write_service_shards=False`` (service unified-graph mode), skip
+    generating per-service ``*.json`` and ``*.graph.db`` duplicates; readers
+    query the single unified ``graph.db`` / ``index_mirror`` filtered strictly
+    by project ownership.
+    """
     started = time.perf_counter()
     root = store.index_dir / GENERATIONS_DIR / generation
     service_dir = root / "services"
@@ -68,6 +71,34 @@ def write_generation_shards(
         # of publishing a generation that silently omits fresh source facts.
         if not rebuild_projects or not rebuild_projects.issubset(set(projects)):
             rebuild_projects = set(projects)
+
+        if not write_service_shards:
+            root.mkdir(parents=True, exist_ok=True)
+            _atomic_json(root / "contracts.json", {"schema_version": 1, "generation": generation, "apis": api_index, "feigns": feign_index, "mq": mq_index, "configs": config_index})
+            _atomic_json(root / "topology.json", {"schema_version": 1, "generation": generation, "topology": topology})
+            shared_finished = time.perf_counter()
+            timing_ms = {
+                "inherit": 0.0,
+                "service_payloads": 0.0,
+                "graph_shards": 0.0,
+                "shared_shards": round((shared_finished - started) * 1000, 2),
+            }
+            manifest = {
+                "schema_version": 1,
+                "generation": generation,
+                "services": {},
+                "contracts": "contracts.json",
+                "topology": "topology.json",
+                "copy_on_write": False,
+                "rebuilt_services": [],
+                "graph_shards_enabled": False,
+                "service_shards_enabled": False,
+                "graph_export_mode": "unified_graph",
+                "graph_export_workers": 0,
+                "timing_ms": timing_ms,
+            }
+            _atomic_json(root / "manifest.json", manifest)
+            return {"root": str(root), **manifest}
 
         previous = _generation_root(store, reuse_generation) if reuse_generation else None
         if previous and (previous / "services").exists():
@@ -143,6 +174,8 @@ def write_generation_shards(
             "topology": "topology.json",
             "copy_on_write": bool(reuse_generation),
             "rebuilt_services": sorted(rebuild_projects),
+            "graph_shards_enabled": True,
+            "service_shards_enabled": True,
             "graph_export_mode": "sqlite_attach_select",
             "graph_export_workers": graph_workers,
             "timing_ms": timing_ms,
@@ -168,6 +201,18 @@ def load_contract_shard(store: WorkspaceStore, generation: str) -> dict[str, Any
 def load_topology_shard(store: WorkspaceStore, generation: str) -> dict[str, Any] | None:
     payload = _read_json(_generation_root(store, generation) / "topology.json")
     return payload.get("topology", {}) if payload else None
+
+
+def unified_graph_mode_enabled(store: WorkspaceStore) -> bool:
+    """Return True when the active manifest intentionally skips per-service shards."""
+    try:
+        manifest = store.read_json_prefer_backend("shard-manifest.json", {})
+    except Exception:
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    physical = manifest.get("physical_shards")
+    return isinstance(physical, dict) and physical.get("graph_shards_enabled") is False
 
 
 def cleanup_generations(store: WorkspaceStore, *, active_generation: str, previous_generation: str = "", keep: int = 2, apply: bool = False) -> dict[str, Any]:

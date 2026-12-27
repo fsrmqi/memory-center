@@ -130,14 +130,11 @@ def seed_facts(previous_dir, directory):
             if path.is_dir():
                 dest.mkdir(parents=True, exist_ok=True)
             elif path.is_file() and not (path.name.endswith(('.lock', '-wal', '-shm')) or relative == Path('graph/graph.db')):
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 if relative.parts[:2] == ('index', 'generations'):
-                    try:
-                        os.link(path, dest)
-                    except OSError:
-                        shutil.copy2(path, dest)
-                else:
-                    shutil.copy2(path, dest)
+                    # 统一图模式下不再复制内层分片代际，避免 6+ GiB 历史分片跨代际堆叠。
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
     target_db = directory / 'graph' / 'graph.db'
     target_db.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(f'file:{source_db}?mode=ro', uri=True) as source, sqlite3.connect(target_db) as target:

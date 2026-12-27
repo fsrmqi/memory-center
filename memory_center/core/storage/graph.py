@@ -155,8 +155,6 @@ class _GraphOperations:
                 CREATE INDEX IF NOT EXISTS idx_nodes_type_name ON nodes(type, name);
                 CREATE INDEX IF NOT EXISTS idx_nodes_project ON nodes(project);
                 CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path);
-                CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
                 CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type);
                 CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type);
                 CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type);
@@ -235,18 +233,19 @@ class _GraphOperations:
         # 最后一次性按外排序重建索引，避免 279 万条边在 6 棵 B-Tree 上逐行随机分裂。
         node_rows.sort(key=lambda row: row[0])
         edge_rows.sort(key=lambda row: row[0])
+        # 去掉被 idx_edges_source_type / idx_edges_target_type 最左前缀完全覆盖的冗余单列索引。
         secondary_indexes = (
             ("idx_nodes_type_name", "CREATE INDEX IF NOT EXISTS idx_nodes_type_name ON nodes(type, name)"),
             ("idx_nodes_project", "CREATE INDEX IF NOT EXISTS idx_nodes_project ON nodes(project)"),
             ("idx_nodes_file_path", "CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path)"),
             ("idx_nodes_name", "CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name)"),
-            ("idx_edges_source", "CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id)"),
-            ("idx_edges_target", "CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id)"),
             ("idx_edges_type", "CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type)"),
             ("idx_edges_source_type", "CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type)"),
             ("idx_edges_target_type", "CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type)"),
         )
         with fast_write_mode(conn):
+            for index_name in ("idx_edges_source", "idx_edges_target"):
+                conn.execute(f"DROP INDEX IF EXISTS {index_name}")
             for index_name, _ddl in secondary_indexes:
                 conn.execute(f"DROP INDEX IF EXISTS {index_name}")
             try:
@@ -393,16 +392,29 @@ class _GraphOperations:
             row = conn.execute(sql, params).fetchone()
         return _row_node(row) if row else None
 
-    def find_nodes(self, query: str, types: list[str] | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    def find_nodes(
+        self,
+        query: str,
+        types: list[str] | None = None,
+        limit: int = 20,
+        project: str = "",
+    ) -> list[dict[str, Any]]:
         query = (query or "").strip()
         if not query:
             return []
-        rows = self._find_nodes_fts(query, types, limit)
+        rows = self._find_nodes_fts(query, types, limit, project=project)
         if not rows:
-            rows = self._find_nodes_like(query, types, limit)
+            rows = self._find_nodes_like(query, types, limit, project=project)
         return rows
 
-    def _find_nodes_fts(self, query: str, types: list[str] | None, limit: int) -> list[dict[str, Any]]:
+    def _find_nodes_fts(
+        self,
+        query: str,
+        types: list[str] | None,
+        limit: int,
+        *,
+        project: str = "",
+    ) -> list[dict[str, Any]]:
         safe_terms = [_sanitize_fts_term(t) for t in query.replace("-", " ").replace("/", " ").split() if t.strip()]
         safe_terms = [t for t in safe_terms if t]
         if not safe_terms:
@@ -418,6 +430,9 @@ class _GraphOperations:
         if types:
             sql += f" AND n.type IN ({','.join('?' for _ in types)})"
             args.extend(types)
+        if project:
+            sql += " AND n.project = ?"
+            args.append(project)
         # FTS5 bm25 values are lower for better matches. Ordering here keeps
         # the first graph candidates stable and relevant before hybrid fusion.
         sql += " ORDER BY bm25(node_search), n.name, n.id LIMIT ?"
@@ -429,13 +444,23 @@ class _GraphOperations:
         except sqlite3.OperationalError:
             return []
 
-    def _find_nodes_like(self, query: str, types: list[str] | None, limit: int) -> list[dict[str, Any]]:
+    def _find_nodes_like(
+        self,
+        query: str,
+        types: list[str] | None,
+        limit: int,
+        *,
+        project: str = "",
+    ) -> list[dict[str, Any]]:
         q = f"%{query.lower()}%"
-        sql = "SELECT * FROM nodes WHERE lower(name) LIKE ? OR lower(id) LIKE ? OR lower(file_path) LIKE ? OR lower(metadata_json) LIKE ?"
+        sql = "SELECT * FROM nodes WHERE (lower(name) LIKE ? OR lower(id) LIKE ? OR lower(file_path) LIKE ? OR lower(metadata_json) LIKE ?)"
         args: list[Any] = [q, q, q, q]
         if types:
             sql += f" AND type IN ({','.join('?' for _ in types)})"
             args.extend(types)
+        if project:
+            sql += " AND project = ?"
+            args.append(project)
         sql += " LIMIT ?"
         args.append(limit)
         with self.connect() as conn:

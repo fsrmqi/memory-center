@@ -66,16 +66,19 @@ def search_code(workspace_file: str | Path, query: str, *, scope: str = "", limi
     config, store = deps.load_context(workspace_file); keywords = tokenize(query)
     project_scope = deps.resolve_project(workspace_file, project); effective = str(project_scope.get("project", "") or "")
     files: list[dict[str, Any]] = []; symbols: list[dict[str, Any]] = []; shard_used = False
+    unified_mode = False
     if effective:
         try:
             from ..indexing.control_plane import index_control_status
-            from ..indexing.shards import load_service_shard
+            from ..indexing.shards import load_service_shard, unified_graph_mode_enabled
             generation = str(index_control_status(store).get("active_generation", "") or "")
             shard = load_service_shard(store, generation, effective) if generation else None
             if shard:
                 files, symbols, shard_used = list(shard.get("files", []) or []), list(shard.get("symbols", []) or []), True
+            elif unified_graph_mode_enabled(store):
+                unified_mode = True
         except Exception: pass
-    unavailable = bool(effective and not shard_used)
+    unavailable = bool(effective and not shard_used and not unified_mode)
     if not shard_used and not unavailable:
         files, symbols = store.read_json_prefer_backend("file-index.json", []), store.read_json_prefer_backend("java-symbol-index.json", [])
     by_file: dict[str, list[dict[str, Any]]] = {}

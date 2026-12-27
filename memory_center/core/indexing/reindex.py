@@ -664,6 +664,8 @@ def reindex_workspace(
     owner_actor: str = "local",
     owner_session_id: str = "",
     resolve_all_relations: bool = False,
+    write_service_shards: bool = True,
+    keep_inner_generations: int = 2,
 ) -> dict[str, Any]:
     """Rebuild workspace indexes with one writer per workspace.
 
@@ -769,11 +771,12 @@ def reindex_workspace(
                 config_index=staging_store.read_json_prefer_backend("config-index.json", []),
                 topology=staging_store.read_json_prefer_backend("service-topology.json", {}),
                 reuse_generation=str(control.get("active_generation", "") or "") if (projects or paths) else "",
-                    affected_projects={s.name for s in config.services} if resolve_all_relations else _affected_shard_projects(
-                        staging_store.read_json_prefer_backend("file-index.json", []),
-                        {item.strip() for item in (projects or []) if item and item.strip()},
-                        [item.strip() for item in (paths or []) if item and item.strip()],
+                affected_projects={s.name for s in config.services} if resolve_all_relations else _affected_shard_projects(
+                    staging_store.read_json_prefer_backend("file-index.json", []),
+                    {item.strip() for item in (projects or []) if item and item.strip()},
+                    [item.strip() for item in (paths or []) if item and item.strip()],
                 ) if (projects or paths) else None,
+                write_service_shards=write_service_shards,
             )
             generation_timing_ms = dict(physical_shards.get("timing_ms", {}))
             manifest["physical_shards"] = physical_shards
@@ -822,8 +825,8 @@ def reindex_workspace(
             counts["generation_gc"] = cleanup_generations(
                 store,
                 active_generation=str(control.get("active_generation", "") or ""),
-                previous_generation=str(control.get("previous_generation", "") or ""),
-                keep=2,
+                previous_generation="" if keep_inner_generations <= 1 else str(control.get("previous_generation", "") or ""),
+                keep=keep_inner_generations,
                 apply=True,
             )
             publication_finished = time.perf_counter()

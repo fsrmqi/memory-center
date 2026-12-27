@@ -26,16 +26,21 @@ def execute_hybrid_retrieval(
     graph_path = store.graph_db_path
     shard_graph_used = False
     shard_available = True
+    unified_project_filter = ""
     if effective_project:
         try:
             from ..indexing.control_plane import index_control_status
-            from ..indexing.shards import service_shard_graph_path
+            from ..indexing.shards import service_shard_graph_path, unified_graph_mode_enabled
 
             generation = str(index_control_status(store).get("active_generation", "") or "")
             shard_path = service_shard_graph_path(store, generation, effective_project) if generation else None
             if shard_path:
                 graph_path = shard_path
                 shard_graph_used = True
+            elif unified_graph_mode_enabled(store) and store.graph_db_path.is_file():
+                # 统一图模式：不再物化 133 份 *.graph.db 副本，直接查主图并按项目严格隔离。
+                graph_path = store.graph_db_path
+                unified_project_filter = effective_project
             else:
                 # 后台定向刷新与查询并发时，active_generation 可能已写入而 shard
                 # 文件尚未落盘（发布中间态）。短退避后重读一次 generation 与
@@ -64,7 +69,16 @@ def execute_hybrid_retrieval(
             graph=graph, workspace_file=str(workspace_file), query=query, config=config,
             node_types=node_types, limit=limit, freshness=freshness, learned_weights=learned_weights,
         )
-    result["index_source"] = "service_graph_shard" if shard_graph_used else "global_graph"
+    if unified_project_filter:
+        scoped = [
+            row for row in (result.get("results") or [])
+            if str((row.get("node") or row).get("project", "") or "") == unified_project_filter
+        ]
+        result["results"] = scoped
+        result["returned"] = len(scoped)
+        result["index_source"] = "unified_graph_project_scoped"
+    else:
+        result["index_source"] = "service_graph_shard" if shard_graph_used else "global_graph"
     return result, shard_graph_used, shard_available
 
 

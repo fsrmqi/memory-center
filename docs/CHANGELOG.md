@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b26 — P2 统一图模式去分片与冗余索引精简 / P2 unified-graph mode and redundant index removal
+
+- **服务模式停写 133 份重复服务分片**（`core/indexing/shards.py`、`core/indexing/reindex.py`、`platform/jobs.py`、`platform/incremental_index.py`）：新增 `write_service_shards=False` 与 `keep_inner_generations=1`（默认保持旧行为兼容遗留调用）；服务模式不再重复生成 `*.graph.db` 与 `*.json` 分片，也不再跨代际复制 `index/generations/`，消除 `ws_bd8c` 上 **6.3 GiB** 冗余分片与百秒级导出开销。
+- **3 个查询读取方全面兼容统一图模式且严格隔离**（`core/orchestrator/lookup_execution.py`、`core/orchestrator/lookup_navigation.py`、`core/retrieval/cross_service.py`、`core/storage/graph.py`）：`unified_graph_mode_enabled(store)` 为真时直接查主图 `graph.db` / `index_mirror` 并严格按项目隔离（`find_nodes(..., project=...)` + 结果过滤），零兄弟服务泄漏。
+- **移除 2 个冗余边索引**（`core/storage/graph.py`、`core/indexing/shards.py`）：删除被 `idx_edges_source_type` / `idx_edges_target_type` 最左前缀完全覆盖的 `idx_edges_source` 与 `idx_edges_target`。
+- **补齐 `generation_publish` 分阶段计时**（`platform/jobs.py`）：合并外层发布与分片耗时进 `service_metrics.timing_ms`。
+
 ## 6.0.0b25 — 增量发布、连接复用与热路径全面提速 / Delta publishing, connection reuse, and hot-path speedups
 
 - **确定性 chunk_id 与增量 FTS5 / chunks 发布**（`platform/jobs.py`、`platform/store.py`、`platform/retrieval.py`）：SQLite 模式下按内容哈希生成确定性 `chunk_id`，`publish()` 仅对新增/变更分块分词、删除与插入，`chunks` 与 `chunk_fts` 在同一事务内原子推进 `generation`；无变化与少量修改不再触发 16 万级全表删除重写；查询侧去掉 `SELECT c.*` 避免关键词检索加载 `embedding` JSON。
