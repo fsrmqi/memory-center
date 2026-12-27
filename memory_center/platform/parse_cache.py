@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import tempfile
+import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -166,23 +167,23 @@ class ParseCache:
     def get(self, *parts: str) -> Any | None:
         """按键取载荷；未命中返回 ``None``。``None`` 只表示未命中——不缓存 ``None``。
 
+        透明支持 ``MCZ1`` 前缀的 zlib 压缩载荷与旧版明文 JSON，升级零失效。
         命中时刷新文件时间戳，使 :func:`enforce_budget` 的淘汰顺序反映**最近使用**
-        而非**最近解析**：长期未变的文件恰恰是最应该保留的条目，若按解析时间淘汰
-        会被最先删掉。刷新只是 ``utime``，不重写载荷。
+        而非**最近解析**。
         """
         target = self.path_for(*parts)
         try:
-            raw = target.read_text(encoding="utf-8")
-        except UnicodeError:
-            self.corrupt += 1
-            self.misses += 1
-            return None
+            data = target.read_bytes()
         except OSError:
             self.misses += 1
             return None
         try:
+            if data.startswith(b"MCZ1"):
+                raw = zlib.decompress(data[4:]).decode("utf-8")
+            else:
+                raw = data.decode("utf-8")
             entry = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (zlib.error, json.JSONDecodeError, UnicodeDecodeError):
             self.corrupt += 1
             self.misses += 1
             return None
@@ -198,13 +199,16 @@ class ParseCache:
         return entry["value"]
 
     def put(self, *parts: str, value: Any) -> bool:
-        """写载荷。先落临时文件再 ``os.replace`` 原子替换——读者看不到半个文件。
+        """写 zlib 压缩载荷（``MCZ1`` 头 + level 6）。先落临时文件再 ``os.replace`` 原子替换。
 
         同一键的并发写内容必然相同（值只由键决定），因此无需加锁。
         载荷不可 JSON 序列化或磁盘不可写时返回 ``False`` 并跳过，不影响本次索引。
         """
         try:
-            payload = json.dumps({"schema": CACHE_SCHEMA, "value": value}, ensure_ascii=False)
+            payload = b"MCZ1" + zlib.compress(
+                json.dumps({"schema": CACHE_SCHEMA, "value": value}, ensure_ascii=False).encode("utf-8"),
+                level=6,
+            )
         except (TypeError, ValueError):
             self.skipped += 1
             return False
@@ -213,7 +217,7 @@ class ParseCache:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", dir=str(target.parent), prefix=".tmp-", suffix=".json", delete=False
+                "wb", dir=str(target.parent), prefix=".tmp-", suffix=".json", delete=False
             ) as handle:
                 handle.write(payload)
                 temp = handle.name

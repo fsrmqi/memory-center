@@ -131,6 +131,9 @@ class Database:
                     raise RuntimeError('服务数据库必须为普通文件') from None
             self.path.chmod(0o600)
             with sqlite3.connect(self.path) as connection:
+                # auto_vacuum=INCREMENTAL 仅在新建空库时生效，便于未来低峰回收空闲页。
+                if connection.execute('SELECT count(*) FROM sqlite_master').fetchone()[0] == 0:
+                    connection.execute('PRAGMA auto_vacuum=INCREMENTAL')
                 connection.execute('PRAGMA journal_mode=WAL')
         with self.connection(True) as connection:
             connection.execute('CREATE TABLE IF NOT EXISTS platform_schema(version INTEGER NOT NULL)')

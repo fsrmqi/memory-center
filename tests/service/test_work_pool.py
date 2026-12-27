@@ -207,3 +207,38 @@ def test_build_code_graph_java_inheritance_and_qualified_type_resolution(tmp_pat
                for src, tgt, res in resolutions)
     assert any(src.endswith('Child.run') and tgt.endswith('Helper.assist') and res == 'qualified_type'
                for src, tgt, res in resolutions)
+
+
+def test_code_graph_sqlite_matches_json_and_caches_queries(tmp_path):
+    """验证 code-graph.db 只读索引查询与 JSON 版逐字段等价，且 LRU 缓存返回独立副本。"""
+    import json
+
+    from memory_center.platform.code_graph import (
+        _CG_QUERY_CACHE,
+        _clear_code_graph_cache,
+        query_code_graph,
+        write_code_graph_sqlite,
+    )
+
+    paths = write_tree(tmp_path)
+    graph = build_code_graph(tmp_path, paths, None)
+    json_dir = tmp_path / 'gen_json'
+    sqlite_dir = tmp_path / 'gen_sqlite'
+    json_dir.mkdir()
+    sqlite_dir.mkdir()
+    (json_dir / 'code-graph.json').write_text(json.dumps(graph, ensure_ascii=False), encoding='utf-8')
+    write_code_graph_sqlite(sqlite_dir, graph)
+    _clear_code_graph_cache()
+
+    for query, mode in [('assist', 'symbol'), ('python_entry', 'callees'), ('assist', 'callers')]:
+        expected = query_code_graph(json_dir / 'workspace.yaml', query, mode, 10)
+        actual = query_code_graph(sqlite_dir / 'workspace.yaml', query, mode, 10)
+        assert actual == expected
+
+    # LRU 缓存命中且外部修改返回字典不污染缓存。
+    cached_key = (str(sqlite_dir), 'assist', 'symbol', 10)
+    assert cached_key in _CG_QUERY_CACHE
+    first = query_code_graph(sqlite_dir / 'workspace.yaml', 'assist', 'symbol', 10)
+    first['symbols'][0]['freshness'] = 'MUTATED'
+    second = query_code_graph(sqlite_dir / 'workspace.yaml', 'assist', 'symbol', 10)
+    assert 'freshness' not in second['symbols'][0]

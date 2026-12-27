@@ -1,5 +1,18 @@
 # Changelog / 更新日志
 
+## 6.0.0b24 — 通用代码图 SQLite 点查、解析缓存压缩与性能预算护栏 / SQLite code-graph lookup, compressed parse cache, and budget guards
+
+- **通用代码图迁移只读 SQLite 点查**：新增 `code-graph.db`（`Load-then-Index`、`auto_vacuum=INCREMENTAL`、256 MiB `mmap`），`query_code_graph()` 优先使用索引点查，兼容回退旧 `code-graph.json`。
+- **只读连接池与不可变代际 LRU 缓存**：按线程本地缓存只读 `code-graph.db` 连接（按 inode/mtime 自动重开），并按 `(generation, query, mode, limit)` 维护 256 条 LRU 查询结果缓存（返回独立副本防污染）。
+- **`parse-cache` 透明 zlib 压缩**：新写入使用 `MCZ1` 头 + zlib level 6 压缩（路径保持 `.json` 兼容），无缝读取旧版明文 JSON 缓存。
+- **性能预算护栏与增量回收**：新增 `platform/health_budget.py` 在索引完成时只读记录阶段耗时、缓存命中率、空闲页占比与遗留 `chunk_terms` 告警；新建 `platform.db` 默认启用 `PRAGMA auto_vacuum=INCREMENTAL`。
+- 同步将 `V5_*.md` 文档正文更新为 **6.0** 架构与运行契约（保留文件名以防断链）。
+- Persist `code-graph.db` (indexed read-only SQLite with 256 MiB `mmap`, Load-then-Index, and `INCREMENTAL` auto-vacuum) and keep `code-graph.json` read fallback.
+- Cache thread-local read-only `code-graph.db` connections (inode/mtime validated) and add a 256-entry generation-keyed LRU query cache returning isolated copies.
+- Compress new `parse-cache` entries transparently with `MCZ1` + zlib level 6 while staying read-compatible with legacy plain JSON files.
+- Add read-only `health_budget.py` warnings (`RELATIONS_OVER_BUDGET`, `SERVICES_PIPELINE_OVER_BUDGET`, `PARSE_CACHE_HIT_RATE_LOW`, `SQLITE_FREELIST_HIGH`, `LEGACY_CHUNK_TERMS_PRESENT`) and enable `PRAGMA auto_vacuum=INCREMENTAL` on newly created `platform.db`.
+- Update `V5_*.md` guide bodies to reflect 6.0 contracts while keeping filenames stable for links.
+
 ## 6.0.0b23 — 正确性收敛与索引完整性保护 / Correctness hardening and index integrity guards
 
 - **修复 P0-1（多服务重叠增量）**：`source-manifest.json` 新增 `services` 保存文件全部重叠归属集合（保留 `service` 兼容字段）；增量规划与服务重建取新旧归属并集，父子服务共享文件变更时同步更新两边符号且仍只解析一次。

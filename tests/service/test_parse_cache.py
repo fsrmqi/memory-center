@@ -613,3 +613,50 @@ def test_reindex_emits_service_metrics_and_graph_heartbeats(tmp_path):
     assert warm['service_metrics']['java_cache_hit_rate'] == 1.0
     assert warm['semantic_backend'] == 'disabled'
     assert store.read_json_prefer_backend('java-ir-index.json', None) is not None or warm['semantic_docs'] == 0
+
+
+def test_parse_cache_zlib_compression_and_legacy_json_compatibility(tmp_path):
+    """新写入采用 MCZ1+zlib 透明压缩，同时无缝兼容读取旧版明文 JSON 缓存。"""
+    import json
+
+    cache = ParseCache(tmp_path)
+    large_value = {'symbols': ['OrderController_' + str(i) for i in range(200)]}
+    assert cache.put('java', 'compressed-key', value=large_value) is True
+    raw = cache.path_for('java', 'compressed-key').read_bytes()
+    assert raw.startswith(b'MCZ1')
+    plain_bytes = json.dumps({'schema': CACHE_SCHEMA, 'value': large_value}, ensure_ascii=False).encode('utf-8')
+    assert len(raw) < len(plain_bytes) * 0.5
+    assert cache.get('java', 'compressed-key') == large_value
+
+    # 旧版明文 JSON 仍可直接命中，升级零失效。
+    legacy_target = cache.path_for('java', 'legacy-key')
+    legacy_target.parent.mkdir(parents=True, exist_ok=True)
+    legacy_target.write_text(json.dumps({'schema': CACHE_SCHEMA, 'value': {'legacy': True}}), encoding='utf-8')
+    assert cache.get('java', 'legacy-key') == {'legacy': True}
+
+
+def test_health_budget_warnings_and_fresh_db_auto_vacuum(tmp_path):
+    """验证性能预算告警规则与新建 platform.db 默认启用 INCREMENTAL auto_vacuum。"""
+    from memory_center.platform.database import Database
+    from memory_center.platform.health_budget import evaluate_job_budget, inspect_database_budget
+
+    warnings = evaluate_job_budget({
+        'events': [
+            {'phase': 'relations', 'elapsed_seconds': 10},
+            {'phase': 'services', 'elapsed_seconds': 120},
+        ],
+        'service_metrics': {
+            'unique_java_files': 500,
+            'java_cache_hit_rate': 0.2,
+            'timing_ms': {'pipeline_total': 400_000},
+        },
+    })
+    codes = {w['code'] for w in warnings}
+    assert {'RELATIONS_OVER_BUDGET', 'SERVICES_PIPELINE_OVER_BUDGET', 'PARSE_CACHE_HIT_RATE_LOW'} <= codes
+
+    db = Database(tmp_path)
+    db.initialize()
+    health = inspect_database_budget(db)
+    assert health['auto_vacuum'] == 'INCREMENTAL'
+    assert health['legacy_chunk_terms_rows'] == 0
+    assert health['warnings'] == []

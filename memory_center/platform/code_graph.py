@@ -1,9 +1,11 @@
 """服务 generation 的通用代码事实；稳定文件身份、导入绑定、保守调用解析。"""
+from collections import OrderedDict, defaultdict
+from functools import lru_cache
 import hashlib
 import json
 import posixpath
-from collections import defaultdict
-from functools import lru_cache
+import sqlite3
+import threading
 from pathlib import Path
 
 from memory_center.core.indexing.language_registry import get_language_spec_for_extension
@@ -398,20 +400,193 @@ def symbol_fresh(root, symbol):
         return False
 
 
-def query_code_graph(workspace_file, query, mode, limit=10):
-    path = Path(workspace_file).parent / 'code-graph.json'
-    if not path.is_file():
-        return None  # 旧 generation 仅复用 Java 事实入口，需重新索引启用新图。
-    graph = json.loads(path.read_text(encoding='utf-8'))
-    symbols = graph['symbols']
-    matches = [s for s in symbols if query in {s['id'], s['name'], s['qualified_name'], s['path'] + ':' + s['qualified_name']}]
-    if not matches and mode == 'symbol':
-        matches = [s for s in symbols if query.lower() in s['qualified_name'].lower()]
-    # 锚点缺失时只能主张“符号不存在”，不受未解析调用影响，但仍要求覆盖完整。
-    allowed, reason = claim_boundary(graph, (), require_no_unresolved=False)
-    result = {'state': 'FOUND' if matches else 'NOT_FOUND', 'symbols': matches[:limit],
-              'negative_claim_allowed': False, 'negative_claim_reason': '',
-              'truncated': len(matches) > limit, 'coverage': coverage_summary(graph)}
+_CG_CONN_LOCAL = threading.local()
+_CG_QUERY_CACHE_LOCK = threading.Lock()
+_CG_QUERY_CACHE: OrderedDict[tuple[str, str, str, int], dict] = OrderedDict()
+_CG_QUERY_CACHE_MAX = 256
+
+
+def _get_code_graph_conn(db_path: Path) -> sqlite3.Connection:
+    """线程本地复用只读 code-graph.db 连接（带 256 MiB mmap），按 inode/mtime 自动重开。"""
+    cache: dict = getattr(_CG_CONN_LOCAL, 'conns', None)
+    if cache is None:
+        cache = {}
+        _CG_CONN_LOCAL.conns = cache
+    key = str(db_path)
+    st = db_path.stat()
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    entry = cache.get(key)
+    if entry is not None and entry[0] == sig:
+        return entry[1]
+    if entry is not None:
+        try:
+            entry[1].close()
+        except Exception:
+            pass
+    conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA query_only=ON')
+    conn.execute('PRAGMA mmap_size=268435456')
+    conn.execute('PRAGMA cache_size=-65536')
+    cache[key] = (sig, conn)
+    return conn
+
+
+def _clear_code_graph_cache(gen_dir: Path | None = None) -> None:
+    with _CG_QUERY_CACHE_LOCK:
+        if gen_dir is None:
+            _CG_QUERY_CACHE.clear()
+        else:
+            prefix = str(gen_dir)
+            for k in [k for k in _CG_QUERY_CACHE if k[0] == prefix]:
+                _CG_QUERY_CACHE.pop(k, None)
+
+
+def write_code_graph_sqlite(directory: Path, graph: dict) -> Path:
+    """把通用代码图写入只读索引 SQLite（code-graph.db），替代每查必反序列化 374 MB JSON。
+
+    使用 Load-then-Index + 排序批量写入 + auto_vacuum=INCREMENTAL，无 WAL 开销。
+    """
+    db_path = directory / 'code-graph.db'
+    tmp_path = directory / '.tmp-code-graph.db'
+    if tmp_path.exists():
+        tmp_path.unlink()
+    cov = coverage_summary(graph)
+    incomplete = sorted(path for path, value in graph['coverage'].items() if value['status'] != 'parsed')
+    meta_rows = [
+        ('schema', str(graph.get('schema', 1))),
+        ('coverage_summary', json.dumps(cov, ensure_ascii=False)),
+        ('incomplete_count', str(len(incomplete))),
+        ('incomplete_sample', incomplete[0] if incomplete else ''),
+        ('has_unresolved', '1' if graph.get('unresolved') else '0'),
+    ]
+    symbol_rows = sorted(
+        (
+            (
+                s['id'], s['type'], s['name'], s['qualified_name'], s['parent'],
+                s['path'], int(s['line']), int(s['end_line']), s['language'],
+                s['module'], s['hash'], f"{s['path']}:{s['qualified_name']}",
+            )
+            for s in graph.get('symbols', ())
+        ),
+        key=lambda r: r[0],
+    )
+    edge_rows = [
+        (
+            e['source'], e['target'], int(e['line']), e['path'],
+            e['type'], e['resolution'], e['evidence_level'],
+        )
+        for e in graph.get('edges', ())
+    ]
+    unresolved_rows = [
+        (u['path'], u['caller'], u['callee'], int(u['line']), u['reason'])
+        for u in graph.get('unresolved', ())
+    ]
+    conn = sqlite3.connect(str(tmp_path))
+    try:
+        conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+        conn.execute('PRAGMA journal_mode=OFF')
+        conn.execute('PRAGMA synchronous=OFF')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.execute('CREATE TABLE cg_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute(
+            '''CREATE TABLE cg_symbols(
+                id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL,
+                qualified_name TEXT NOT NULL, parent TEXT NOT NULL, path TEXT NOT NULL,
+                line INTEGER NOT NULL, end_line INTEGER NOT NULL, language TEXT NOT NULL,
+                module TEXT NOT NULL, hash TEXT NOT NULL, path_qualified TEXT NOT NULL
+            )'''
+        )
+        conn.execute(
+            '''CREATE TABLE cg_edges(
+                source TEXT NOT NULL, target TEXT NOT NULL, line INTEGER NOT NULL,
+                path TEXT NOT NULL, type TEXT NOT NULL, resolution TEXT NOT NULL,
+                evidence_level TEXT NOT NULL
+            )'''
+        )
+        conn.execute(
+            '''CREATE TABLE cg_unresolved(
+                path TEXT NOT NULL, caller TEXT NOT NULL, callee TEXT NOT NULL,
+                line INTEGER NOT NULL, reason TEXT NOT NULL
+            )'''
+        )
+        conn.executemany('INSERT INTO cg_meta VALUES(?,?)', meta_rows)
+        for offset in range(0, len(symbol_rows), 50_000):
+            conn.executemany(
+                'INSERT INTO cg_symbols VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                symbol_rows[offset:offset + 50_000],
+            )
+        for offset in range(0, len(edge_rows), 50_000):
+            conn.executemany(
+                'INSERT INTO cg_edges VALUES(?,?,?,?,?,?,?)',
+                edge_rows[offset:offset + 50_000],
+            )
+        for offset in range(0, len(unresolved_rows), 50_000):
+            conn.executemany(
+                'INSERT INTO cg_unresolved VALUES(?,?,?,?,?)',
+                unresolved_rows[offset:offset + 50_000],
+            )
+        conn.execute('CREATE INDEX idx_cg_sym_name ON cg_symbols(name)')
+        conn.execute('CREATE INDEX idx_cg_sym_qname ON cg_symbols(qualified_name)')
+        conn.execute('CREATE INDEX idx_cg_sym_pq ON cg_symbols(path_qualified)')
+        conn.execute('CREATE INDEX idx_cg_sym_path_parent ON cg_symbols(path, type, parent)')
+        conn.execute('CREATE INDEX idx_cg_edge_src ON cg_edges(source)')
+        conn.execute('CREATE INDEX idx_cg_edge_tgt ON cg_edges(target)')
+        conn.execute('CREATE INDEX idx_cg_unres_pc ON cg_unresolved(path, caller)')
+        conn.commit()
+    finally:
+        conn.close()
+    tmp_path.replace(db_path)
+    _clear_code_graph_cache(directory)
+    return db_path
+
+
+def _symbol_row_to_dict(row: sqlite3.Row) -> dict:
+    return {
+        'id': row['id'], 'type': row['type'], 'name': row['name'],
+        'qualified_name': row['qualified_name'], 'parent': row['parent'],
+        'path': row['path'], 'line': row['line'], 'end_line': row['end_line'],
+        'language': row['language'], 'module': row['module'], 'hash': row['hash'],
+    }
+
+
+def _claim_boundary_from_meta(meta: dict, scope_unresolved=(), *, require_no_unresolved=False):
+    incomplete_count = int(meta.get('incomplete_count', '0') or 0)
+    if incomplete_count:
+        sample = meta.get('incomplete_sample', '')
+        return False, f'{incomplete_count} 个文件未完整解析（例如 {sample}），覆盖不完整'
+    if scope_unresolved:
+        return False, f'锚点仍有 {len(scope_unresolved)} 个未解析调用（动态分派或外部依赖等）'
+    if require_no_unresolved and meta.get('has_unresolved') == '1':
+        return False, '索引范围内仍有未解析调用，可能隐藏调用方'
+    return True, ''
+
+
+def _query_code_graph_sqlite(db_path: Path, query: str, mode: str, limit: int) -> dict:
+    conn = _get_code_graph_conn(db_path)
+    meta = {r['key']: r['value'] for r in conn.execute('SELECT key, value FROM cg_meta').fetchall()}
+    cov = json.loads(meta['coverage_summary'])
+    exact_rows = conn.execute(
+        '''SELECT * FROM cg_symbols
+           WHERE id=? OR name=? OR qualified_name=? OR path_qualified=?''',
+        (query, query, query, query),
+    ).fetchall()
+    if not exact_rows and mode == 'symbol':
+        pattern = f'%{query.lower()}%'
+        exact_rows = conn.execute(
+            'SELECT * FROM cg_symbols WHERE lower(qualified_name) LIKE ? LIMIT ?',
+            (pattern, limit + 1),
+        ).fetchall()
+    matches = [_symbol_row_to_dict(r) for r in exact_rows]
+    allowed, reason = _claim_boundary_from_meta(meta, (), require_no_unresolved=False)
+    result = {
+        'state': 'FOUND' if matches else 'NOT_FOUND',
+        'symbols': matches[:limit],
+        'negative_claim_allowed': False,
+        'negative_claim_reason': '',
+        'truncated': len(matches) > limit,
+        'coverage': cov,
+    }
     if mode == 'symbol':
         result['negative_claim_allowed'] = (not matches) and allowed
         result['negative_claim_reason'] = '' if matches else reason
@@ -425,22 +600,120 @@ def query_code_graph(workspace_file, query, mode, limit=10):
         return result
     anchor = matches[0]
     result['anchor'] = anchor
-    by_id = {s['id']: s for s in symbols}
     upstream = mode in {'callers', 'analyze'}
-    anchor_ids = {anchor['id']}
+    anchor_ids = [anchor['id']]
     if anchor['type'] == 'Class':
-        anchor_ids.update(s['id'] for s in symbols if s['path'] == anchor['path'] and
-                          s['type'] == 'Function' and s['parent'] == anchor['qualified_name'])
-    links = [e for e in graph['edges'] if e['target' if upstream else 'source'] in anchor_ids]
-    result['chain'] = [{'symbol': by_id[e['source' if upstream else 'target']], 'call': e} for e in links[:limit]]
-    result['unresolved_calls'] = [u for u in graph['unresolved'] if u['path'] == anchor['path'] and
-                                  u['caller'] == anchor['qualified_name']][:limit]
-    result['truncated'] |= len(links) > limit
-    result['state'] = 'FOUND' if links else 'INSUFFICIENT_EVIDENCE'
-    result['evidence_level'] = ('INFERRED' if any(e['evidence_level'] == 'INFERRED' for e in links) else 'EXTRACTED') if links else 'AMBIGUOUS'
-    # 只有在没有任何直接调用方、且锚点与整个索引范围都没有未解析调用时，才允许否定结论。
-    allowed, reason = claim_boundary(graph, result['unresolved_calls'], require_no_unresolved=True)
-    result['negative_claim_allowed'] = (not links) and allowed
-    result['negative_claim_reason'] = '' if links else reason
+        child_rows = conn.execute(
+            "SELECT id FROM cg_symbols WHERE path=? AND type='Function' AND parent=?",
+            (anchor['path'], anchor['qualified_name']),
+        ).fetchall()
+        anchor_ids.extend(r['id'] for r in child_rows)
+    marks = ','.join('?' for _ in anchor_ids)
+    filter_col = 'target' if upstream else 'source'
+    peer_col = 'source' if upstream else 'target'
+    edge_rows = conn.execute(
+        f'SELECT * FROM cg_edges WHERE {filter_col} IN ({marks}) LIMIT ?',
+        (*anchor_ids, limit + 1),
+    ).fetchall()
+    result['truncated'] |= len(edge_rows) > limit
+    links = edge_rows[:limit]
+    peer_ids = list({r[peer_col] for r in links})
+    by_id: dict[str, dict] = {}
+    if peer_ids:
+        pmarks = ','.join('?' for _ in peer_ids)
+        for srow in conn.execute(f'SELECT * FROM cg_symbols WHERE id IN ({pmarks})', peer_ids).fetchall():
+            by_id[srow['id']] = _symbol_row_to_dict(srow)
+    chain = []
+    for e in links:
+        peer = by_id.get(e[peer_col])
+        if peer is None:
+            continue
+        chain.append({
+            'symbol': peer,
+            'call': {
+                'source': e['source'], 'target': e['target'], 'line': e['line'],
+                'path': e['path'], 'type': e['type'], 'resolution': e['resolution'],
+                'evidence_level': e['evidence_level'],
+            },
+        })
+    result['chain'] = chain
+    unres_rows = conn.execute(
+        'SELECT caller, callee, path, line, reason FROM cg_unresolved WHERE path=? AND caller=? LIMIT ?',
+        (anchor['path'], anchor['qualified_name'], limit),
+    ).fetchall()
+    result['unresolved_calls'] = [
+        {'caller': r['caller'], 'callee': r['callee'], 'path': r['path'], 'line': r['line'], 'reason': r['reason']}
+        for r in unres_rows
+    ]
+    result['state'] = 'FOUND' if chain else 'INSUFFICIENT_EVIDENCE'
+    result['evidence_level'] = (
+        ('INFERRED' if any(c['call']['evidence_level'] == 'INFERRED' for c in chain) else 'EXTRACTED')
+        if chain else 'AMBIGUOUS'
+    )
+    allowed, reason = _claim_boundary_from_meta(meta, result['unresolved_calls'], require_no_unresolved=True)
+    result['negative_claim_allowed'] = (not chain) and allowed
+    result['negative_claim_reason'] = '' if chain else reason
+    return result
+
+
+def query_code_graph(workspace_file, query, mode, limit=10):
+    gen_dir = Path(workspace_file).parent
+    cache_key = (str(gen_dir), query, mode, limit)
+    with _CG_QUERY_CACHE_LOCK:
+        cached = _CG_QUERY_CACHE.get(cache_key)
+        if cached is not None:
+            _CG_QUERY_CACHE.move_to_end(cache_key)
+            return json.loads(json.dumps(cached))
+    db_path = gen_dir / 'code-graph.db'
+    if db_path.is_file() and not db_path.is_symlink():
+        result = _query_code_graph_sqlite(db_path, query, mode, limit)
+    else:
+        path = gen_dir / 'code-graph.json'
+        if not path.is_file():
+            return None  # 旧 generation 仅复用 Java 事实入口，需重新索引启用新图。
+        graph = json.loads(path.read_text(encoding='utf-8'))
+        symbols = graph['symbols']
+        matches = [s for s in symbols if query in {s['id'], s['name'], s['qualified_name'], s['path'] + ':' + s['qualified_name']}]
+        if not matches and mode == 'symbol':
+            matches = [s for s in symbols if query.lower() in s['qualified_name'].lower()]
+        # 锚点缺失时只能主张“符号不存在”，不受未解析调用影响，但仍要求覆盖完整。
+        allowed, reason = claim_boundary(graph, (), require_no_unresolved=False)
+        result = {'state': 'FOUND' if matches else 'NOT_FOUND', 'symbols': matches[:limit],
+                  'negative_claim_allowed': False, 'negative_claim_reason': '',
+                  'truncated': len(matches) > limit, 'coverage': coverage_summary(graph)}
+        if mode == 'symbol':
+            result['negative_claim_allowed'] = (not matches) and allowed
+            result['negative_claim_reason'] = '' if matches else reason
+        elif len(matches) != 1:
+            result['state'] = 'AMBIGUOUS' if matches else 'NOT_FOUND'
+            result['chain'] = []
+            result['message'] = '请使用 path:qualified_name 或 symbol id 精确定位' if matches else '当前范围未找到锚点'
+            result['negative_claim_allowed'] = (not matches) and allowed
+            result['negative_claim_reason'] = '' if matches else reason
+        else:
+            anchor = matches[0]
+            result['anchor'] = anchor
+            by_id = {s['id']: s for s in symbols}
+            upstream = mode in {'callers', 'analyze'}
+            anchor_ids = {anchor['id']}
+            if anchor['type'] == 'Class':
+                anchor_ids.update(s['id'] for s in symbols if s['path'] == anchor['path'] and
+                                  s['type'] == 'Function' and s['parent'] == anchor['qualified_name'])
+            links = [e for e in graph['edges'] if e['target' if upstream else 'source'] in anchor_ids]
+            result['chain'] = [{'symbol': by_id[e['source' if upstream else 'target']], 'call': e} for e in links[:limit]]
+            result['unresolved_calls'] = [u for u in graph['unresolved'] if u['path'] == anchor['path'] and
+                                          u['caller'] == anchor['qualified_name']][:limit]
+            result['truncated'] |= len(links) > limit
+            result['state'] = 'FOUND' if links else 'INSUFFICIENT_EVIDENCE'
+            result['evidence_level'] = ('INFERRED' if any(e['evidence_level'] == 'INFERRED' for e in links) else 'EXTRACTED') if links else 'AMBIGUOUS'
+            # 只有在没有任何直接调用方、且锚点与整个索引范围都没有未解析调用时，才允许否定结论。
+            allowed, reason = claim_boundary(graph, result['unresolved_calls'], require_no_unresolved=True)
+            result['negative_claim_allowed'] = (not links) and allowed
+            result['negative_claim_reason'] = '' if links else reason
+    with _CG_QUERY_CACHE_LOCK:
+        _CG_QUERY_CACHE[cache_key] = json.loads(json.dumps(result))
+        _CG_QUERY_CACHE.move_to_end(cache_key)
+        while len(_CG_QUERY_CACHE) > _CG_QUERY_CACHE_MAX:
+            _CG_QUERY_CACHE.popitem(last=False)
     return result
 

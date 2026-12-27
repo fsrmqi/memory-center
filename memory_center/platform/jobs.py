@@ -366,6 +366,12 @@ def _active_index_healthy(active_index, workspace_id, data_dir: Path, database_u
         graph_db = gen_dir / 'graph' / 'graph.db'
         if graph_db.is_symlink() or not graph_db.is_file():
             return False
+        code_graph_db = gen_dir / 'code-graph.db'
+        if code_graph_db.is_file() and not code_graph_db.is_symlink():
+            with sqlite3.connect(f'file:{code_graph_db}?mode=ro', uri=True) as cg_conn:
+                cg_conn.execute('SELECT 1 FROM cg_symbols LIMIT 1').fetchone()
+        elif not (gen_dir / 'code-graph.json').is_file():
+            return False
         with sqlite3.connect(f'file:{graph_db}?mode=ro', uri=True) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if not {'nodes', 'edges', 'index_mirror'}.issubset(tables):
@@ -550,10 +556,10 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         directory.mkdir(parents=True, exist_ok=True)
         import json
 
-        from memory_center.platform.code_graph import build_code_graph, coverage_summary
+        from memory_center.platform.code_graph import build_code_graph, coverage_summary, write_code_graph_sqlite
         report('parsing', 0, None)
         code_graph = build_code_graph(root, files, report, pool, structural_cache, source_digests)
-        (directory / 'code-graph.json').write_text(json.dumps(code_graph, ensure_ascii=False), encoding='utf-8')
+        write_code_graph_sqlite(directory, code_graph)
         store.update('job', job_id, {'code_coverage': coverage_summary(code_graph)})
         workspace_file = directory / 'workspace.yaml'
         services = [ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']]
@@ -658,6 +664,17 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         report('publishing', 0, None, 'chunks')
         store.publish(workspace['workspace_id'], job_id, chunks, str(workspace_file), workspace['config_version'])
         _save_stat_cache(stat_cache_file, fresh_stat)
+        # 只读性能预算与空间健康护栏：仅记录告警，不中断已成功发布的索引。
+        try:
+            from memory_center.platform.health_budget import evaluate_job_budget, inspect_database_budget
+            finished_job = store.get('job', job_id)
+            budget_warnings = evaluate_job_budget(finished_job)
+            db_health = inspect_database_budget(db)
+            budget_warnings.extend(db_health.get('warnings', []))
+            if budget_warnings:
+                store.update('job', job_id, {'budget_warnings': budget_warnings})
+        except Exception:
+            pass
         # 只在发布成功后维护缓存：失败或取消的索引不应改动跨代际的缓存目录。
         if cache_budget:
             store.update('job', job_id, {'parse_cache': {'budget_bytes': cache_budget,
