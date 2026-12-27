@@ -31,4 +31,13 @@ test('查找叫查知识，空的长期记忆只提示添加第一条内容', ()
   assert.match(knowledge, />查知识</)
   assert.match(knowledge, /拒绝这条事实？/)
   assert.match(knowledge, /保留待确认/)
+  assert.match(knowledge, /estimated_external_calls/)
+  assert.match(knowledge, /estimated_internal_unresolved/)
+})
+
+test('后台任务适配 6.0.0b30 的调度阶段、零拷贝复用、解析性能与健康提示', () => {
+  assert.match(jobs, /scheduling:'任务调度'/)
+  assert.match(jobs, /零拷贝复用/)
+  assert.match(jobs, /budget_warnings/)
+  assert.match(jobs, /service_metrics/)
 })

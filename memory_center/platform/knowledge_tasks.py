@@ -3,12 +3,81 @@ import asyncio
 import hashlib
 import json
 import threading
+from datetime import datetime, timedelta, timezone
 
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.diagnostics import failure_receipt
 from memory_center.platform.intelligence import Intelligence
 from memory_center.platform.store import now
-from datetime import datetime, timedelta, timezone
+
+
+def replace_knowledge_rows(store, connection, workspace_id, current, chunks, signature,
+                           knowledge_signature, embedding_mode, profile, project_settings):
+    """Called under the generation lock and the publishing transaction."""
+    from collections import Counter
+
+    from memory_center.platform.retrieval import tokens
+
+    field = "metadata::jsonb->>'kind'" if store.db.url else "json_extract(metadata,'$.kind')"
+    use_fts5 = not store.db.url and current.get('term_backend') == 'fts5'
+    if use_fts5:
+        from memory_center.platform.retrieval import has_chunk_fts, has_chunk_terms
+        if has_chunk_fts(connection):
+            old_non_code = {
+                r[0] for r in connection.execute(
+                    f"SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code'",
+                    (workspace_id,),
+                ).fetchall()
+            }
+            if old_non_code:
+                del_rowids = [
+                    (r[0],) for r in connection.execute(
+                        'SELECT rowid, chunk_id FROM chunk_fts WHERE workspace_id=?',
+                        (workspace_id,),
+                    ).fetchall()
+                    if r[1] in old_non_code
+                ]
+                for offset in range(0, len(del_rowids), 5000):
+                    connection.executemany(
+                        'DELETE FROM chunk_fts WHERE rowid=?',
+                        del_rowids[offset:offset + 5000],
+                    )
+        if has_chunk_terms(connection) and connection.execute(
+            'SELECT 1 FROM chunk_terms WHERE workspace_id=? LIMIT 1', (workspace_id,)
+        ).fetchone() is not None:
+            connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
+    else:
+        connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
+    connection.execute(f"DELETE FROM chunks WHERE workspace_id=? AND {field}!='code'", (workspace_id,))
+    for c in chunks:
+        toks = tokens(c["content"])
+        c["metadata"]["length"] = len(toks)
+        connection.execute('INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding) VALUES(?,?,?,?,?,?,?,?)',
+            (c['id'], workspace_id, current['generation'], c['source_id'], c['content'],
+             json.dumps(c['metadata'], ensure_ascii=False), c['profile'], json.dumps(c['embedding'])))
+        if store.db.url and c['embedding']:
+            connection.execute('UPDATE chunks SET vector_value=?::vector WHERE id=?', (str(c['embedding']), c['id']))
+        if use_fts5:
+            connection.execute(
+                'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
+                (c['id'], workspace_id, current['generation'], ' '.join(toks)),
+            )
+        else:
+            connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
+                [(c['id'], workspace_id, current['generation'], term, n) for term, n in Counter(toks).items()])
+    length_expr = "(metadata::jsonb->>'length')::integer" if store.db.url else "json_extract(metadata,'$.length')"
+    stats = connection.execute(
+        f"SELECT count(*),coalesce(sum({length_expr}),0) FROM chunks WHERE workspace_id=? AND generation=?",
+        (workspace_id, current['generation']),
+    ).fetchone()
+    current.update(wiki_signature=signature,
+        knowledge_signature=knowledge_signature,
+        chunk_count=stats[0],
+        embedding_mode=embedding_mode, embedding_profile=profile,
+        embedding_settings_revision=project_settings['revision'],
+        avg_length=stats[1] / max(1, stats[0]),
+        updated_at=now(), revision=current['revision'] + 1)
+    store._put(connection, 'index', current)
 
 
 class KnowledgeTasks:
@@ -81,10 +150,8 @@ class KnowledgeTasks:
             return task
 
     def run_refresh(self, task_id):
-        from collections import Counter
         from memory_center.platform.embeddings import Embedder, EmbeddingCancelled
         from memory_center.platform.jobs import split_text
-        from memory_center.platform.retrieval import tokens
         task = self.store.get('knowledge_task', task_id)
         workspace_id = task['workspace_id']
         with self.lock:
@@ -113,7 +180,7 @@ class KnowledgeTasks:
                 chunks.extend(split_text(item['content'], metadata, workspace_id=workspace_id))
             settings = self.store.list('model', limit=1)
             embedder = Embedder(settings[0] if settings else {})
-            from memory_center.platform.project_embedding import embedding_settings, effective_embedding_mode
+            from memory_center.platform.project_embedding import effective_embedding_mode, embedding_settings
             project_settings = embedding_settings(self.store, workspace_id)
             embedding_mode = effective_embedding_mode(project_settings, embedder.enabled)
             profile = embedder.profile if embedding_mode != 'off' else ''
@@ -131,7 +198,6 @@ class KnowledgeTasks:
             self.store.update('knowledge_task', task_id, {'model_metrics': dict(embedder.metrics)})
             for chunk, vector in zip(chunks, vectors, strict=True):
                 chunk.update(profile=profile, embedding=vector)
-                chunk['metadata']['length'] = len(tokens(chunk['content']))
             # Knowledge and code share a retrieval generation; replace only knowledge rows atomically.
             with self.lock, self.store.generation_lock(workspace_id), self.store.db.connection(True) as connection:
                 if stopped():
@@ -143,61 +209,9 @@ class KnowledgeTasks:
                     self.platform.catalog.get(workspace_id)['config_version'] != workspace['config_version'] or
                     signature != self.platform.wiki_sources.signature(workspace_id)):
                     raise CatalogError('REVISION_CONFLICT', '来源或源码索引已变化，未发布知识刷新')
-                field = "metadata::jsonb->>'kind'" if self.store.db.url else "json_extract(metadata,'$.kind')"
-                use_fts5 = not self.store.db.url and current.get('term_backend') == 'fts5'
-                if use_fts5:
-                    from memory_center.platform.retrieval import has_chunk_fts, has_chunk_terms
-                    if has_chunk_fts(connection):
-                        old_non_code = {
-                            r[0] for r in connection.execute(
-                                f"SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code'",
-                                (workspace_id,),
-                            ).fetchall()
-                        }
-                        if old_non_code:
-                            del_rowids = [
-                                (r[0],) for r in connection.execute(
-                                    'SELECT rowid, chunk_id FROM chunk_fts WHERE workspace_id=?',
-                                    (workspace_id,),
-                                ).fetchall()
-                                if r[1] in old_non_code
-                            ]
-                            for offset in range(0, len(del_rowids), 5000):
-                                connection.executemany(
-                                    'DELETE FROM chunk_fts WHERE rowid=?',
-                                    del_rowids[offset:offset + 5000],
-                                )
-                    if has_chunk_terms(connection) and connection.execute(
-                        'SELECT 1 FROM chunk_terms WHERE workspace_id=? LIMIT 1', (workspace_id,)
-                    ).fetchone() is not None:
-                        connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
-                else:
-                    connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
-                connection.execute(f"DELETE FROM chunks WHERE workspace_id=? AND {field}!='code'", (workspace_id,))
-                for c in chunks:
-                    connection.execute('INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding) VALUES(?,?,?,?,?,?,?,?)',
-                        (c['id'], workspace_id, current['generation'], c['source_id'], c['content'],
-                         json.dumps(c['metadata'], ensure_ascii=False), c['profile'], json.dumps(c['embedding'])))
-                    if self.store.db.url and c['embedding']:
-                        connection.execute('UPDATE chunks SET vector_value=?::vector WHERE id=?', (str(c['embedding']), c['id']))
-                    toks = tokens(c['content'])
-                    if use_fts5:
-                        connection.execute(
-                            'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
-                            (c['id'], workspace_id, current['generation'], ' '.join(toks)),
-                        )
-                    else:
-                        connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
-                            [(c['id'], workspace_id, current['generation'], term, n) for term, n in Counter(toks).items()])
-                rows = connection.execute('SELECT metadata FROM chunks WHERE workspace_id=? AND generation=?', (workspace_id, current['generation'])).fetchall()
-                current.update(wiki_signature=signature,
-                    knowledge_signature=self.platform.knowledge.signature(workspace_id),
-                    chunk_count=len(rows),
-                    embedding_mode=embedding_mode, embedding_profile=profile,
-                    embedding_settings_revision=project_settings['revision'],
-                    avg_length=sum(json.loads(r[0])['length'] for r in rows) / max(1, len(rows)),
-                    updated_at=now(), revision=current['revision'] + 1)
-                self.store._put(connection, 'index', current)
+                replace_knowledge_rows(self.store, connection, workspace_id, current, chunks,
+                                       signature, self.platform.knowledge.signature(workspace_id),
+                                       embedding_mode, profile, project_settings)
                 receipt = self.store.get('knowledge_task', task_id)
                 receipt.update(status='succeeded', phase='published', completed=len(chunks), finished_at=now(), revision=receipt['revision'] + 1)
                 self.store._put(connection, 'knowledge_task', receipt)

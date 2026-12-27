@@ -96,13 +96,13 @@ class IndexLimits:
                 f'{self.max_total_bytes // (1024 ** 2)} MiB')
 
 
-def scan_source_files(root, limits: IndexLimits, progress=None):
+def scan_source_files(root, limits: IndexLimits, progress=None, *, on_directory=None):
     """扫描已登记源码范围，超过软上限且未显式批准时失败。
 
     ``source_files`` 本身保持无限制，便于被其它调用方直接复用；预算只在此处施加。
     """
     files, total, oversized = [], 0, ''
-    for path in source_files(root):
+    for path in source_files(root, on_directory=on_directory):
         try:
             size = path.stat().st_size
         except OSError:
@@ -155,8 +155,10 @@ def is_generated_artifact_name(name: str) -> bool:
     return lower.endswith(_GENERATED_ARTIFACT_SUFFIXES)
 
 
-def source_files(root):
+def source_files(root, *, on_directory=None):
     for parent, dirs, files in os.walk(root, followlinks=False):
+        if on_directory is not None:
+            on_directory(parent)
         dirs[:] = sorted(d for d in dirs if not is_ignored_dir_name(d) and not (Path(parent) / d).is_symlink())
         for name in sorted(files):
             path = Path(parent) / name
@@ -211,6 +213,40 @@ def split_text(text, metadata, workspace_id=''):
     return chunks
 
 
+class IndexMeasurements:
+    """Wall time and process counters. The worker is normally one process per job."""
+
+    def __init__(self):
+        self.last = time.perf_counter()
+        self.timings = {}
+        self.start_io = self.io()
+
+    @staticmethod
+    def io():
+        try:
+            return {k: int(v) for k, v in (line.split(':') for line in Path('/proc/self/io').read_text().splitlines())
+                    if k in {'read_bytes', 'write_bytes'}}
+        except (ValueError, OSError):
+            return {}
+
+    def mark(self, name):
+        stamp = time.perf_counter()
+        self.timings[name] = round((stamp - self.last) * 1000, 2)
+        self.last = stamp
+
+    def result(self):
+        import sys
+        result = {'phase_ms': self.timings, 'worker_io': {
+            key: value - self.start_io[key] for key, value in self.io().items() if key in self.start_io}}
+        try:
+            import resource
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            result['worker_peak_bytes'] = rss if sys.platform == 'darwin' else rss * 1024
+        except (ImportError, OSError):
+            pass
+        return result
+
+
 class JobProgress:
     """按真实完成量报告当前阶段；未知总量不伪造百分比。"""
     def __init__(self, store, job_id):
@@ -236,34 +272,34 @@ class JobProgress:
         self.last, self.phase = stamp, phase
 
 
-def assign_services(config, files):
-    """预先解析服务路径，按最具体范围一次分配文件（保留给单归属调用方）。"""
-    scopes = sorted(((s.name, config.resolve_service_path(s)) for s in config.services),
-                    key=lambda pair: len(pair[1].parts), reverse=True)
-    owned = {s.name: [] for s in config.services}
+def _service_paths(config, files, *, single):
+    """Cache all owners per directory for this scan, including equal roots."""
+    scopes = {}
+    for service in config.services:
+        scopes.setdefault(config.resolve_service_path(service).parts, []).append(service.name)
+    owned = {service.name: [] for service in config.services}
+    parents = {(): ()}
     for path in files:
-        for name, scope in scopes:
-            if path.is_relative_to(scope):
-                owned[name].append(str(path))
-                break
+        parts = path.parts
+        parent = parts[:-1]
+        missing = []
+        while parent not in parents:
+            missing.append(parent)
+            parent = parent[:-1]
+        for directory in reversed(missing):
+            parents[directory] = tuple(scopes.get(directory, ())) + parents[directory[:-1]]
+        owners = tuple(scopes.get(parts, ())) + parents[parts[:-1]]
+        for name in owners[:1] if single else owners:
+            owned[name].append(str(path))
     return owned
+
+
+def assign_services(config, files):
+    return _service_paths(config, files, single=True)
 
 
 def assign_all_services(config, files):
-    """预先解析服务路径，返回每个文件对应的全部重叠归属服务（按最具体顺序排列）。
-
-    与 ``reindex.py`` 的多服务投影语义完全一致：父服务与子服务目录重叠时，
-    同一文件修改会同时触发所有归属服务的增量更新，但解析仍只执行一次。
-    """
-    scopes = sorted(((s.name, config.resolve_service_path(s)) for s in config.services),
-                    key=lambda pair: len(pair[1].parts), reverse=True)
-    owned = {s.name: [] for s in config.services}
-    for path in files:
-        path_str = str(path)
-        for name, scope in scopes:
-            if path.is_relative_to(scope):
-                owned[name].append(path_str)
-    return owned
+    return _service_paths(config, files, single=False)
 
 
 def stop_process(process, force=False):
@@ -432,6 +468,43 @@ def _active_index_healthy(active_index, workspace_id, data_dir: Path, database_u
         return False
 
 
+def _knowledge_chunks(knowledge, workspace_id):
+    chunks = []
+    for kind, item in knowledge.active(workspace_id):
+        chunks.extend(split_text(item['content'], {'kind': kind, 'source_id': item['id'],
+                      'source_revision': item['revision'], 'title': item['title'], 'owner': item.get('owner', ''),
+                      **({k: item[k] for k in ['wiki_source_id', 'relative_path', 'hash', 'source_name']} |
+                         {'path': item['source_name'] + '/' + item['relative_path']} if item.get('wiki_source_id') else {})},
+                      workspace_id=workspace_id))
+    return chunks
+
+
+def _publish_knowledge_change(store, workspace, job_id, index, chunks, wiki_sig, knowledge_sig,
+                              mode, profile, settings, summary):
+    import json
+
+    from memory_center.platform.knowledge_tasks import replace_knowledge_rows
+    from memory_center.platform.project_embedding import embedding_settings
+
+    wid = workspace['workspace_id']
+    with store.generation_lock(wid), store.db.connection(True) as conn:
+        def snapshot(kind, key):
+            row = conn.execute('SELECT payload FROM records WHERE kind=? AND id=?', (kind, key)).fetchone()
+            if not row:
+                raise CatalogError('REVISION_CONFLICT', '发布基线已不存在')
+            return json.loads(row[0])
+
+        job = snapshot('job', job_id)
+        if job['status'] != 'running':
+            return
+        current = snapshot('index', wid)
+        if current != index or embedding_settings(store, wid)['revision'] != settings['revision']:
+            raise CatalogError('REVISION_CONFLICT', '索引或向量设置已变化，未发布知识刷新')
+        replace_knowledge_rows(store, conn, wid, current, chunks, wiki_sig, knowledge_sig, mode, profile, settings)
+        job.update(summary, status='succeeded', finished_at=now(), progress=100, revision=job['revision'] + 1)
+        store._put(conn, 'job', job)
+
+
 def run_index(data_dir, database_url, workspace, job_id, limits=None, file_workers=0):
     """子进程内装配旧事实引擎；派生 YAML 位于新服务 generation，绝不读源码旧配置。
 
@@ -453,6 +526,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
     catalog = PostgresCatalog(data_dir, database_url) if database_url else CatalogStore(data_dir)
     report = JobProgress(store, job_id)
     pool = WorkPool(file_workers, kind='parse')
+    phases = IndexMeasurements()
     # 解析缓存落在**工作区级**目录，不在 generation 内：generation 会被 prune 清理，
     # 而缓存必须跨代际存活，「只改了几个文件的再次索引」才能跳过其余文件的解析。
     cache_root = data_dir / 'workspaces' / workspace['workspace_id'] / 'parse-cache'
@@ -475,80 +549,78 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         files = scan_source_files(root, limits, report)
         import json
 
+        phases.mark('scan')
         services = [ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']]
         config = WorkspaceConfig(workspace=workspace['workspace_id'], root=str(root), services=services)
-        # 零拷贝 unchanged 快速通道：源码、配置、完整知识签名、向量设置、term_backend
-        # 与核心索引产物完整性全部验证通过时，才条件原子地复用当前生效代际。
+        from memory_center.platform.incremental_index import plan_incremental, source_manifest
+        from memory_center.platform.project_embedding import effective_embedding_mode, embedding_settings
+
+        wid = workspace['workspace_id']
+        owned_by_service = assign_all_services(config, files)
         try:
-            active_index = store.get('index', workspace['workspace_id'])
+            active_index = store.get('index', wid)
         except CatalogError:
             active_index = None
-        if active_index is not None and active_index.get('config_version') == workspace['config_version']:
-            healthy = _active_index_healthy(active_index, workspace['workspace_id'], data_dir, database_url, store)
-            if healthy:
-                prev_dir = Path(active_index['workspace_file']).parent
-                prev_manifest_file = prev_dir / 'source-manifest.json'
-                if prev_manifest_file.is_file() and not prev_manifest_file.is_symlink():
-                    try:
-                        prev_manifest = json.loads(prev_manifest_file.read_text(encoding='utf-8'))
-                        fast_digests, fast_stat = _digest_with_stat_cache(files, stat_cache)
-                        owned_fast = assign_all_services(config, files)
-                        from memory_center.platform.incremental_index import plan_incremental, source_manifest
-                        curr_manifest = source_manifest(root, workspace, fast_digests, owned_fast)
-                        fast_plan = plan_incremental(prev_manifest, curr_manifest, [s.name for s in services])
-                        if fast_plan['mode'] == 'unchanged':
-                            wiki_sig_fast = WikiSources(store).signature(workspace['workspace_id'])
-                            knowledge_sig_fast = knowledge.signature(workspace['workspace_id'])
-                            if (
-                                wiki_sig_fast == active_index.get('wiki_signature', '')
-                                and knowledge_sig_fast == active_index.get('knowledge_signature', '')
-                                and active_index.get('knowledge_signature', '') != ''
-                            ):
-                                model_rows = store.list('model', limit=1)
-                                embedder_fast = Embedder(model_rows[0] if model_rows else {})
-                                from memory_center.platform.project_embedding import (
-                                    effective_embedding_mode,
-                                    embedding_settings,
-                                )
-                                proj_emb_fast = embedding_settings(store, workspace['workspace_id'])
-                                emb_mode_fast = effective_embedding_mode(proj_emb_fast, embedder_fast.enabled)
-                                emb_profile_fast = embedder_fast.profile if emb_mode_fast != 'off' else ''
-                                if (
-                                    emb_mode_fast == active_index.get('embedding_mode', 'off')
-                                    and proj_emb_fast['revision'] == active_index.get('embedding_settings_revision', 0)
-                                    and emb_profile_fast == active_index.get('embedding_profile', '')
-                                ):
-                                    # 重新扫描文件列表（避免漏检新增文件）并复核源码、配置与知识签名。
-                                    recheck_files = scan_source_files(root, limits)
-                                    recheck_digests, fast_stat = _digest_with_stat_cache(recheck_files, fast_stat)
-                                    if recheck_digests != fast_digests:
-                                        raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
-                                    current_ws = catalog.get(workspace['workspace_id'])
-                                    if current_ws['status'] != 'active' or current_ws['config_version'] != workspace['config_version']:
-                                        raise CatalogError('WORKSPACE_CHANGED', '项目配置已改变，未发布索引')
-                                    if knowledge_sig_fast != knowledge.signature(workspace['workspace_id']):
-                                        raise CatalogError('WIKI_CHANGED', '知识或 Wiki 来源已变化，等待下一轮索引')
-                                    _save_stat_cache(stat_cache_file, fast_stat)
-                                    fast_plan_summary = {
-                                        k: v for k, v in fast_plan.items() if k != 'changed_paths'
-                                    }
-                                    fast_plan_summary['baseline_generation'] = active_index['generation']
-                                    fast_plan_summary['fast_path'] = True
-                                    store.finish_running_job(job_id, {
-                                        'phase': 'publishing',
-                                        'detail': '源码、知识与配置均无变化，已零拷贝复用当前生效索引',
-                                        'incremental': fast_plan_summary,
-                                        'wiki_signature': wiki_sig_fast,
-                                        'knowledge_signature': knowledge_sig_fast,
-                                        'embedding_mode': emb_mode_fast,
-                                        'embedding_settings_revision': proj_emb_fast['revision'],
-                                        'embedding_profile': emb_profile_fast,
-                                    })
-                                    return
-                    except CatalogError:
-                        raise
-                    except (OSError, ValueError, KeyError, TypeError):
-                        pass
+        planned = None
+        if (active_index and active_index.get('config_version') == workspace['config_version']
+                and _active_index_healthy(active_index, wid, data_dir, database_url, store)):
+            prev_dir = Path(active_index['workspace_file']).parent
+            prev_file = prev_dir / 'source-manifest.json'
+            if prev_file.is_file() and not prev_file.is_symlink():
+                try:
+                    previous = json.loads(prev_file.read_text(encoding='utf-8'))
+                    fast_digests, fast_stat = _digest_with_stat_cache(files, stat_cache)
+                    curr_manifest = source_manifest(root, workspace, fast_digests, owned_by_service)
+                    planned = plan_incremental(previous, curr_manifest, [s.name for s in services])
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    planned = None
+        phases.mark('plan')
+        if planned and planned['mode'] == 'unchanged':
+            wiki_sig = WikiSources(store).signature(wid)
+            knowledge_sig = knowledge.signature(wid)
+            model_rows = store.list('model', limit=1)
+            embedder = Embedder(model_rows[0] if model_rows else {})
+            settings = embedding_settings(store, wid)
+            mode = effective_embedding_mode(settings, embedder.enabled)
+            profile = embedder.profile if mode != 'off' else ''
+            if (mode == active_index.get('embedding_mode', 'off')
+                    and settings['revision'] == active_index.get('embedding_settings_revision', 0)
+                    and profile == active_index.get('embedding_profile', '')):
+                refresh = (not knowledge_sig or knowledge_sig != active_index.get('knowledge_signature')
+                           or wiki_sig != active_index.get('wiki_signature'))
+                if refresh:
+                    report('knowledge', 0, None, 'items')
+                    chunks = _knowledge_chunks(knowledge, wid)
+                    vectors = (embedder.embed_many([c['content'] for c in chunks],
+                               should_stop=lambda: store.get('job', job_id)['status'] != 'running')
+                               if mode != 'off' else [[] for _ in chunks])
+                    for chunk, vector in zip(chunks, vectors, strict=True):
+                        chunk.update(profile=profile, embedding=vector)
+                recheck_files = scan_source_files(root, limits)
+                recheck_digests, fast_stat = _digest_with_stat_cache(recheck_files, fast_stat)
+                if recheck_digests != fast_digests:
+                    raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
+                current_ws = catalog.get(wid)
+                if current_ws['status'] != 'active' or current_ws['config_version'] != workspace['config_version']:
+                    raise CatalogError('WORKSPACE_CHANGED', '项目配置已改变，未发布索引')
+                if knowledge_sig != knowledge.signature(wid) or wiki_sig != WikiSources(store).signature(wid):
+                    raise CatalogError('WIKI_CHANGED', '知识或 Wiki 来源已变化，等待下一轮索引')
+                _save_stat_cache(stat_cache_file, fast_stat)
+                incremental = {k: v for k, v in planned.items() if k != 'changed_paths'}
+                incremental.update(baseline_generation=active_index['generation'], graph_mode='unchanged',
+                                   fast_path=not refresh, knowledge_only=refresh)
+                summary = dict(phase='publishing', incremental=incremental, wiki_signature=wiki_sig,
+                               knowledge_signature=knowledge_sig, embedding_mode=mode,
+                               embedding_settings_revision=settings['revision'], embedding_profile=profile,
+                               detail='已更新知识，复用代码索引' if refresh else '源码、知识与配置均无变化，已零拷贝复用当前生效索引')
+                phases.mark('knowledge' if refresh else 'recheck')
+                summary['measurements'] = phases.result()
+                if refresh:
+                    _publish_knowledge_change(store, workspace, job_id, active_index, chunks, wiki_sig,
+                                              knowledge_sig, mode, profile, settings, summary)
+                else:
+                    store.finish_running_job(job_id, summary)
+                return
         # 缓存预算按**可解析源码规模**自适应：载荷约为源码的 6 倍，固定 512 MiB 会让
         # 大工作区每轮都淘汰刚写下的条目。显式设置 MEMORY_CENTER_PARSE_CACHE_MB 时
         # （含 0 关闭）以它为准，故这里只在未设置 env 时受益。
@@ -587,11 +659,6 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         import json
 
         from memory_center.platform.code_graph import build_code_graph, coverage_summary, write_code_graph_sqlite
-        services = [ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']]
-        config = WorkspaceConfig(workspace=workspace['workspace_id'], root=str(root), services=services)
-        # 记录全部重叠归属服务：父服务与子服务共享同一文件时，变更必须同时触发两边增量更新，
-        # 并供 P3c 单次 Java AST 解析复用同一棵 tree-sitter AST 写入 java_cache。
-        owned_by_service = assign_all_services(config, files)
         svc_by_name = {s.name: s for s in services}
         java_targets: dict[str, tuple[str, str]] = {}
         for svc_name, svc_paths in owned_by_service.items():
@@ -601,6 +668,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             for p_str in svc_paths:
                 if p_str not in java_targets and p_str.lower().endswith('.java'):
                     java_targets[p_str] = (svc_name, config.service_logical_file_path(svc_obj, Path(p_str)))
+        phases.mark('chunks_and_owners')
         report('parsing', 0, None)
         code_graph = build_code_graph(
             root, files, report, pool, structural_cache, source_digests,
@@ -608,21 +676,26 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         )
         write_code_graph_sqlite(directory, code_graph)
         store.update('job', job_id, {'code_coverage': coverage_summary(code_graph)})
+        del code_graph
+        phases.mark('code_graph')
         workspace_file = directory / 'workspace.yaml'
         workspace_file.write_text(yaml.safe_dump({'workspace': config.workspace, 'root': config.root,
                                    'services': [{'name': s.name, 'path': s.path, 'type': s.type} for s in services]}), encoding='utf-8')
         from memory_center.platform.incremental_index import (
             _row_owners,
             compute_narrow_graph_paths,
+            java_facts_equal,
             load_baseline,
-            source_manifest,
+            reference_seeds,
         )
         manifest = source_manifest(root, workspace, source_digests, owned_by_service)
         incremental, previous_manifest = load_baseline(store, workspace['workspace_id'], directory, manifest,
                                                        [s.name for s in services])
+        phases.mark('baseline')
         affected = incremental['changed_services']
         affected_set = set(affected)
         narrow_rel_paths = None
+        stable_facts = False
         if (
             incremental['mode'] == 'incremental'
             and previous_manifest
@@ -632,13 +705,19 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             and not incremental['added_files'] and not incremental['deleted_files']
             and incremental.get('changed_paths')
         ):
-            narrow_rel_paths = compute_narrow_graph_paths(
-                directory / 'graph' / 'graph.db',
-                incremental['changed_paths'],
-            )
+            changes = incremental['changed_paths']
+            stable_facts = java_facts_equal(changes, previous_manifest, manifest, java_targets, java_cache)
+            if stable_facts:
+                narrow_rel_paths = changes
+            else:
+                baseline_db = directory.parent / incremental['baseline_generation'] / 'code-graph.db'
+                seeds = reference_seeds(baseline_db, directory / 'code-graph.db', changes)
+                if seeds:
+                    narrow_rel_paths = compute_narrow_graph_paths(directory / 'graph' / 'graph.db', seeds)
         inc_summary = {k: v for k, v in incremental.items() if k != 'changed_paths'}
         if narrow_rel_paths is not None:
             inc_summary['graph_mode'] = 'narrow'
+            inc_summary['facts_unchanged'] = stable_facts
             inc_summary['narrow_affected_files'] = len(narrow_rel_paths)
         else:
             inc_summary['graph_mode'] = 'unchanged' if incremental['mode'] == 'unchanged' else 'full'
@@ -678,7 +757,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
                 progress=service_progress, resolve_all_relations=use_resolve_all,
                 write_service_shards=False, keep_inner_generations=1,
-                materialize_bm25=False, graph_path_only=use_path_only,
+                materialize_bm25=False, graph_path_only=use_path_only, file_metadata_only=stable_facts,
             )
             if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
                 sm = dict(reindex_counts['service_metrics'])
@@ -705,20 +784,15 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                     pass
         report('services', len(services), len(services), 'services', '服务事实已就绪，跨文件关系已核对')
         (directory / 'source-manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+        phases.mark('service_graph')
         report('knowledge', 0, None, 'items')
         wiki_signature = WikiSources(store).signature(workspace['workspace_id'])
         knowledge_signature = knowledge.signature(workspace['workspace_id'])
         store.update('job', job_id, {'wiki_signature': wiki_signature,
                                      'knowledge_signature': knowledge_signature})
-        for kind, item in knowledge.active(workspace['workspace_id']):
-            chunks.extend(split_text(item['content'], {'kind': kind, 'source_id': item['id'],
-                          'source_revision': item['revision'], 'title': item['title'], 'owner': item.get('owner', ''),
-                          **({k: item[k] for k in ['wiki_source_id', 'relative_path', 'hash', 'source_name']} |
-                             {'path': item['source_name'] + '/' + item['relative_path']} if item.get('wiki_source_id') else {})},
-                          workspace_id=workspace['workspace_id']))
+        chunks.extend(_knowledge_chunks(knowledge, workspace['workspace_id']))
         settings = store.list('model', limit=1)
         embedder = Embedder(settings[0] if settings else {})
-        from memory_center.platform.project_embedding import embedding_settings, effective_embedding_mode
         project_settings = embedding_settings(store, workspace['workspace_id'])
         embedding_mode = effective_embedding_mode(project_settings, embedder.enabled)
         store.update('job', job_id, {'embedding_mode': embedding_mode,
@@ -768,6 +842,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             raise CatalogError('WIKI_CHANGED', 'Wiki 来源已变化，等待下一轮自动索引')
         if knowledge_signature != knowledge.signature(workspace['workspace_id']):
             raise CatalogError('WIKI_CHANGED', '知识或 Wiki 来源已变化，等待下一轮自动索引')
+        phases.mark('knowledge_and_validation')
         report('publishing', 0, None, 'chunks')
         post_publish_ms = {}
         t_pub = time.monotonic()
@@ -789,7 +864,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             pass
         post_publish_ms['health_budget'] = round((time.monotonic() - t_budget) * 1000, 1)
         # 只在发布成功后维护缓存：失败或取消的索引不应改动跨代际的缓存目录。
-        tail_updates = {'post_publish_ms': post_publish_ms}
+        phases.mark('publish')
+        tail_updates = {'post_publish_ms': post_publish_ms, 'measurements': phases.result()}
         if budget_warnings:
             tail_updates['budget_warnings'] = budget_warnings
         if cache_budget:

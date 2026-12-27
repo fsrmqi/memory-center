@@ -2,7 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import ts from 'typescript'
-async function moduleAt(name){const source=fs.readFileSync(new URL('../src/'+name+'.ts',import.meta.url),'utf8');return import('data:text/javascript;base64,'+Buffer.from(ts.transpile(source,{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext})).toString('base64'))}
+async function moduleAt(name){
+  if (typeof globalThis.Bun !== 'undefined') {
+    return import(new URL('../src/'+name+'.ts',import.meta.url).href)
+  }
+  const source=fs.readFileSync(new URL('../src/'+name+'.ts',import.meta.url),'utf8');
+  return import('data:text/javascript;base64,'+Buffer.from(ts.transpile(source,{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext})).toString('base64'))
+}
 const navigation=await moduleAt('navigation'),drafts=await moduleAt('drafts')
 globalThis.window={location:{hash:'#/wiki?workspace=ws_example&page=3&size=20&q=hello'},history:{replaceState(_a,_b,value){window.location.hash=value}},dispatchEvent(){}}
 const values=new Map();globalThis.sessionStorage={getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)}

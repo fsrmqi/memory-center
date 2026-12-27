@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b31 — 增量图一致性与缺行修复 / Incremental graph consistency and missing-row recovery
+
+- 文件内容修改时递归追踪所有入边和分派实现，超过范围上限时重新解析全图关系。新增、删除和移动文件也会重新解析全图关系，确保之前未解析的引用可以重新绑定。最后一个引用移除后清理无文件归属的推断方法。
+- 首次从旧版更新索引时重建一次服务事实，修复可能遗留的缺边。快速复用前核对生效代际、分块数和 SQLite FTS5 行数，数量不符时重新发布。不会开启向量化。
+- Follow transitive incoming edges and dispatch targets for edits. Recompute global relations for file additions, removals, moves and oversized scopes. Remove inferred methods without a backing file only when no references remain.
+- The first index update rebuilds older service facts once to recover missing edges. Validate generation identity and chunk/FTS5 row counts before reuse. Embedding preferences are preserved.
+
 ## 6.0.0b30 — 全量 Bug 修复、P3c 单次 Java AST 解析与 P5 测试/死代码清理 / Bug fixes, P3c single-pass Java AST, and P5 cleanup
 
 - **修复 b24–b29 并行审计发现的全部关键 Bug**：

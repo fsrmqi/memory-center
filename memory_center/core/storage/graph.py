@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import marshal
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
+import zlib
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -79,6 +83,61 @@ class GraphEdge:
 _COUNTS_CACHE: dict[tuple[str, int, int, int, int], dict[str, int]] = {}
 _COUNTS_CACHE_LOCK = threading.Lock()
 _COUNTS_CACHE_MAX = 128
+
+
+class _GraphBatch:
+    """Keep duplicate order across flushes. Last emission wins, as in rebuild()."""
+
+    def __init__(self, table, encode, limit):
+        self.spool = tempfile.SpooledTemporaryFile(max_size=8 << 20)
+        self.encode = encode
+        self.limit = limit
+        self.count = 0
+        self.rows = []
+        self.sql = {
+            "nodes": "INSERT OR REPLACE INTO nodes(id,type,name,project,file_path,line,metadata_json) VALUES(?,?,?,?,?,?,?)",
+            "edges": "INSERT OR REPLACE INTO edges(id,source_id,target_id,type,confidence,metadata_json) VALUES(?,?,?,?,?,?)",
+        }[table]
+
+    def __len__(self):
+        return self.count
+
+    def extend(self, items):
+        for item in items:
+            self.append(item)
+
+    def append(self, item):
+        self.rows.append(self.encode(item))
+        self.count += 1
+        if len(self.rows) >= self.limit:
+            self.flush()
+
+    def flush(self):
+        if self.rows:
+            self.rows.sort(key=lambda row: row[0])
+            # Private, task-local bytes only. No persisted or external input.
+            marshal.dump(zlib.compress(marshal.dumps(self.rows), 1), self.spool)
+            self.rows.clear()
+
+    def write(self, conn):
+        end = self.spool.tell()
+        self.spool.seek(0)
+        while self.spool.tell() < end:
+            batch = marshal.loads(zlib.decompress(marshal.load(self.spool)))
+            conn.executemany(self.sql, batch)
+            del batch
+        self.rows.sort(key=lambda row: row[0])
+        conn.executemany(self.sql, self.rows)
+        self.rows.clear()
+
+
+def _node_row(node):
+    return (node.id, node.type, node.name, node.project, node.file_path, node.line, _metadata_json(node.metadata))
+
+
+def _edge_row(edge):
+    return (edge.id, edge.source_id, edge.target_id, edge.type, edge.confidence,
+            _metadata_json(_edge_metadata(edge.type, edge.metadata)))
 
 
 class _GraphOperations:
@@ -193,47 +252,25 @@ class _GraphOperations:
         *,
         clear_search: bool = True,
     ) -> None:
-        # rebuild() is the hot path during full reindex. Two changes
-        # versus the previous loop-of-INSERT implementation:
-        #
-        # 1. Switch to executemany so the SQLite bytecode is prepared
-        #    once instead of per-row. On a 16K-symbol Java monorepo this
-        #    cuts the rebuild itself by ~5×.
-        # 2. Wrap the whole rebuild in fast_write_mode so synchronous is
-        #    OFF for the duration. Reindex is restartable from source
-        #    code, so a power loss only forces a re-run — never silent
-        #    data loss on a user-owned write.
+        with self.rebuild_stream(clear_search=clear_search) as (node_batch, edge_batch):
+            node_batch.extend(nodes)
+            edge_batch.extend(edges)
+
+    @contextmanager
+    def rebuild_stream(self, *, clear_search=True, batch_size=32768):
+        """Stream a complete derived graph into a single rollback-safe transaction."""
+        # The coordinator renews its lease through another connection while
+        # facts are generated. Acquire the writer only after the last heartbeat.
+        nodes = _GraphBatch("nodes", _node_row, batch_size)
+        edges = _GraphBatch("edges", _edge_row, batch_size)
+        with nodes.spool, edges.spool:
+            yield nodes, edges
+            self._replace_batches(nodes, edges, clear_search)
+
+    def _replace_batches(self, nodes, edges, clear_search):
         from .pragmas import fast_write_mode
 
         conn = self.connect()
-        node_rows = [
-            (
-                node.id,
-                node.type,
-                node.name,
-                node.project,
-                node.file_path,
-                node.line,
-                _metadata_json(node.metadata),
-            )
-            for node in nodes
-        ]
-        edge_rows = [
-            (
-                edge.id,
-                edge.source_id,
-                edge.target_id,
-                edge.type,
-                edge.confidence,
-                _metadata_json(_edge_metadata(edge.type, edge.metadata)),
-            )
-            for edge in edges
-        ]
-        # Load-then-Index + Sort-Merge Bulk Load：按主键排序、先删二级索引再批量写入，
-        # 最后一次性按外排序重建索引，避免 279 万条边在 6 棵 B-Tree 上逐行随机分裂。
-        node_rows.sort(key=lambda row: row[0])
-        edge_rows.sort(key=lambda row: row[0])
-        # 去掉被 idx_edges_source_type / idx_edges_target_type 最左前缀完全覆盖的冗余单列索引。
         secondary_indexes = (
             ("idx_nodes_type_name", "CREATE INDEX IF NOT EXISTS idx_nodes_type_name ON nodes(type, name)"),
             ("idx_nodes_project", "CREATE INDEX IF NOT EXISTS idx_nodes_project ON nodes(project)"),
@@ -243,39 +280,19 @@ class _GraphOperations:
             ("idx_edges_source_type", "CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type)"),
             ("idx_edges_target_type", "CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type)"),
         )
-        with fast_write_mode(conn):
-            for index_name in ("idx_edges_source", "idx_edges_target"):
-                conn.execute(f"DROP INDEX IF EXISTS {index_name}")
-            for index_name, _ddl in secondary_indexes:
-                conn.execute(f"DROP INDEX IF EXISTS {index_name}")
-            try:
-                conn.execute("DELETE FROM edges")
-                conn.execute("DELETE FROM nodes")
-                conn.execute("DELETE FROM file_generations")
-                if clear_search:
-                    try:
-                        conn.execute("DELETE FROM node_search")
-                    except sqlite3.OperationalError:
-                        pass
-                batch_size = 50_000
-                if node_rows:
-                    node_sql = (
-                        """INSERT OR REPLACE INTO nodes(id, type, name, project, file_path, line, metadata_json)
-                           VALUES(?, ?, ?, ?, ?, ?, ?)"""
-                    )
-                    for offset in range(0, len(node_rows), batch_size):
-                        conn.executemany(node_sql, node_rows[offset:offset + batch_size])
-                if edge_rows:
-                    edge_sql = (
-                        """INSERT OR REPLACE INTO edges(id, source_id, target_id, type, confidence, metadata_json)
-                           VALUES(?, ?, ?, ?, ?, ?)"""
-                    )
-                    for offset in range(0, len(edge_rows), batch_size):
-                        conn.executemany(edge_sql, edge_rows[offset:offset + batch_size])
-            finally:
-                for _index_name, ddl in secondary_indexes:
-                    conn.execute(ddl)
-            conn.commit()
+        with fast_write_mode(conn), conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for name in ("idx_edges_source", "idx_edges_target", *(i for i, _ in secondary_indexes)):
+                conn.execute(f"DROP INDEX IF EXISTS {name}")
+            conn.execute("DELETE FROM edges")
+            conn.execute("DELETE FROM nodes")
+            conn.execute("DELETE FROM file_generations")
+            if clear_search and conn.execute("SELECT 1 FROM sqlite_master WHERE name='node_search'").fetchone():
+                conn.execute("DELETE FROM node_search")
+            nodes.write(conn)
+            edges.write(conn)
+            for _, ddl in secondary_indexes:
+                conn.execute(ddl)
         self._invalidate_counts_cache()
 
     def upsert_node(self, node: GraphNode) -> None:
@@ -306,6 +323,8 @@ class _GraphOperations:
                       file_path=excluded.file_path,
                       line=excluded.line,
                       metadata_json=excluded.metadata_json
+                    WHERE (type,name,project,file_path,line,metadata_json) IS NOT
+                          (excluded.type,excluded.name,excluded.project,excluded.file_path,excluded.line,excluded.metadata_json)
                     """,
                     node_rows,
                 )
@@ -325,6 +344,8 @@ class _GraphOperations:
                       type=excluded.type,
                       confidence=excluded.confidence,
                       metadata_json=excluded.metadata_json
+                    WHERE (source_id,target_id,type,confidence,metadata_json) IS NOT
+                          (excluded.source_id,excluded.target_id,excluded.type,excluded.confidence,excluded.metadata_json)
                     """,
                     edge_rows,
                 )
@@ -718,14 +739,15 @@ class _GraphOperations:
             }
         return ordered
 
-    def remove_by_scope(self, project_filter: set[str], path_filters: list[str], *, preserve_incoming: bool = False) -> set[str]:
+    def remove_by_scope(self, project_filter: set[str], path_filters: list[str], *,
+                        preserve_incoming: bool = False, keep_edges=(), keep_nodes=()) -> set[str]:
         """Remove nodes/edges matching project or path scope. Returns removed node IDs."""
         if not project_filter and not path_filters:
             return set()
         with self.connect() as conn:
             # Temporary scope tables keep expression depth and parameter count
             # constant regardless of the number of files or removed nodes.
-            for table in ("scope_projects", "scope_paths", "scope_nodes"):
+            for table in ("scope_projects", "scope_paths", "scope_nodes", "scope_inferred", "keep_edges", "keep_nodes"):
                 conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table} (value TEXT PRIMARY KEY)")
                 conn.execute(f"DELETE FROM {table}")
             conn.executemany("INSERT OR IGNORE INTO scope_projects VALUES (?)",
@@ -747,10 +769,28 @@ class _GraphOperations:
             removed_ids = {row[0] for row in conn.execute("SELECT value FROM scope_nodes")}
             if not removed_ids:
                 return set()
+            # An unresolved target has no owning file. Remember just the inferred
+            # methods referenced by this scope before dropping their incoming edges.
+            conn.execute("""INSERT OR IGNORE INTO scope_inferred
+                SELECT n.id FROM scope_nodes s
+                JOIN edges e ON e.source_id=s.value
+                JOIN nodes n ON n.id=e.target_id
+                WHERE e.type='CALLS_METHOD' AND n.type='Method' AND n.file_path=''
+                  AND json_extract(n.metadata_json, '$.inferred')=1""")
+            conn.executemany("INSERT OR IGNORE INTO keep_edges VALUES (?)", ((key,) for key in keep_edges))
+            conn.executemany("INSERT OR IGNORE INTO keep_nodes VALUES (?)", ((key,) for key in keep_nodes))
             predicate = "source_id IN (SELECT value FROM scope_nodes)"
             if not preserve_incoming:
                 predicate += " OR target_id IN (SELECT value FROM scope_nodes)"
-            conn.execute(f"DELETE FROM edges WHERE {predicate}")
+            conn.execute(f"DELETE FROM edges WHERE ({predicate}) AND id NOT IN (SELECT value FROM keep_edges)")
+            conn.execute("DELETE FROM scope_nodes WHERE value IN (SELECT value FROM keep_nodes)")
+            # Other callers can still share the same inferred target.
+            conn.execute("""INSERT OR IGNORE INTO scope_nodes
+                SELECT value FROM scope_inferred i
+                WHERE NOT EXISTS (SELECT 1 FROM edges WHERE target_id=i.value)
+                  AND NOT EXISTS (SELECT 1 FROM edges WHERE source_id=i.value)""")
+            removed_ids.update(row[0] for row in conn.execute(
+                "SELECT value FROM scope_inferred INTERSECT SELECT value FROM scope_nodes"))
             conn.execute("DELETE FROM nodes WHERE id IN (SELECT value FROM scope_nodes)")
             try:
                 conn.execute("DELETE FROM node_search WHERE id IN (SELECT value FROM scope_nodes)")
@@ -758,7 +798,7 @@ class _GraphOperations:
                 # FTS is optional; other errors must roll back the whole cleanup.
                 if "no such table: node_search" not in str(exc):
                     raise
-            for table in ("scope_projects", "scope_paths", "scope_nodes"):
+            for table in ("scope_projects", "scope_paths", "scope_nodes", "scope_inferred", "keep_edges", "keep_nodes"):
                 conn.execute(f"DELETE FROM {table}")
             return removed_ids
 
@@ -772,9 +812,13 @@ class _GraphOperations:
         preserve_incoming: bool = False,
     ) -> dict[str, Any]:
         """Remove scope-matched nodes/edges, then upsert refreshed ones."""
-        removed_ids = self.remove_by_scope(project_filter, path_filters, preserve_incoming=preserve_incoming)
-        refreshed_nodes = list(nodes)
-        refreshed_edges = list(edges)
+        # Match the last-writer semantics of the cold graph before calculating deltas.
+        refreshed_nodes = list({node.id: node for node in nodes}.values())
+        refreshed_edges = list({edge.id: edge for edge in edges}.values())
+        removed_ids = self.remove_by_scope(
+            project_filter, path_filters, preserve_incoming=preserve_incoming,
+            keep_edges=(e.id for e in refreshed_edges), keep_nodes=(n.id for n in refreshed_nodes),
+        )
         self.bulk_write(refreshed_nodes, refreshed_edges)
         refreshed_ids = {node.id for node in refreshed_nodes}
         changed_ids = removed_ids | refreshed_ids

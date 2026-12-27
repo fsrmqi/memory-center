@@ -98,7 +98,7 @@ class Database:
         self._idle_conns: set[sqlite3.Connection] = set()
 
     def _open_sqlite(self):
-        raw = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        raw = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
         raw.row_factory = sqlite3.Row
         # 与 core/storage/pragmas.py 对齐：避免 4+ GiB 大库退化到 SQLite 默认 2 MiB 缓存
         # 和 synchronous=FULL 导致随机 B-Tree 写入抖动与长时间 WAL 膨胀。

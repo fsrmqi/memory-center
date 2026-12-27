@@ -1,9 +1,9 @@
 """内容哈希驱动的服务事实增量；旧代际只读，新代际独立可变数据库。"""
 import hashlib
 import json
-import os
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from memory_center.core.foundation.catalog import CatalogError
@@ -126,6 +126,51 @@ def _norm_rel(path: str) -> str:
     return value
 
 
+def java_facts_equal(paths, previous, current, targets, cache):
+    """Only exact, position-inclusive Java facts may stop propagation."""
+    if not cache or not paths or len(paths) > 100:
+        return False
+    for path in paths:
+        target = targets.get(str(Path(current['root']) / path))
+        if not target or not path.endswith('.java'):
+            return False
+        old = cache.get(*target, previous['files'][path]['hash'])
+        new = cache.get(*target, current['files'][path]['hash'])
+        # Feign targets depend on workspace constants beyond a single cache entry.
+        if not old or old != new or not old.get('symbol') or old.get('feign'):
+            return False
+    return True
+
+
+def reference_seeds(previous_db, current_db, changed, budget=100):
+    """Include former misses and newly resolved callers, or fail closed."""
+    if not changed or len(changed) > budget:
+        return None
+    seeds = set(changed)
+    marks = ','.join('?' for _ in changed)
+    try:
+        with closing(sqlite3.connect(current_db.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('ATTACH DATABASE ? AS old', (previous_db.resolve().as_uri() + '?mode=ro',))
+            # A newly introduced declaration may bind an old unresolved call.
+            # A newly ambiguous call may have lost its previous successful target.
+            for schema in ('main', 'old'):
+                other = 'old' if schema == 'main' else 'main'
+                names = f'SELECT name FROM {schema}.cg_symbols WHERE path IN ({marks})'
+                rows = db.execute(f"""
+                    SELECT path FROM {other}.cg_pending WHERE name IN ({names})
+                    UNION SELECT e.path FROM {schema}.cg_edges e
+                      JOIN {schema}.cg_symbols s ON e.target=s.id WHERE s.path IN ({marks})
+                    LIMIT ?""", (*changed, *changed, budget + 1))
+                for (path,) in rows:
+                    seeds.add(path)
+                    if len(seeds) > budget:
+                        return None
+        return sorted(seeds)
+    except sqlite3.Error:
+        # Older indexes without the pending-name index are not trusted here.
+        return None
+
+
 def compute_narrow_graph_paths(
     graph_db: Path,
     changed_paths: list[str],
@@ -137,8 +182,6 @@ def compute_narrow_graph_paths(
 
     返回 ``None`` 表示改动涉及配置/构建文件或影响面超过阈值，调用方须安全回退全量关系重算。
     """
-    from contextlib import closing
-
     if not changed_paths or len(changed_paths) > max_changed_files:
         return None
     normalized = sorted({_norm_rel(p) for p in changed_paths if p})
@@ -190,6 +233,25 @@ def compute_narrow_graph_paths(
         return None
 
 
+def _clone_snapshot(source, target):
+    """Clone extents only when a SQLite read snapshot has no pending WAL pages."""
+    try:
+        import fcntl
+        with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            db.execute('BEGIN')
+            db.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
+            wal = Path(str(source) + '-wal')
+            if wal.exists() and wal.stat().st_size:
+                return False
+            with source.open('rb') as src, target.open('xb') as dest:
+                # Linux FICLONE is atomic, never a hard link. Unsupported filesystems
+                # (including cross-device mounts) use the online backup API below.
+                fcntl.ioctl(dest, 0x40049409, src.fileno())
+            return True
+    except (ImportError, OSError, sqlite3.Error):
+        return False
+
+
 def seed_facts(previous_dir, directory):
     """复制可变事实库；仅 immutable 分片使用硬链接，绝不硬链接可变 graph.db。"""
     source_db = previous_dir / 'graph' / 'graph.db'
@@ -214,10 +276,14 @@ def seed_facts(previous_dir, directory):
                 shutil.copy2(path, dest)
     target_db = directory / 'graph' / 'graph.db'
     target_db.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(f'file:{source_db}?mode=ro', uri=True) as source, sqlite3.connect(target_db) as target:
-        source.backup(target)
+    cloned = _clone_snapshot(source_db, target_db)
+    with closing(sqlite3.connect(target_db)) as target:
+        if not cloned:
+            with closing(sqlite3.connect(source_db.resolve().as_uri() + '?mode=ro', uri=True)) as source:
+                source.backup(target)
         if target.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise ValueError('事实库基线校验失败')
+    return 'reflink' if cloned else 'backup'
 
 
 def load_baseline(store, workspace_id, directory, current, services):
@@ -243,7 +309,7 @@ def load_baseline(store, workspace_id, directory, current, services):
                     raise ValueError('基线多服务归属无效')
             plan = plan_incremental(previous, current, services)
             if plan['mode'] != 'full':
-                seed_facts(previous_dir, directory)
+                plan["snapshot"] = seed_facts(previous_dir, directory)
                 plan['baseline_generation'] = index['generation']
             return plan, previous
         except (CatalogError, OSError, ValueError, KeyError, TypeError, sqlite3.Error):

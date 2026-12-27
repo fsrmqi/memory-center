@@ -2,7 +2,7 @@
 
 > **说明**：本文已演进为 **6.0** 参考说明；文件名保留 `V5_KNOWLEDGE_STORAGE_REFERENCE.md` 以避免外部链接失效。SQLite 关键词倒排已于 `6.0.0b21` 迁移为原生 FTS5（`chunk_fts`），并保留旧 `chunk_terms` 与 PostgreSQL 路径兼容。
 
-> **类型 / Type**：设计建议（decision）。**适用版本 / Version**：6.0.0b24。
+> **类型 / Type**：设计建议（decision）。**适用版本 / Version**：6.0.0b32。
 > 本文描述知识库与向量检索的目标形态与存储职责划分；当前入口与已发布能力见 [6.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。
 
 ## 架构参考

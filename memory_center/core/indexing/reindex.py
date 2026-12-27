@@ -39,7 +39,8 @@ try:
 except Exception:
     from . import RegexJavaParser
     _JAVA_PARSER = RegexJavaParser()
-from memory_center.core.foundation.models import (    ApiEndpoint,
+from memory_center.core.foundation.models import (
+    ApiEndpoint,
     FeignClient,
     JavaSymbol,
     MqEndpoint,
@@ -86,6 +87,7 @@ def _reindex_workspace_unlocked(
     materialize_semantic: bool = True,
     materialize_bm25: bool = True,
     graph_path_only: bool = False,
+    file_metadata_only: bool = False,
 ) -> dict[str, Any]:
     """Rebuild deterministic indexes and the local evidence graph."""
     pipeline_started = time.perf_counter()
@@ -354,13 +356,27 @@ def _reindex_workspace_unlocked(
     coverage_aggregate = write_coverage(store, generation, ledger, mode="partial" if partial else "full")
     # 服务平台的增量刷新：仅在全量关系重算时清空过滤范围；
     # 精准反向依赖模式（graph_path_only=True）只重建受影响文件路径切片，避免触碰整个服务或全图。
-    graph_counts = build_graph_store(
-        config,
-        store,
-        project_filter=set() if (resolve_all_relations or graph_path_only) else project_filter,
-        path_filters=[] if resolve_all_relations else path_filters,
-        progress=progress,
-    )
+    if file_metadata_only and graph_path_only:
+        # The full Java artifact, including positions and references, is identical.
+        # File metadata still changes. No other node or relationship is stale.
+        with RuntimeStore(store.graph_db_path) as graph:
+            updated = {}
+            for item in file_index:
+                fid = node_id("File", item["path"])
+                updated[fid] = GraphNode(fid, "File", Path(item["path"]).name, item["project"],
+                                         item["path"], metadata=item)
+            graph.bulk_write(updated.values(), ())
+            graph_counts = {**graph.counts(), **graph._upsert_search_rows(updated.values()),
+                            "changed_node_ids": list(updated)}
+            store.write_json("graph-summary.json", graph_counts)
+    else:
+        graph_counts = build_graph_store(
+            config,
+            store,
+            project_filter=set() if (resolve_all_relations or graph_path_only) else project_filter,
+            path_filters=[] if resolve_all_relations else path_filters,
+            progress=progress,
+        )
     mark("build_graph")
     # Phase D: project stored call edges through the explicit IR boundary
     # and publish unified resolution diagnostics for failure-category work.
@@ -673,6 +689,7 @@ def reindex_workspace(
     keep_inner_generations: int = 2,
     materialize_bm25: bool = True,
     graph_path_only: bool = False,
+    file_metadata_only: bool = False,
 ) -> dict[str, Any]:
     """Rebuild workspace indexes with one writer per workspace.
 
@@ -759,6 +776,8 @@ def reindex_workspace(
                 reindex_kwargs['materialize_bm25'] = False
             if graph_path_only:
                 reindex_kwargs['graph_path_only'] = True
+                if file_metadata_only:
+                    reindex_kwargs['file_metadata_only'] = True
             counts = _reindex_workspace_unlocked(config, staging_store, **reindex_kwargs)
             _report_progress(progress, "finalizing", 94, "正在发布索引代际")
             publication_started = time.perf_counter()
@@ -1927,9 +1946,9 @@ def build_graph_store(
     path_filters: Sequence[str] | None = None,
     progress: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    with RuntimeStore(store.graph_db_path) as graph:
-        nodes: list[GraphNode] = []
-        edges: list[GraphEdge] = []
+    from contextlib import ExitStack
+
+    with RuntimeStore(store.graph_db_path) as graph, ExitStack() as writer:
         partial = bool(project_filter or path_filters)
         pf = project_filter or set()
         pfs = list(path_filters or [])
@@ -1944,7 +1963,6 @@ def build_graph_store(
             _report_progress(progress, stage, percent, message)
 
         ws_id = node_id("Workspace", config.workspace)
-        nodes.append(GraphNode(ws_id, "Workspace", config.workspace))
 
         file_index = store.read_json_prefer_backend("file-index.json", [])
         if pfs:
@@ -1961,6 +1979,11 @@ def build_graph_store(
         mq = store.read_json_prefer_backend("mq-index.json", [])
         configs = store.read_json_prefer_backend("config-index.json", [])
         topology = store.read_json_prefer_backend("service-topology.json", {})
+        if partial:
+            nodes, edges = [], []
+        else:
+            nodes, edges = writer.enter_context(graph.rebuild_stream(clear_search=False))
+        nodes.append(GraphNode(ws_id, "Workspace", config.workspace))
         symbol_by_project_file = {
             (sym.get("project", ""), sym.get("file", "")): sym
             for sym in symbols
@@ -2322,7 +2345,7 @@ def build_graph_store(
         if partial:
             graph_counts = graph.partial_rebuild(nodes, edges, pf, pfs)
         else:
-            graph.rebuild(nodes, edges, clear_search=False)
+            writer.close()
             graph_counts = {**graph.counts(), **graph.rebuild_search_index()}
         store.write_json("graph-summary.json", graph_counts)
         return graph_counts

@@ -1,18 +1,18 @@
 """服务 generation 的通用代码事实；稳定文件身份、导入绑定、保守调用解析。"""
-from collections import OrderedDict, defaultdict
-from functools import lru_cache
 import hashlib
 import json
 import posixpath
 import sqlite3
 import threading
+from collections import OrderedDict, defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from memory_center.core.indexing.language_registry import get_language_spec_for_extension
 from memory_center.core.indexing.structural_parser import TreeSitterStructuralParser
-from memory_center.platform.parse_cache import ParseCache, decode_structural, encode_structural
 from memory_center.platform.module_resolution import alias_stems
+from memory_center.platform.parse_cache import decode_structural, encode_structural
 
 # 子进程内按语言缓存解析器；tree-sitter 解析器构造相对昂贵，
 # 每个文件重建会让池化收益被构造开销吃掉。
@@ -608,6 +608,10 @@ def write_code_graph_sqlite(directory: Path, graph: dict) -> Path:
         conn.execute('CREATE INDEX idx_cg_edge_src ON cg_edges(source)')
         conn.execute('CREATE INDEX idx_cg_edge_tgt ON cg_edges(target)')
         conn.execute('CREATE INDEX idx_cg_unres_pc ON cg_unresolved(path, caller)')
+        # Index candidate names even when the resolver has no target id.
+        conn.execute('CREATE TABLE cg_pending(name TEXT, path TEXT, PRIMARY KEY(name,path)) WITHOUT ROWID')
+        conn.executemany('INSERT OR IGNORE INTO cg_pending VALUES(?,?)',
+                         ((callee.rsplit('.', 1)[-1], path) for path, _, callee, _, _ in unresolved_rows))
         conn.commit()
     finally:
         conn.close()

@@ -4,13 +4,14 @@ import hashlib
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from filelock import FileLock
-from memory_center.core.foundation.catalog import CatalogError
-from memory_center.platform.store import now
 
+from memory_center.core.foundation.catalog import CatalogError
+from memory_center.platform.source_events import SourceEvents
+from memory_center.platform.store import now
 
 DEFAULT_SETTINGS = {'enabled': False, 'interval_seconds': 120, 'debounce_seconds': 10, 'revision': 0}
 
@@ -23,6 +24,7 @@ class ProjectSync:
         self.lock = threading.RLock()
         self.due = {}
         self.baseline_signatures = {}
+        self.watchers = {}
 
     def settings(self, workspace_id):
         self.catalog.get(workspace_id)
@@ -42,6 +44,7 @@ class ProjectSync:
             result = (self.store.update('source_sync_settings', record_id, value, revision) if revision else
                       self.store.create('source_sync_settings', {'id': record_id, 'workspace_id': workspace_id, **value}))
             self.due.pop(workspace_id, None)
+            self._unwatch(workspace_id)
             self.store.audit('admin', 'source_sync.configure', workspace_id)
             return result
 
@@ -126,8 +129,8 @@ class ProjectSync:
             return self.store.create('source_sync_state', {'id': record_id, 'workspace_id': workspace_id, **patch})
 
     def check(self, workspace_id, manual=False, stamp=None, *, inspect_only=False):
+        from memory_center.platform.incremental_index import plan_incremental, source_manifest
         from memory_center.platform.jobs import scan_source_files
-        from memory_center.platform.incremental_index import source_manifest, plan_incremental
         stamp = time.time() if stamp is None else stamp
         with self.lock, FileLock(str(self.store.db.data_dir / 'source-sync.lock')):
             workspace = self.catalog.get(workspace_id)
@@ -150,15 +153,22 @@ class ProjectSync:
                 def check_stop(*_args):
                     if self.closing:
                         raise InterruptedError('源码检查停止')
-                files = scan_source_files(root, self.jobs.limits, check_stop)
-                digests = {}
-                for path in files:
-                    check_stop()
-                    digests[str(path)] = hashlib.sha256(path.read_text(encoding='utf-8', errors='replace').encode()).hexdigest()
-                from memory_center.core.foundation.models import WorkspaceConfig, ServiceConfig
-                from memory_center.platform.jobs import assign_services
+                self._unwatch(workspace_id)
+                watcher = None
+                if settings['enabled'] and not self.closing:
+                    watcher = self.watchers[workspace_id] = SourceEvents()
+                files = scan_source_files(root, self.jobs.limits, check_stop,
+                                          on_directory=watcher.add if watcher else None)
+                from memory_center.platform.jobs import _digest_with_stat_cache, _load_stat_cache
+                cache = _load_stat_cache(self.store.db.data_dir / 'workspaces' / workspace_id / 'stat-cache.json')
+                digests, _ = _digest_with_stat_cache(files, cache, force_content=manual)
+                check_stop()
+                if len(digests) != len(files):
+                    raise OSError('文件在扫描期间发生变化')
+                from memory_center.core.foundation.models import ServiceConfig, WorkspaceConfig
+                from memory_center.platform.jobs import assign_all_services
                 config = WorkspaceConfig(workspace=workspace_id, root=str(root), services=[ServiceConfig(name=s['service_id'], path=s['path'], type=s['type']) for s in workspace['services']])
-                manifest = source_manifest(root, workspace, digests, assign_services(config, files))
+                manifest = source_manifest(root, workspace, digests, assign_all_services(config, files))
                 signature = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
                 with self.store.generation_lock(workspace_id):
                     try:
@@ -202,9 +212,15 @@ class ProjectSync:
                 self._save(workspace_id, {'state':'error', 'checked_at':now(), 'error':'源码检查失败，请检查目录和资源配置后手动检查；自动检查已停止'})
             return self.state(workspace_id)
 
+    def _unwatch(self, workspace_id):
+        watcher = self.watchers.pop(workspace_id, None)
+        if watcher:
+            watcher.close()
+
     def tick(self):
         # 只遍历已配置记录；默认关闭的项目不反复扫描源码和服务目录。
         page = 1
+        active = set()
         while not self.jobs.stopping:
             data = self.store.list_page('source_sync_settings', page=page, page_size=50)
             for settings in data['items']:
@@ -212,8 +228,12 @@ class ProjectSync:
                     continue
                 wid = settings['workspace_id']
                 stamp = time.time()
-                if stamp < self.due.get(wid, 0):
-                    continue
+                active.add(wid)
+                with self.lock:
+                    watcher = self.watchers.get(wid)
+                    if stamp < self.due.get(wid, 0) and not (watcher and watcher.changed()):
+                        continue
+                    self._unwatch(wid)
                 try:
                     workspace = self.catalog.get(wid)
                 except CatalogError:
@@ -224,17 +244,25 @@ class ProjectSync:
                 delay = min(settings['interval_seconds'], max(1, settings['debounce_seconds'])) if result['state'] in {'changed','config_changed','not_indexed','baseline_required'} and result['schedule_state'] not in {'pending','blocked','waiting_capacity'} else settings['interval_seconds']
                 self.due[wid] = stamp + delay
             if page >= data['pages']:
+                with self.lock:
+                    for wid in self.watchers.keys() - active:
+                        self._unwatch(wid)
                 return
             page += 1
 
     async def loop(self):
-        while not self.jobs.stopping:
-            try:
-                await asyncio.to_thread(self.tick)
-            except Exception:
-                # 单次存储故障不杀掉其它调度；源码检查错误已持久化为阻止状态。
-                pass
-            await asyncio.sleep(1)
+        try:
+            while not self.jobs.stopping:
+                try:
+                    await asyncio.to_thread(self.tick)
+                except Exception:
+                    # 单次存储故障不杀掉其它调度；源码检查错误已持久化为阻止状态。
+                    pass
+                await asyncio.sleep(1)
+        finally:
+            with self.lock:
+                for wid in list(self.watchers):
+                    self._unwatch(wid)
 
 
 def knowledge_index_status(platform, workspace_id, kind='', page=1, page_size=10):
