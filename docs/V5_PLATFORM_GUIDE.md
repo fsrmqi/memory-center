@@ -1,6 +1,18 @@
-# 5.0 多项目知识服务使用指南
+# 6.0 多项目知识服务使用指南 / Multi-Project Platform Guide
+
+> **说明**：本文已演进为 **6.0** 平台使用指南；文件名保留 `V5_PLATFORM_GUIDE.md` 以避免外部链接失效。
 
 > 当前：6.0.0b23，开发测试版本；不兼容 4.x 接入或导入历史数据。
+
+## 6.0 索引性能与正确性契约 / Indexing performance and correctness
+
+- **Java 单次解析与多服务投影**：重叠父子服务共享的同一物理 Java 文件仅解析一次，按服务归属投影生成各自索引记录；`source-manifest.json` 的 `services` 保存全部归属服务集合，变更时同步更新所有受影响服务。
+- **动态 CPU 准入与内存保护**：调度器按当前实际活跃/待启动项目数动态分配文件解析 worker，受全局 CPU 预算与容器可用内存上限约束；取消/失败/中断任务自动回收未发布临时代际。
+- **SQLite 原生 FTS5 检索**：SQLite 模式默认写入 `chunk_fts`（预分词保留拉丁标识符/下划线与中文二元词），发布时自动清理该工作区遗留旧 `chunk_terms` 行；PostgreSQL 与未重索引旧 SQLite 索引保留兼容读取。
+- **零拷贝复用与完整性校验**：源码（`(dev, ino, mtime_ns, ctime_ns, size, sha256)` + 双次 `stat()` 防撕裂 + 2s racy 窗口）、配置、统一知识签名 `knowledge_signature`、向量设置与核心索引产物（`workspace.yaml`、`graph.db` 表、`chunk_fts`、`chunks`）全部校验通过时才零拷贝复用；异常自动回退重建，任务状态仅在 `running` 时原子转为 `succeeded`。
+- **服务模式跳过死物化**：`run_index()` 跳过 4.x 遗留 `java-ir-index.json` 与空壳 `semantic-node-index.json`；`GraphStore.rebuild()` 采用 `Load-then-Index` 与主键排序批量写入。
+
+English: 6.0 parses overlapping Java files once with multi-service incremental ownership (`services` set), schedules file workers dynamically under unified CPU/memory budgets, auto-cleans unpublished generations, uses native SQLite FTS5 (`chunk_fts`), validates hardened `stat-cache`, `knowledge_signature`, and index integrity before zero-copy reuse, and uses atomic `finish_running_job()` transitions.
 
 ## 项目向量化范围 / Per-project vector scope
 

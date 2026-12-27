@@ -1,17 +1,18 @@
 # Documentation Status / 文档状态目录
 
-> **基准版本**：6.0.0b23；原引擎文档以 4.x 保留版本为来源
-> **更新日期**：2026-11-30
+> **基准版本**：6.0.0b23（已由 5.0 服务化架构演进至 6.0，原引擎背景以 4.x 保留版本为来源）
+> **更新日期**：2026-12-28
 > **规则 / Rule**：当前行为以代码、CLI `--help`、路由、MCP schema 和标记为 `current` 的文档为准。历史文档保留当时的样本与结论，不重写为当前事实。
 
 ## Current / 当前文档
 
 | 文档 | 权威范围 |
 |---|---|
-| `docs/V5_CATALOG_GUIDE.md` | 项目身份、受控登记接口、预览范围与错误合同 |
-| `docs/V5_SERVICE_GUIDE.md` | 5.0 服务入口、接口合同与 wheel/Compose 操作 |
+| `docs/V5_CATALOG_GUIDE.md` | 6.0 项目身份、受控登记接口、预览范围与错误合同（保留 `V5_` 文件名防断链） |
+| `docs/V5_SERVICE_GUIDE.md` | 6.0 服务入口、接口合同、环境变量与 wheel/Compose 操作（保留 `V5_` 文件名防断链） |
+| `docs/V5_PLATFORM_GUIDE.md` | 6.0 多项目平台、索引、向量范围、存储治理与使用指南（保留 `V5_` 文件名防断链） |
 | `README.md` | 产品定位、安装、快速开始与当前版本概览 |
-| `docs/ARCHITECTURE.md` | 当前分层、运行模型、质量/检索/存储架构 |
+| `docs/ARCHITECTURE.md` | 当前 6.0 分层、运行模型、索引/FTS5/完整性保护与存储架构 |
 | `docs/MCP_GUIDE.md` | 统一 MCP 合同：18 个项目与治理工具、5 个个人空间工具、证据边界与迁移对照 |
 | `docs/USER_GUIDE.md` | 用户工作流、维护、质量门禁与故障处理 |
 | `docs/REFERENCE.md` | CLI、HTTP、MCP 的事实参考与维护命令 |

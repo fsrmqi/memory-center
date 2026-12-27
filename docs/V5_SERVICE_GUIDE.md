@@ -1,11 +1,22 @@
-# 5.0 服务运行指南
+# 6.0 服务运行指南 / Service Runtime Guide
+
+> **说明**：本文已演进为 **6.0** 运行合同；文件名保留 `V5_SERVICE_GUIDE.md` 以避免外部链接失效。
 
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
-> **适用版本 / Version**：6.0.0b23。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。
+> **适用版本 / Version**：6.0.0b23。当前入口与合同见 [6.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。
 
 
 > 类型：操作与接口事实（current）。适用版本：6.0.0b23（开发测试版本；不兼容 4.x 接入或历史数据导入）。
+
+### 6.0 索引与检索关键环境变量
+
+| 环境变量 | 默认值与含义 |
+|---|---|
+| `MEMORY_CENTER_FORCE_CONTENT_HASH` | `0`；设为 `1` 时绕过工作区 `stat-cache.json` 强制全量重算内容哈希 |
+| `MEMORY_CENTER_PARSE_CACHE_MB` | 自适应；`0` 关闭解析缓存，正整数指定上限 |
+| `MEMORY_CENTER_SQLITE_VECTOR_SCAN_LIMIT` | `5000`；`0` 关闭 SQLite 向量扫描上限 |
+| `MEMORY_CENTER_ALLOW_LARGE_INDEX` | `0`；设为 `1` 允许超过软上限的大型源码索引 |
 
 ## 安装、启动与关闭
 

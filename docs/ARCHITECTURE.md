@@ -3,6 +3,12 @@
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
 > **当前实现：6.0.0b23（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
+>
+> **6.0 索引、检索与存储演进**：
+> - **解析与调度**：重叠父子服务 Java 文件单次解析并按归属投影；范围过滤预归类；热解析缓存优先本进程命中；调度器按活跃/待启动项目数动态分配 worker 并受统一 CPU 预算和容器内存压力上限保护。
+> - **图构建与持久化**：`code_graph.py` 预建类/方法哈希索引消除 O(N²) 关系扫描；服务模式跳过 4.x 无读者 `java-ir-index.json` 与空壳 `semantic-node-index.json`；`GraphStore.rebuild()` 采用 `Load-then-Index` 与排序批量写入；`source-manifest.json` 维护 `service_configs` 与多服务 `services` 归属集合。
+> - **检索与发布**：`platform.db` 对齐 `synchronous=NORMAL`、64/256 MiB 缓存、`temp_store=MEMORY`、`mmap_size=256 MiB`；SQLite 关键词检索迁至原生 FTS5 `chunk_fts`（保留旧 `chunk_terms` 与 PostgreSQL 兼容）；分词与 JSON 序列化移至写锁外。
+> - **安全复用与生命周期**：`stat-cache` 使用 `(dev, ino, mtime_ns, ctime_ns, size, sha256)` 与双次 `stat()` 核验；`Knowledge.signature()` 统一覆盖 Wiki 来源、受管文档、受管 Wiki 与已确认记忆；`_active_index_healthy()` 校验核心产物完整性；`finish_running_job()` 条件原子更新防止覆盖取消状态；取消/失败/中断任务自动回收未发布临时代际。
 
 候选来源与本机共享 / Evidence and local sharing
 
