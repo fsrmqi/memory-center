@@ -55,7 +55,9 @@ def test_cold_warm_delta_and_delete(service, monkeypatch):
     source.write_text('package demo; public class Entry { public void changed() {} }')
     delta, third = build(platform, space)
     assert delta['incremental']['mode'] == 'incremental' and delta['incremental']['modified_files'] == 1
-    assert calls[-1]['resolve_all_relations'] is True
+    assert delta['incremental']['graph_mode'] == 'narrow'
+    assert calls[-1]['graph_path_only'] is True
+    assert calls[-1]['resolve_all_relations'] is False
     symbols = WorkspaceStore(third/'workspace.yaml').read_json_prefer_backend('java-symbol-index.json', [])
     assert any(m == 'changed' for row in symbols for m in row.get('methods',[]))
     assert not any(m == 'hello' for row in symbols for m in row.get('methods',[]))
@@ -290,3 +292,62 @@ def test_full_rebuild_counts_actual_source_edits():
     assert plan['mode'] == 'full'
     assert plan['changed_services'] == ['a', 'b']
     assert (plan['added_files'], plan['modified_files'], plan['deleted_files']) == (1, 1, 1)
+
+
+def test_narrow_incremental_updates_changed_and_reverse_callers_matching_cold(service):
+    """验证反向依赖真增量（graph_mode=narrow）：仅重建变更文件与反向调用方，结果与冷构建一致。"""
+    import sqlite3
+
+    from memory_center.platform.incremental_index import compute_narrow_graph_paths
+
+    _, _, platform, spaces = service
+    space = spaces[0]
+    root = Path(space['root'])
+    for name in ('api', 'caller', 'other'):
+        (root / name).mkdir()
+    (root / 'api' / 'Target.java').write_text(
+        'package api; public class Target { public void oldOp() {} }\n', encoding='utf-8'
+    )
+    (root / 'caller' / 'Client.java').write_text(
+        'package caller; import api.Target; public class Client { private Target target; public void run() { target.oldOp(); } }\n',
+        encoding='utf-8',
+    )
+    (root / 'other' / 'Unrelated.java').write_text(
+        'package other; public class Unrelated { public void idle() {} }\n', encoding='utf-8'
+    )
+    services = [{'service_id': n, 'name': n, 'path': n, 'type': 'java', 'exclude_paths': []} for n in ('api', 'caller', 'other')]
+    space = platform.catalog.update(space['workspace_id'], space['revision'], services=services)
+    settings(platform, space['workspace_id'], 'off')
+    _, base_dir = build(platform, space)
+
+    # 配置文件变更必须回退全量关系重算。
+    assert compute_narrow_graph_paths(base_dir / 'graph' / 'graph.db', ['api/application.yml']) is None
+    narrow = compute_narrow_graph_paths(base_dir / 'graph' / 'graph.db', ['api/Target.java'])
+    assert narrow is not None
+    assert 'api/Target.java' in narrow
+    assert 'caller/Client.java' in narrow
+    assert 'other/Unrelated.java' not in narrow
+
+    # 修改 api/Target.java 方法名并触发真增量。
+    (root / 'api' / 'Target.java').write_text(
+        'package api; public class Target { public void newOp() {} }\n', encoding='utf-8'
+    )
+    task, delta_dir = build(platform, space)
+    assert task['incremental']['mode'] == 'incremental'
+    assert task['incremental']['graph_mode'] == 'narrow'
+    assert task['incremental']['narrow_affected_files'] >= 2
+
+    # 对比冷全量图边集与符号，必须完全一致。
+    (delta_dir / 'source-manifest.json').unlink()
+    _, cold_dir = build(platform, space)
+
+    def edges(directory):
+        with sqlite3.connect(directory / 'graph' / 'graph.db') as db:
+            return db.execute('SELECT source_id, target_id, type FROM edges ORDER BY source_id, target_id, type').fetchall()
+
+    assert edges(delta_dir) == edges(cold_dir)
+    # 确认旧方法节点已被清除，新方法节点存在。
+    with sqlite3.connect(delta_dir / 'graph' / 'graph.db') as db:
+        names = {r[0] for r in db.execute("SELECT name FROM nodes WHERE file_path='api/Target.java'").fetchall()}
+    assert 'newOp' in names or any('newOp' in n for n in names)
+    assert not any('oldOp' in n for n in names)

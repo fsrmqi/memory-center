@@ -584,33 +584,71 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         # 记录全部重叠归属服务：父服务与子服务共享同一文件时，变更必须同时触发两边增量更新，
         # 解析阶段仍按物理路径只解析一次。
         owned_by_service = assign_all_services(config, files)
-        from memory_center.platform.incremental_index import source_manifest, load_baseline, _row_owners
+        from memory_center.platform.incremental_index import (
+            _row_owners,
+            compute_narrow_graph_paths,
+            load_baseline,
+            source_manifest,
+        )
         manifest = source_manifest(root, workspace, source_digests, owned_by_service)
         incremental, previous_manifest = load_baseline(store, workspace['workspace_id'], directory, manifest,
                                                        [s.name for s in services])
-        store.update('job', job_id, {'incremental': {k: v for k, v in incremental.items() if k != 'changed_paths'}})
         affected = incremental['changed_services']
         affected_set = set(affected)
+        narrow_rel_paths = None
+        if (
+            incremental['mode'] == 'incremental'
+            and previous_manifest
+            and previous_manifest.get('service_configs') == manifest.get('service_configs')
+            and incremental.get('changed_paths')
+        ):
+            narrow_rel_paths = compute_narrow_graph_paths(
+                directory / 'graph' / 'graph.db',
+                incremental['changed_paths'],
+            )
+        inc_summary = {k: v for k, v in incremental.items() if k != 'changed_paths'}
+        if narrow_rel_paths is not None:
+            inc_summary['graph_mode'] = 'narrow'
+            inc_summary['narrow_affected_files'] = len(narrow_rel_paths)
+        else:
+            inc_summary['graph_mode'] = 'unchanged' if incremental['mode'] == 'unchanged' else 'full'
+        store.update('job', job_id, {'incremental': inc_summary})
         report('services', 0, None, 'services', f'复用 {len(incremental["reused_services"])} 个服务，分析 {len(affected)} 个服务')
         if incremental['mode'] != 'unchanged':
-            # 一次合并变化服务，跨文件关系全量重算一次；不再为每个服务反复重建全图。
-            paths = [p for key in affected for p in owned_by_service[key]]
-            if previous_manifest:
-                paths.extend(
-                    str(root / p)
-                    for p, row in previous_manifest['files'].items()
-                    if _row_owners(row) & affected_set
-                )
+            if narrow_rel_paths is not None:
+                # 真增量：只重解析并局部重建变更文件 + 反向依赖调用方，同时保留所有重叠父子服务归属。
+                narrow_owners = set(affected_set)
+                for rel in narrow_rel_paths:
+                    for src_manifest in (manifest, previous_manifest):
+                        row = (src_manifest or {}).get('files', {}).get(rel)
+                        if isinstance(row, dict):
+                            narrow_owners.update(_row_owners(row) - {''})
+                target_projects = sorted(narrow_owners) or affected
+                paths = [str(root / rel) for rel in narrow_rel_paths]
+                use_resolve_all = False
+                use_path_only = True
+            else:
+                # 一次合并变化服务，跨文件关系全量重算一次；不再为每个服务反复重建全图。
+                target_projects = affected
+                paths = [p for key in affected for p in owned_by_service[key]]
+                if previous_manifest:
+                    paths.extend(
+                        str(root / p)
+                        for p, row in previous_manifest['files'].items()
+                        if _row_owners(row) & affected_set
+                    )
+                use_resolve_all = True
+                use_path_only = False
             def service_progress(stage, _percent, message):
-                report('services', 0, None, 'services', f'{stage} · {message} · 变化服务 {len(affected)}')
+                report('services', 0, None, 'services', f'{stage} · {message} · 变化服务 {len(target_projects)}')
             reindex_counts = reindex_workspace(
-                config, WorkspaceStore(workspace_file), projects=affected,
+                config, WorkspaceStore(workspace_file), projects=target_projects,
                 paths=sorted(set(paths)) or [str(directory / 'empty-scope')], parallel=False,
                 pool=pool, cache=java_cache, source_digests=source_digests,
                 materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
-                progress=service_progress, resolve_all_relations=True,
+                progress=service_progress, resolve_all_relations=use_resolve_all,
                 write_service_shards=False, keep_inner_generations=1,
-                materialize_bm25=False,
+                materialize_bm25=False, graph_path_only=use_path_only,
             )
             if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
                 sm = dict(reindex_counts['service_metrics'])

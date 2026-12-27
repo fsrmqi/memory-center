@@ -85,6 +85,7 @@ def _reindex_workspace_unlocked(
     materialize_ir: bool = True,
     materialize_semantic: bool = True,
     materialize_bm25: bool = True,
+    graph_path_only: bool = False,
 ) -> dict[str, Any]:
     """Rebuild deterministic indexes and the local evidence graph."""
     pipeline_started = time.perf_counter()
@@ -343,7 +344,7 @@ def _reindex_workspace_unlocked(
     store.write_json(CONTRACT_SNAPSHOT_FILE, contract_snapshot)
     store.write_json(CONTRACT_DIFF_FILE, contract_diff)
     mark("persist_indexes")
-    if resolve_all_relations:
+    if resolve_all_relations or graph_path_only:
         current_paths = {str(row.get("path", "")) for row in merged_file_index}
         current_ledger = CoverageLedger()
         for row in ledger.to_rows():
@@ -351,16 +352,16 @@ def _reindex_workspace_unlocked(
                 current_ledger.record(row["path"], row["status"], row.get("reason", ""))
         ledger = current_ledger
     coverage_aggregate = write_coverage(store, generation, ledger, mode="partial" if partial else "full")
-    # 服务平台的增量刷新只重读变化服务，但跨文件关系必须在完整合并事实上重算，
-    # 否则被删／改的目标会留下未变化调用方的旧边。
+    # 服务平台的增量刷新：仅在全量关系重算时清空过滤范围；
+    # 精准反向依赖模式（graph_path_only=True）只重建受影响文件路径切片，避免触碰整个服务或全图。
     graph_counts = build_graph_store(
         config,
         store,
-        project_filter=set() if resolve_all_relations else project_filter,
+        project_filter=set() if (resolve_all_relations or graph_path_only) else project_filter,
         path_filters=[] if resolve_all_relations else path_filters,
         progress=progress,
     )
-    mark("graph_update")
+    mark("build_graph")
     # Phase D: project stored call edges through the explicit IR boundary
     # and publish unified resolution diagnostics for failure-category work.
     resolution_summary = _resolution_diagnostics(store)
@@ -383,7 +384,7 @@ def _reindex_workspace_unlocked(
         store.write_json("java-ir-index.json", ir_payload)
     else:
         ir_payload = {"file_count": 0, "symbol_count": 0, "candidate_count": 0}
-    mark("graph_update")
+    mark("materialize_ir")
     changed_ids: set[str] = set()
     if materialize_semantic:
         _report_progress(progress, "semantic", 68, "正在构建语义索引")
@@ -669,6 +670,7 @@ def reindex_workspace(
     write_service_shards: bool = True,
     keep_inner_generations: int = 2,
     materialize_bm25: bool = True,
+    graph_path_only: bool = False,
 ) -> dict[str, Any]:
     """Rebuild workspace indexes with one writer per workspace.
 
@@ -753,6 +755,8 @@ def reindex_workspace(
                 reindex_kwargs['materialize_semantic'] = False
             if not materialize_bm25:
                 reindex_kwargs['materialize_bm25'] = False
+            if graph_path_only:
+                reindex_kwargs['graph_path_only'] = True
             counts = _reindex_workspace_unlocked(config, staging_store, **reindex_kwargs)
             _report_progress(progress, "finalizing", 94, "正在发布索引代际")
             publication_started = time.perf_counter()
@@ -930,9 +934,15 @@ def _affected_shard_projects(file_index: list[dict[str, Any]], project_filter: s
     return {project for project in projects if project}
 
 
-def _graph_scope_path_filters(file_index: list[dict[str, Any]], path_filters: Sequence[str]) -> list[str]:
+def _graph_scope_path_filters(
+    file_index: list[dict[str, Any]],
+    path_filters: Sequence[str],
+    *,
+    workspace_root: str = "",
+) -> list[str]:
     """Convert matching absolute refresh paths to graph-stable logical paths."""
     resolved: set[str] = set()
+    root_path = Path(workspace_root).resolve() if workspace_root else None
     for raw_filter in path_filters:
         matched = [
             str(item.get("path", "") or "")
@@ -942,10 +952,16 @@ def _graph_scope_path_filters(file_index: list[dict[str, Any]], path_filters: Se
         if matched:
             resolved.update(path for path in matched if path)
         else:
-            # Preserve the original path for the no-match safe path. It will
-            # not delete unrelated graph nodes, while shard publication falls
-            # back to a complete rebuild for correctness.
-            resolved.add(raw_filter)
+            # 已删除文件不在当前 file_index 中，转为工作区相对路径以确保能清除旧图节点。
+            rel_fallback = raw_filter
+            if root_path is not None:
+                try:
+                    candidate = Path(raw_filter)
+                    if candidate.is_absolute():
+                        rel_fallback = candidate.resolve().relative_to(root_path).as_posix()
+                except (OSError, ValueError):
+                    rel_fallback = raw_filter
+            resolved.add(rel_fallback)
     return sorted(resolved)
 
 
@@ -1000,12 +1016,16 @@ def _row_matches_scope(
         abs_path = str(row.get("abs_path", "") or "")
         for raw_filter in path_filters:
             normalized = raw_filter.replace("\\", "/").strip("/")
+            while normalized.startswith("./"):
+                normalized = normalized[2:]
             normalized_abs = raw_filter.replace("\\", "/")
             probe = path_value.replace("\\", "/").strip("/")
+            while probe.startswith("./"):
+                probe = probe[2:]
             if probe == normalized or probe.startswith(normalized + "/"):
                 path_match = True
                 break
-            if probe and (normalized.endswith(probe) or normalized_abs.endswith(probe)):
+            if probe and (normalized.endswith("/" + probe) or normalized == probe or normalized_abs.endswith("/" + probe)):
                 path_match = True
                 break
             if abs_path and (abs_path == normalized_abs or abs_path.startswith(normalized_abs.rstrip("/") + "/")):
@@ -1871,7 +1891,7 @@ def build_graph_store(
 
         file_index = store.read_json_prefer_backend("file-index.json", [])
         if pfs:
-            pfs = _graph_scope_path_filters(file_index, pfs)
+            pfs = _graph_scope_path_filters(file_index, pfs, workspace_root=config.root)
         symbols = store.read_json_prefer_backend("java-symbol-index.json", [])
         # A scoped refresh must write only the changed graph slice, while
         # resolving calls against the complete persisted workspace symbol

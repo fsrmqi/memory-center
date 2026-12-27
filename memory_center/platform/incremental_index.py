@@ -113,6 +113,72 @@ def plan_incremental(previous, current, services):
             'added_files': len(added), 'modified_files': len(changed), 'deleted_files': len(removed), 'changed_paths': paths}
 
 
+_CONFIG_OR_BUILD_NAMES = frozenset({
+    'application.yml', 'application.yaml', 'bootstrap.yml', 'bootstrap.yaml',
+    'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
+})
+_REVERSE_DEP_EDGE_TYPES = (
+    'CALLS_METHOD', 'CALLS', 'INJECTS_BEAN', 'READS_FIELD',
+    'CALLS_SERVICE', 'DISPATCHES_TO', 'IMPLEMENTS_FEIGN', 'IMPORTS',
+    'HANDLES_ENDPOINT', 'ROUTES_TO',
+)
+
+
+def compute_narrow_graph_paths(
+    graph_db: Path,
+    changed_paths: list[str],
+    *,
+    max_changed_files: int = 100,
+    max_affected_files: int = 500,
+) -> list[str] | None:
+    """基于基线 graph.db 的反向依赖索引计算最小受影响文件集合。
+
+    返回 ``None`` 表示改动涉及配置/构建文件或影响面超过阈值，调用方须安全回退全量关系重算。
+    """
+    if not changed_paths or len(changed_paths) > max_changed_files:
+        return None
+    normalized = sorted({str(p).replace('\\', '/').strip('/') for p in changed_paths if p})
+    if not normalized:
+        return None
+    for rel in normalized:
+        name = rel.rsplit('/', 1)[-1].lower()
+        if name in _CONFIG_OR_BUILD_NAMES or name.startswith(('application-', 'bootstrap-')):
+            return None
+    if not graph_db.is_file() or graph_db.is_symlink():
+        return None
+    try:
+        with sqlite3.connect(f'file:{graph_db}?mode=ro', uri=True) as conn:
+            marks = ','.join('?' for _ in normalized)
+            target_node_ids = [
+                row[0] for row in conn.execute(
+                    f'SELECT id FROM nodes WHERE file_path IN ({marks})', normalized
+                ).fetchall()
+            ]
+            caller_files: set[str] = set()
+            if target_node_ids:
+                type_marks = ','.join('?' for _ in _REVERSE_DEP_EDGE_TYPES)
+                for offset in range(0, len(target_node_ids), 500):
+                    batch = target_node_ids[offset:offset + 500]
+                    id_marks = ','.join('?' for _ in batch)
+                    rows = conn.execute(
+                        f'''SELECT DISTINCT n.file_path
+                            FROM edges e
+                            JOIN nodes n ON n.id = e.source_id
+                            WHERE e.target_id IN ({id_marks})
+                              AND e.type IN ({type_marks})
+                              AND n.file_path != '' ''',
+                        (*batch, *_REVERSE_DEP_EDGE_TYPES),
+                    ).fetchall()
+                    for row in rows:
+                        caller_files.add(str(row[0]).replace('\\', '/').strip('/'))
+                        if len(caller_files) + len(normalized) > max_affected_files:
+                            return None
+            affected = sorted(set(normalized) | caller_files)
+            return affected if len(affected) <= max_affected_files else None
+    except sqlite3.Error:
+        return None
+
+
 def seed_facts(previous_dir, directory):
     """复制可变事实库；仅 immutable 分片使用硬链接，绝不硬链接可变 graph.db。"""
     source_db = previous_dir / 'graph' / 'graph.db'

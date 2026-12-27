@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b28 — 反向依赖精准真增量（A）/ Reverse-dependency narrow incremental indexing
+
+- **反向依赖影响面计算与局部图重建**（`platform/incremental_index.py`、`core/indexing/reindex.py`、`platform/jobs.py`）：新增 `compute_narrow_graph_paths()`，小范围源码变更（≤ 100 文件且不含配置/构建文件）仅基于 `graph.db` 的 `idx_edges_target_type` 求出「变更文件 ∪ 反向调用方」并启用 `graph_path_only=True` 局部图重建，不再触发 133 服务 / 279 万边的全图重算；配置变化、构建文件改动或影响面超过 500 文件时自动安全回退全量关系重算。
+- **修复 `reindex.py` 重复 `mark("graph_update")`**（`core/indexing/reindex.py`）：拆分为 `build_graph` 与 `materialize_ir`，消除此前 `119 s` 构图耗时被 `0.79 s` 覆盖的观测盲区。
+- **修复已删除文件绝对路径无法匹配相对图路径的边界**（`core/indexing/reindex.py`）：`_graph_scope_path_filters()` 对未命中当前 `file_index` 的绝对路径自动归一化为工作区相对路径。
+- **增量任务可观测性**（`platform/jobs.py`）：`job.incremental` 新增 `graph_mode`（`narrow` / `full` / `unchanged`）与 `narrow_affected_files`。
+
 ## 6.0.0b27 — P3a + P3b 冗余表退役与图数据库深度紧凑化 / P3a + P3b storage compaction
 
 - **退役服务模式冗余 `inv_postings` / `inv_docs`**（`core/indexing/reindex.py`、`platform/jobs.py`）：新增 `materialize_bm25=False`（默认保留 `True` 兼容遗留调用），服务模式由 `node_search` FTS5 统一承担稀疏检索，省去 `ws_bd8c` 上 **456.6 MiB** 表空间与 **~36 s** 重建耗时。
