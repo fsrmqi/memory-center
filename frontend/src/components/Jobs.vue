@@ -34,6 +34,47 @@ const items = ref<Item[]>([])
 const projectNames=ref<Record<string,string>>({})
 async function resolveProjects(rows:Item[]){await Promise.all([...new Set(rows.map(row=>row.workspace_id))].filter(id=>id&&!projectNames.value[id]).map(async id=>{try{const project=await api(`/workspaces/${id}`);projectNames.value[id]=project.name}catch{projectNames.value[id]=id}}))}
 const phases:Record<string,string>={queued:'等待调度',scheduling:'任务调度',scanning:'扫描源码',chunking:'源码分块',parsing:'解析代码',relations:'解析调用关系',services:'服务专用分析',knowledge:'读取知识',embedding:'向量化',publishing:'发布索引'}
+const detailIndex=computed(()=>detail.value?items.value.findIndex(i=>i.id===detail.value.id):-1)
+function stepDetail(offset:number){const next=items.value[detailIndex.value+offset];if(next)void inspect(next)}
+const phaseSteps=computed(()=>{
+  const d=detail.value
+  if(!d)return []
+  const events:Array<{phase:string;started_at:string;elapsed_seconds?:number}>=Array.isArray(d.events)?d.events:[]
+  return events.map((ev,idx)=>{
+    const isLast=idx===events.length-1
+    const state=d.status==='succeeded'?'done':d.status==='failed'&&isLast?'failed':(active(d)&&isLast)?'running':'done'
+    const nextEv=events[idx+1]
+    const segSec=(nextEv&&typeof nextEv.elapsed_seconds==='number'&&typeof ev.elapsed_seconds==='number')
+      ?Math.max(0,nextEv.elapsed_seconds-ev.elapsed_seconds)
+      :null
+    const summary=segSec!==null
+      ?`第 ${ev.elapsed_seconds??0} 秒开始 · 耗时 ${segSec.toFixed(segSec<10?1:0)} 秒`
+      :`第 ${ev.elapsed_seconds??0} 秒开始`
+    return {
+      key:`${ev.phase}-${idx}`,
+      phase:ev.phase,
+      title:phases[ev.phase]||ev.phase,
+      state,
+      summary,
+      at:timestamp(ev.started_at),
+    }
+  })
+})
+const detailProgress=computed(()=>{
+  const d=detail.value
+  if(!d)return 0
+  if(d.status==='succeeded')return 100
+  const val=Number(d.progress||0)
+  return Number.isFinite(val)?Math.min(100,Math.max(0,Math.round(val))):0
+})
+const detailStatusClass=computed(()=>{
+  const s=detail.value?.status
+  if(s==='succeeded')return 'succeeded'
+  if(s==='failed'||s==='interrupted')return 'failed'
+  if(s==='running'||s==='queued')return 'running'
+  return ''
+})
+const detailCompletedCount=computed(()=>phaseSteps.value.filter(s=>s.state==='done').length)
 const units:Record<string,string>={files:'文件',services:'服务',chunks:'分块',items:'条目'}
 async function refresh() {
   await action(async () => { await load() }, '任务状态已更新')
@@ -140,11 +181,132 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
     </table>
   </div>
   <Pagination v-if="pages>1" :page="page" :page-size="pageSize" :total="total" :pages="pages" label="后台任务" :busy="loading" @change="action(()=>load($event),'')" @size="pageSize=$event;action(()=>load(1),'')"/>
-  <section v-if="detail" ref="detailPanel" class="form-panel"><div class="panel-heading"><h2 v-arrive="detail.id">任务详情</h2><button @click="closeDetails">关闭</button></div><p class="mono">{{detail.id}}</p><div class="task-summary"><p>创建时间：{{timestamp(detail.created_at)}}</p><p>开始时间：{{detail.started_at?timestamp(detail.started_at):'未开始'}}</p><p>结束时间：{{terminalTime(detail)}}</p><p>总处理时间：{{duration(detail)}}</p></div><p v-if="detail.incremental">服务事实：{{{full:'完整构建',incremental:'增量构建',unchanged:'复用基线'}[detail.incremental.mode as string]}}<span v-if="detail.incremental.fast_path">（零拷贝快速复用）</span> · 复用 {{detail.incremental.reused_services?.length||0}} 个服务 · 分析 {{detail.incremental.changed_services?.length||0}} 个服务 · 新增 {{detail.incremental.added_files}}／修改 {{detail.incremental.modified_files}}／删除 {{detail.incremental.deleted_files}} 文件</p><p v-if="detail.service_metrics" class="muted">解析性能：<template v-if="detail.service_metrics.unique_java_files">Java 文件 {{detail.service_metrics.unique_java_files}} 个 · 缓存命中率 {{(Number(detail.service_metrics.java_cache_hit_rate||0)*100).toFixed(1)}}%</template><template v-if="detail.service_metrics.timing_ms?.pipeline_total"> · 构图 {{(Number(detail.service_metrics.timing_ms.pipeline_total)/1000).toFixed(1)}} 秒</template><template v-if="detail.service_metrics.timing_ms?.generation_publish"> · 发布 {{(Number(detail.service_metrics.timing_ms.generation_publish)/1000).toFixed(1)}} 秒</template></p><div v-if="detail.budget_warnings?.length" class="budget-warnings" role="status"><strong>性能与存储健康提示</strong><ul><li v-for="(w,idx) in detail.budget_warnings" :key="w.code||idx">{{w.message}}</li></ul></div><p v-if="detail.diagnostics" class="error">{{detail.diagnostics.code}} · {{detail.diagnostics.phase}} · 诊断标识 {{detail.diagnostics.trace_id}}</p><p v-for="fix in detail.diagnostics?.supported_fixes||[]" :key="fix">{{fixes[fix]||fix}}</p><ul><li v-for="(event,i) in detail.events||[]" :key="i">{{phases[event.phase]||event.phase}} · {{timestamp(event.started_at)}} · 距任务开始 {{event.elapsed_seconds}} 秒</li></ul><p v-if="detail.model_metrics" class="muted">嵌入请求 {{detail.model_metrics.requests}} 次 · 请求累计耗时 {{Number(detail.model_metrics.request_seconds).toFixed(2)}} 秒（并发时可大于阶段耗时） · 输入 Token {{detail.model_metrics.input_tokens??'未提供完整用量'}}</p><p v-if="detail.duplicate_groups?.length">发现 {{detail.duplicate_groups.length}} 组重复来源，原文保留。</p><button v-for="id in detail.operation==='governance'?[]:visiblePreviews" :key="id" @click="viewPreview(id)">审阅 {{id}}</button>
+  <section v-if="detail" ref="detailPanel" class="form-panel job-timeline-card">
+    <div class="jt-topbar">
+      <div class="jt-title-group">
+        <h2 v-arrive="detail.id">{{projectNames[detail.workspace_id]||detail.workspace_id||'任务详情'}}</h2>
+        <span class="jt-sub">{{taskType==='knowledge'?'知识任务':'索引任务'}}</span>
+      </div>
+      <div v-if="detailIndex>=0&&items.length>1" class="jt-switcher" aria-label="切换任务">
+        <button type="button" :disabled="detailIndex<=0" aria-label="上一条任务" @click="stepDetail(-1)">‹</button>
+        <span>{{detailIndex+1}} / {{items.length}}</span>
+        <button type="button" :disabled="detailIndex>=items.length-1" aria-label="下一条任务" @click="stepDetail(1)">›</button>
+      </div>
+      <button @click="closeDetails">关闭</button>
+    </div>
+
+    <div class="jt-overview">
+      <div class="jt-overview-head">
+        <span class="jt-overview-label">进度</span>
+        <span :class="['jt-pill',detailStatusClass]">{{states[detail.status||'']||detail.status}}</span>
+      </div>
+      <div class="jt-progress-row">
+        <div class="jt-track"><div :class="['jt-fill',detailStatusClass]" :style="{width:detailProgress+'%'}"></div></div>
+        <strong class="jt-percent">{{detailProgress}}%</strong>
+      </div>
+      <div class="jt-overview-foot">
+        <span>
+          <template v-if="phaseSteps.length">{{detailCompletedCount}} / {{phaseSteps.length}} 阶段已记录</template>
+          <template v-else-if="detail.status==='succeeded'">已完成</template>
+          <template v-else>{{phases[detail.phase]||detail.phase||'等待调度'}}</template>
+          <template v-if="detail.incremental?.fast_path"> · 零拷贝复用</template>
+          <template v-else-if="detail.incremental"> · {{{full:'完整构建',incremental:'增量构建',unchanged:'复用基线'}[detail.incremental.mode as string]}}</template>
+        </span>
+        <span>已用时间：{{duration(detail)}}</span>
+      </div>
+    </div>
+
+    <div v-if="detail.budget_warnings?.length" class="budget-warnings" role="status">
+      <strong>性能与存储健康提示</strong>
+      <ul><li v-for="(w,idx) in detail.budget_warnings" :key="w.code||idx">{{w.message}}</li></ul>
+    </div>
+
+    <div v-if="detail.diagnostics" class="jt-error-box">
+      <p class="error">{{detail.diagnostics.code}} · {{phases[detail.diagnostics.phase]||detail.diagnostics.phase}} · 诊断标识 {{detail.diagnostics.trace_id}}</p>
+      <p v-for="fix in detail.diagnostics?.supported_fixes||[]" :key="fix" class="muted">{{fixes[fix]||fix}}</p>
+    </div>
+
+    <ul v-if="phaseSteps.length" class="jt-steps" aria-label="阶段进度时间线">
+      <li v-for="step in phaseSteps" :key="step.key" class="jt-step">
+        <span :class="['jt-step-icon',step.state]" aria-hidden="true">{{step.state==='done'?'✓':step.state==='failed'?'✕':'•'}}</span>
+        <div class="jt-step-body">
+          <div class="jt-step-title">
+            <strong>{{step.title}}</strong>
+          </div>
+          <div class="jt-step-meta">
+            <span :class="['jt-step-pill',step.state]">{{step.state==='done'?'已完成':step.state==='failed'?'失败':'进行中'}}</span>
+            <span class="jt-step-desc">{{step.summary}}</span>
+          </div>
+        </div>
+        <span class="jt-step-time">{{step.at}}</span>
+      </li>
+    </ul>
+
+    <div v-if="detail.incremental||detail.service_metrics" class="jt-tags">
+      <span v-if="detail.incremental" class="jt-tag">复用 {{detail.incremental.reused_services?.length||0}} 服务 · 分析 {{detail.incremental.changed_services?.length||0}} 服务</span>
+      <span v-if="detail.incremental" class="jt-tag">新增 {{detail.incremental.added_files}} / 修改 {{detail.incremental.modified_files}} / 删除 {{detail.incremental.deleted_files}} 文件</span>
+      <span v-if="detail.service_metrics?.unique_java_files" class="jt-tag">Java 缓存命中 {{(Number(detail.service_metrics.java_cache_hit_rate||0)*100).toFixed(1)}}%</span>
+      <span v-if="detail.service_metrics?.timing_ms?.pipeline_total" class="jt-tag">构图 {{(Number(detail.service_metrics.timing_ms.pipeline_total)/1000).toFixed(1)}} 秒</span>
+      <span v-if="detail.service_metrics?.timing_ms?.generation_publish" class="jt-tag">发布 {{(Number(detail.service_metrics.timing_ms.generation_publish)/1000).toFixed(1)}} 秒</span>
+    </div>
+
+    <details class="jt-tech-details">
+      <summary>技术详情（时间、标识与模型指标）</summary>
+      <p class="mono">{{detail.id}}</p>
+      <div class="task-summary">
+        <p>创建时间：{{timestamp(detail.created_at)}}</p>
+        <p>开始时间：{{detail.started_at?timestamp(detail.started_at):'未开始'}}</p>
+        <p>结束时间：{{terminalTime(detail)}}</p>
+        <p>总处理时间：{{duration(detail)}}</p>
+      </div>
+      <p v-if="detail.model_metrics" class="muted">嵌入请求 {{detail.model_metrics.requests}} 次 · 请求累计耗时 {{Number(detail.model_metrics.request_seconds).toFixed(2)}} 秒（并发时可大于阶段耗时） · 输入 Token {{detail.model_metrics.input_tokens??'未提供完整用量'}}</p>
+      <p v-if="detail.duplicate_groups?.length">发现 {{detail.duplicate_groups.length}} 组重复来源，原文保留。</p>
+    </details>
+
+    <button v-for="id in detail.operation==='governance'?[]:visiblePreviews" :key="id" @click="viewPreview(id)">审阅 {{id}}</button>
   <KnowledgeGovernance v-if="!personalOnly&&detail.operation==='governance'" :workspace="detail.workspace_id" :kind="detail.kind"/><div v-if="detail.operation!=='governance'&&previewPages>1" class="actions"><button :disabled="previewPage===1" @click="previewPage--">上一页预览</button><span>{{previewPage}} / {{previewPages}}</span><button :disabled="previewPage===previewPages" @click="previewPage++">下一页预览</button></div><p v-if="noticeReview" class="error">{{noticeReview}}</p><form v-if="preview" @submit.prevent="applyPreview"><h3>整理预览 · {{preview.model}}</h3><p class="muted">{{preview.sources.length}} 条来源；来源修订变化后不能保存。模型耗时 {{preview.metrics?.duration_seconds??'未提供'}} 秒，输入／输出 Token {{preview.metrics?.input_tokens??'未提供'}} / {{preview.metrics?.output_tokens??'未提供'}}</p><label>标题<input v-model="previewTitle" required maxlength="200"></label><label>正文<textarea v-model="previewContent" required rows="12" maxlength="200000"></textarea></label><button v-if="preview.status==='preview'" class="primary">确认保存整理结果</button><p v-else>此预览已保存。</p></form></section>
   <p v-if="!items.length" class="empty">{{appliedFilter||appliedStatus?'没有匹配的任务，可清除筛选后查看。':taskType==='knowledge'?(personalOnly?'还没有知识刷新任务。':'还没有知识任务，可在 Wiki 或记忆页面启动整理或智能治理。'):'还没有索引任务，可在项目页面启动索引。'}}</p>
 </template>
 
 <style scoped>
-.task-project small{display:block;margin-top:6px;color:var(--muted)}.actions button{white-space:nowrap;flex-shrink:0}td.actions{min-width:150px}.row-more{display:inline-block}.row-more[open]{display:grid;gap:4px}.row-more summary{cursor:pointer}.maintenance{margin:0 0 18px}.form-panel{max-width:none;width:100%;box-sizing:border-box}.task-time{min-width:225px;white-space:nowrap}.task-time small{display:block;line-height:1.8}.task-time strong{font-size:12px}.task-summary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;background:var(--surface-alt,var(--surface-alt));padding:12px 20px;border-radius:12px}.task-summary p{margin:6px 0}.job-tag{color:var(--positive);font-weight:500}.job-warn-tag{color:var(--caution);font-weight:500}.budget-warnings{margin:12px 0;padding:12px 16px;border-radius:10px;background:var(--caution-surface);color:var(--caution);font-size:13px}.budget-warnings ul{margin:6px 0 0;padding-left:18px}
+.task-project small{display:block;margin-top:6px;color:var(--muted)}.actions button{white-space:nowrap;flex-shrink:0}td.actions{min-width:150px}.row-more{display:inline-block}.row-more[open]{display:grid;gap:4px}.row-more summary{cursor:pointer}.maintenance{margin:0 0 18px}.form-panel{max-width:none;width:100%;box-sizing:border-box}.task-time{min-width:225px;white-space:nowrap}.task-time small{display:block;line-height:1.8}.task-time strong{font-size:12px}.task-summary{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;background:var(--surface-alt);padding:12px 20px;border-radius:12px;margin-top:10px}.task-summary p{margin:6px 0}.job-tag{color:var(--positive);font-weight:500}.job-warn-tag{color:var(--caution);font-weight:500}.budget-warnings{margin:12px 0;padding:12px 16px;border-radius:10px;background:var(--caution-surface);color:var(--caution);font-size:13px}.budget-warnings ul{margin:6px 0 0;padding-left:18px}
+.job-timeline-card{display:grid;gap:16px}
+.jt-topbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.jt-title-group{flex:1;min-width:180px}
+.jt-title-group h2{margin:0;font-size:17px;font-family:"Songti SC","STSong","Noto Serif SC","PingFang SC",serif}
+.jt-sub{font-size:12px;color:var(--muted)}
+.jt-switcher{display:inline-flex;align-items:center;gap:10px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.jt-switcher button{padding:3px 10px;font-size:16px;line-height:1.2}
+.jt-overview{border:1px solid var(--line);border-radius:14px;background:var(--surface-alt);padding:16px 18px;display:grid;gap:12px}
+.jt-overview-head,.jt-overview-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+.jt-overview-label{font-size:13px;font-weight:600;color:var(--ink)}
+.jt-pill,.jt-step-pill{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;background:var(--surface-hover);color:var(--ink-secondary)}
+.jt-pill.succeeded,.jt-step-pill.done{background:var(--positive-surface);color:var(--positive)}
+.jt-pill.running,.jt-step-pill.running{background:var(--caution-surface);color:var(--caution)}
+.jt-pill.failed,.jt-step-pill.failed{background:var(--negative-surface);color:var(--negative)}
+.jt-progress-row{display:flex;align-items:center;gap:14px}
+.jt-track{flex:1;height:10px;border-radius:999px;background:var(--line);overflow:hidden}
+.jt-fill{height:100%;border-radius:999px;background:var(--accent-fill);transition:width 260ms ease}
+.jt-fill.succeeded{background:var(--positive)}
+.jt-fill.running{background:var(--caution)}
+.jt-fill.failed{background:var(--negative)}
+.jt-percent{font-size:26px;line-height:1;font-variant-numeric:tabular-nums;color:var(--ink)}
+.jt-error-box{padding:10px 14px;border-radius:10px;background:var(--negative-surface);border:1px solid var(--negative-line)}
+.jt-error-box p{margin:4px 0}
+.jt-steps{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.jt-step{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:11px;background:var(--surface-raised)}
+.jt-step-icon{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;flex-shrink:0;background:var(--surface-hover);color:var(--muted)}
+.jt-step-icon.done{background:var(--positive-surface);color:var(--positive)}
+.jt-step-icon.running{background:var(--caution-surface);color:var(--caution)}
+.jt-step-icon.failed{background:var(--negative-surface);color:var(--negative)}
+.jt-step-body{flex:1;min-width:0;display:grid;gap:4px}
+.jt-step-title strong{font-size:14px;color:var(--ink)}
+.jt-step-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.jt-step-desc{font-size:12px;color:var(--muted)}
+.jt-step-time{font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.jt-tags{display:flex;flex-wrap:wrap;gap:6px}
+.jt-tag{font-size:11px;padding:3px 9px;border-radius:999px;background:var(--surface-alt);border:1px solid var(--line);color:var(--ink-secondary)}
+.jt-tech-details{margin-top:0}
+.jt-tech-details summary{cursor:pointer;font-size:12px;color:var(--muted)}
+@media(max-width:700px){.jt-step{flex-wrap:wrap}.jt-step-time{width:100%;padding-left:34px}.jt-percent{font-size:21px}}
 </style>

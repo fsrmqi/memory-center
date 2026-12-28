@@ -28,7 +28,7 @@ const preparationError = ref<Record<string,string>>({})
 const filtered=computed(()=>props.workspaces.filter(w=>(!status.value||w.status===status.value)&&(w.name+w.root).toLowerCase().includes(filter.value.toLowerCase())))
 const projectPager=usePagination(()=>filtered.value)
 const freshness=ref<Record<string,any>>({})
-const freshLabels:Record<string,string>={config_changed:'项目配置需更新',unchecked:'源码待核对',current:'上次检查一致',changed:'源码已变化',not_indexed:'尚未准备',baseline_required:'待更新基线',error:'需要处理'}
+const freshLabels:Record<string,string>={config_changed:'项目配置需更新',unchecked:'源码待核对',current:'源码未变，可直接查询',changed:'源码已变化',not_indexed:'尚未准备',baseline_required:'待更新基线',error:'需要处理'}
 const preparationLabels:Record<string,string>={queued:'正在准备查询',running:'正在准备查询',not_indexed:'尚未准备',failed:'需要处理',stale:'旧内容仍可查询'}
 let freshnessSequence=0, freshnessTimer:ReturnType<typeof setInterval>
 async function loadFreshness() {
