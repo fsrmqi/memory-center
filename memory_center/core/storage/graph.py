@@ -17,6 +17,7 @@ from typing import Any
 
 from memory_center.core.assessment.quality import evidence_level_for
 from memory_center.core.knowledge.ontology import edge_strength
+from memory_center.core.storage.compact_edges import edge_writer, incident_edges, index_edges, is_compact, reset_edges
 
 from .metadata import metadata_json as _metadata_json
 
@@ -119,15 +120,18 @@ class _GraphBatch:
             marshal.dump(zlib.compress(marshal.dumps(self.rows), 1), self.spool)
             self.rows.clear()
 
-    def write(self, conn):
+    def write(self, conn, sink=None):
+        if sink is None:
+            def sink(rows):
+                conn.executemany(self.sql, rows)
         end = self.spool.tell()
         self.spool.seek(0)
         while self.spool.tell() < end:
             batch = marshal.loads(zlib.decompress(marshal.load(self.spool)))
-            conn.executemany(self.sql, batch)
+            sink(batch)
             del batch
         self.rows.sort(key=lambda row: row[0])
-        conn.executemany(self.sql, self.rows)
+        sink(self.rows)
         self.rows.clear()
 
 
@@ -214,9 +218,6 @@ class _GraphOperations:
                 CREATE INDEX IF NOT EXISTS idx_nodes_type_name ON nodes(type, name);
                 CREATE INDEX IF NOT EXISTS idx_nodes_project ON nodes(project);
                 CREATE INDEX IF NOT EXISTS idx_nodes_file_path ON nodes(file_path);
-                CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type);
-                CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type);
-                CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type);
                 CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
                 CREATE TABLE IF NOT EXISTS file_generations (
                   file_path TEXT PRIMARY KEY,
@@ -226,6 +227,12 @@ class _GraphOperations:
                 );
                 """
             )
+            if not is_compact(conn):
+                conn.executescript("""
+                CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type);
+                CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type);
+                CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type);
+                """)
             try:
                 conn.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS node_search USING fts5(id UNINDEXED, type, name, project, file_path, content)"
@@ -257,7 +264,7 @@ class _GraphOperations:
             edge_batch.extend(edges)
 
     @contextmanager
-    def rebuild_stream(self, *, clear_search=True, batch_size=32768):
+    def rebuild_stream(self, *, clear_search=True, batch_size=32768, compact=False):
         """Stream a complete derived graph into a single rollback-safe transaction."""
         # The coordinator renews its lease through another connection while
         # facts are generated. Acquire the writer only after the last heartbeat.
@@ -265,9 +272,9 @@ class _GraphOperations:
         edges = _GraphBatch("edges", _edge_row, batch_size)
         with nodes.spool, edges.spool:
             yield nodes, edges
-            self._replace_batches(nodes, edges, clear_search)
+            self._replace_batches(nodes, edges, clear_search, compact)
 
-    def _replace_batches(self, nodes, edges, clear_search):
+    def _replace_batches(self, nodes, edges, clear_search, compact):
         from .pragmas import fast_write_mode
 
         conn = self.connect()
@@ -280,17 +287,25 @@ class _GraphOperations:
             ("idx_edges_source_type", "CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_id, type)"),
             ("idx_edges_target_type", "CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_id, type)"),
         )
+        compact = compact or is_compact(conn)
+        if compact:
+            secondary_indexes = [(key, ddl) for key, ddl in secondary_indexes if not key.startswith("idx_edges")]
         with fast_write_mode(conn), conn:
             conn.execute("BEGIN IMMEDIATE")
             for name in ("idx_edges_source", "idx_edges_target", *(i for i, _ in secondary_indexes)):
                 conn.execute(f"DROP INDEX IF EXISTS {name}")
-            conn.execute("DELETE FROM edges")
+            if compact:
+                reset_edges(conn)
+            else:
+                conn.execute("DELETE FROM edges")
             conn.execute("DELETE FROM nodes")
             conn.execute("DELETE FROM file_generations")
             if clear_search and conn.execute("SELECT 1 FROM sqlite_master WHERE name='node_search'").fetchone():
                 conn.execute("DELETE FROM node_search")
             nodes.write(conn)
-            edges.write(conn)
+            edges.write(conn, edge_writer(conn) if compact else None)
+            if compact:
+                index_edges(conn)
             for _, ddl in secondary_indexes:
                 conn.execute(ddl)
         self._invalidate_counts_cache()
@@ -334,21 +349,24 @@ class _GraphOperations:
                      _metadata_json(_edge_metadata(edge.type, edge.metadata)))
                     for edge in edge_list
                 ]
-                conn.executemany(
-                    """
-                    INSERT INTO edges(id, source_id, target_id, type, confidence, metadata_json)
-                    VALUES(?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                      source_id=excluded.source_id,
-                      target_id=excluded.target_id,
-                      type=excluded.type,
-                      confidence=excluded.confidence,
-                      metadata_json=excluded.metadata_json
-                    WHERE (source_id,target_id,type,confidence,metadata_json) IS NOT
-                          (excluded.source_id,excluded.target_id,excluded.type,excluded.confidence,excluded.metadata_json)
-                    """,
-                    edge_rows,
-                )
+                if is_compact(conn):
+                    edge_writer(conn)(edge_rows)
+                else:
+                    conn.executemany(
+                        """
+                        INSERT INTO edges(id, source_id, target_id, type, confidence, metadata_json)
+                        VALUES(?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                          source_id=excluded.source_id,
+                          target_id=excluded.target_id,
+                          type=excluded.type,
+                          confidence=excluded.confidence,
+                          metadata_json=excluded.metadata_json
+                        WHERE (source_id,target_id,type,confidence,metadata_json) IS NOT
+                              (excluded.source_id,excluded.target_id,excluded.type,excluded.confidence,excluded.metadata_json)
+                        """,
+                        edge_rows,
+                    )
 
     def rebuild_search_index(self) -> dict[str, int | float | str]:
         """Rebuild FTS in SQLite without materializing all graph rows in Python."""
@@ -540,6 +558,11 @@ class _GraphOperations:
                 LEFT JOIN nodes ns ON ns.id = e.source_id
                 LEFT JOIN nodes nt ON nt.id = e.target_id
             """
+            relation = 'edges'
+            if len(clauses) == 2 and is_compact(conn):
+                relation, args = incident_edges(frontier)
+                select_sql = select_sql.replace('FROM edges e', f'FROM {relation} e')
+                where_body = '1'
             if type_set:
                 placeholders = ",".join("?" for _ in type_set)
                 collect_where = f"{where_body} AND e.type IN ({placeholders})"
@@ -548,7 +571,7 @@ class _GraphOperations:
                     [*args, *sorted(type_set), remaining],
                 ).fetchall()
                 frontier_rows = conn.execute(
-                    f"SELECT e.source_id, e.target_id FROM edges e WHERE {where_body} LIMIT ?",
+                    f"SELECT e.source_id, e.target_id FROM {relation} e WHERE {where_body} LIMIT ?",
                     [*args, remaining],
                 ).fetchall()
             else:
@@ -779,10 +802,9 @@ class _GraphOperations:
                   AND json_extract(n.metadata_json, '$.inferred')=1""")
             conn.executemany("INSERT OR IGNORE INTO keep_edges VALUES (?)", ((key,) for key in keep_edges))
             conn.executemany("INSERT OR IGNORE INTO keep_nodes VALUES (?)", ((key,) for key in keep_nodes))
-            predicate = "source_id IN (SELECT value FROM scope_nodes)"
-            if not preserve_incoming:
-                predicate += " OR target_id IN (SELECT value FROM scope_nodes)"
-            conn.execute(f"DELETE FROM edges WHERE ({predicate}) AND id NOT IN (SELECT value FROM keep_edges)")
+            for column in ('source_id',) if preserve_incoming else ('source_id', 'target_id'):
+                conn.execute(f"""DELETE FROM edges WHERE {column} IN (SELECT value FROM scope_nodes)
+                                  AND id NOT IN (SELECT value FROM keep_edges)""")
             conn.execute("DELETE FROM scope_nodes WHERE value IN (SELECT value FROM keep_nodes)")
             # Other callers can still share the same inferred target.
             conn.execute("""INSERT OR IGNORE INTO scope_nodes
@@ -861,12 +883,15 @@ class _GraphOperations:
                     "ON CONFLICT(id) DO UPDATE SET type=excluded.type,name=excluded.name,project=excluded.project,file_path=excluded.file_path,line=excluded.line,metadata_json=excluded.metadata_json",
                     (node.id, node.type, node.name, node.project, node.file_path, node.line, _metadata_json(node.metadata)),
                 )
-            for edge in edge_list:
-                conn.execute(
-                    "INSERT INTO edges(id,source_id,target_id,type,confidence,metadata_json) VALUES(?,?,?,?,?,?) "
-                    "ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id,target_id=excluded.target_id,type=excluded.type,confidence=excluded.confidence,metadata_json=excluded.metadata_json",
-                    (edge.id, edge.source_id, edge.target_id, edge.type, edge.confidence, _metadata_json(_edge_metadata(edge.type, edge.metadata))),
-                )
+            if is_compact(conn):
+                edge_writer(conn)(map(_edge_row, edge_list))
+            else:
+                for edge in edge_list:
+                    conn.execute(
+                        "INSERT INTO edges(id,source_id,target_id,type,confidence,metadata_json) VALUES(?,?,?,?,?,?) "
+                        "ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id,target_id=excluded.target_id,type=excluded.type,confidence=excluded.confidence,metadata_json=excluded.metadata_json",
+                        (edge.id, edge.source_id, edge.target_id, edge.type, edge.confidence, _metadata_json(_edge_metadata(edge.type, edge.metadata))),
+                    )
             try:
                 for node in node_list:
                     conn.execute("DELETE FROM node_search WHERE id=?", (node.id,))
@@ -892,17 +917,17 @@ class _GraphOperations:
         """Rank a bounded connected-edge projection without scanning a large file subgraph."""
         bounded_limit = min(max(1, int(limit)), 100)
         candidate_limit = min(1600, max(128, bounded_limit * 16))
-        sql = """
-            SELECT other.file_path, e.type AS edge_type, e.confidence
-            FROM edges e
-            JOIN nodes current ON current.id = e.source_id OR current.id = e.target_id
-            JOIN nodes other ON other.id = CASE
-                WHEN e.source_id = current.id THEN e.target_id ELSE e.source_id END
-            WHERE current.file_path = ? AND other.file_path != '' AND other.file_path != ?
-            LIMIT ?
-        """
+        # A node cannot be its own other-file neighbor, so the branches are disjoint.
+        branches = [
+            f"""SELECT other.file_path, e.type AS edge_type, e.confidence
+                FROM nodes current JOIN edges e ON current.id=e.{here}
+                JOIN nodes other ON other.id=e.{there}
+                WHERE current.file_path=? AND other.file_path!='' AND other.file_path!=?"""
+            for here, there in (('source_id', 'target_id'), ('target_id', 'source_id'))
+        ]
         with self.connect() as conn:
-            rows = conn.execute(sql, (file_path, file_path, candidate_limit)).fetchall()
+            rows = conn.execute(' UNION ALL '.join(branches) + ' LIMIT ?',
+                                (file_path, file_path, file_path, file_path, candidate_limit)).fetchall()
         ranked: dict[str, dict[str, Any]] = {}
         for row in rows:
             path = str(row["file_path"] or "")
@@ -1097,7 +1122,8 @@ class _GraphOperations:
                     return dict(cached)
         with self.connect() as conn:
             nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-            edges = conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+            table = 'edge_rows' if is_compact(conn) else 'edges'
+            edges = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         result = {"nodes": nodes, "edges": edges}
         if cache_key is not None:
             with _COUNTS_CACHE_LOCK:

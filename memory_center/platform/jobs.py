@@ -439,9 +439,10 @@ def _active_index_healthy(active_index, workspace_id, data_dir: Path, database_u
             return False
         with sqlite3.connect(f'file:{graph_db}?mode=ro', uri=True) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if not {'nodes', 'edges', 'index_mirror'}.issubset(tables):
+            if not {'nodes', 'index_mirror'}.issubset(tables):
                 return False
             conn.execute('SELECT 1 FROM nodes LIMIT 1').fetchone()
+            conn.execute('SELECT id,source_id,target_id,type,confidence,metadata_json FROM edges LIMIT 1').fetchone()
         generation = active_index.get('generation', '')
         if not generation or gen_dir.name != generation:
             return False
@@ -757,7 +758,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 materialize_assertions=False, materialize_ir=False, materialize_semantic=False,
                 progress=service_progress, resolve_all_relations=use_resolve_all,
                 write_service_shards=False, keep_inner_generations=1,
-                materialize_bm25=False, graph_path_only=use_path_only, file_metadata_only=stable_facts,
+                materialize_bm25=False, compact_edges=True, graph_path_only=use_path_only, file_metadata_only=stable_facts,
             )
             if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
                 sm = dict(reindex_counts['service_metrics'])

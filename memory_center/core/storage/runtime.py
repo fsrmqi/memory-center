@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+from .compact_edges import incident_edges, is_compact
 from .graph import GraphEdge, GraphNode, _GraphOperations
 from .memory_backend import _MemoryRecordOperations
 
@@ -159,6 +160,9 @@ class RuntimeStore(_GraphOperations, _MemoryRecordOperations):
                 rows = conn.execute("SELECT * FROM edges WHERE target_id=? LIMIT ?", (node_id, limit)).fetchall()
             elif direction == "downstream":
                 rows = conn.execute("SELECT * FROM edges WHERE source_id=? LIMIT ?", (node_id, limit)).fetchall()
+            elif is_compact(conn):
+                relation, args = incident_edges([node_id])
+                rows = conn.execute(f"SELECT * FROM {relation} LIMIT ?", [*args, limit]).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT * FROM edges WHERE source_id=? OR target_id=? LIMIT ?",
@@ -193,11 +197,20 @@ class RuntimeStore(_GraphOperations, _MemoryRecordOperations):
             clauses.append(f"target_id IN ({placeholders})")
             params.extend(ids)
         with self.connect() as conn:
-            rows = conn.execute(f"SELECT * FROM edges WHERE {' OR '.join(clauses)} ORDER BY id", params).fetchall()
+            if len(clauses) == 2 and is_compact(conn):
+                relation, params = incident_edges(ids)
+                rows = conn.execute(f"SELECT * FROM {relation} ORDER BY id", params).fetchall()
+            else:
+                rows = conn.execute(f"SELECT * FROM edges WHERE {' OR '.join(clauses)} ORDER BY id", params).fetchall()
         result = {node_id: [] for node_id in ids}
         for row in rows:
             edge = dict(row)
-            for node_id in (edge.get("source_id"), edge.get("target_id")):
+            endpoints = []
+            if direction in {"both", "downstream"}:
+                endpoints.append(edge["source_id"])
+            if direction in {"both", "upstream"} and edge["target_id"] not in endpoints:
+                endpoints.append(edge["target_id"])
+            for node_id in endpoints:
                 if node_id in result and len(result[node_id]) < limit:
                     result[node_id].append(edge)
         return result

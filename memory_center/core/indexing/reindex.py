@@ -86,6 +86,7 @@ def _reindex_workspace_unlocked(
     materialize_ir: bool = True,
     materialize_semantic: bool = True,
     materialize_bm25: bool = True,
+    compact_edges: bool = False,
     graph_path_only: bool = False,
     file_metadata_only: bool = False,
 ) -> dict[str, Any]:
@@ -375,6 +376,7 @@ def _reindex_workspace_unlocked(
             store,
             project_filter=set() if (resolve_all_relations or graph_path_only) else project_filter,
             path_filters=[] if resolve_all_relations else path_filters,
+            compact_edges=compact_edges,
             progress=progress,
         )
     mark("build_graph")
@@ -552,7 +554,7 @@ def _resolution_diagnostics(store: WorkspaceStore) -> dict[str, Any]:
                 " WHERE type='CALLS_METHOD' ORDER BY id LIMIT 20000"
             ).fetchall()
             keys = ("source_id", "target_id", "confidence", "metadata_json")
-            edges = [dict(zip(keys, row)) for row in rows]
+            edges = [dict(zip(keys, row, strict=True)) for row in rows]
             # Resolve node-id -> logical path in bounded chunks so per-file
             # breakdowns can locate failure categories.
             source_ids = sorted({str(row["source_id"]) for row in edges if row["source_id"]})
@@ -688,6 +690,7 @@ def reindex_workspace(
     write_service_shards: bool = True,
     keep_inner_generations: int = 2,
     materialize_bm25: bool = True,
+    compact_edges: bool = False,
     graph_path_only: bool = False,
     file_metadata_only: bool = False,
 ) -> dict[str, Any]:
@@ -774,6 +777,8 @@ def reindex_workspace(
                 reindex_kwargs['materialize_semantic'] = False
             if not materialize_bm25:
                 reindex_kwargs['materialize_bm25'] = False
+            if compact_edges:
+                reindex_kwargs['compact_edges'] = True
             if graph_path_only:
                 reindex_kwargs['graph_path_only'] = True
                 if file_metadata_only:
@@ -1942,6 +1947,7 @@ def build_graph_store(
     config: WorkspaceConfig,
     store: WorkspaceStore,
     *,
+    compact_edges: bool = False,
     project_filter: set[str] | None = None,
     path_filters: Sequence[str] | None = None,
     progress: Callable[[str, int, str], None] | None = None,
@@ -1982,7 +1988,7 @@ def build_graph_store(
         if partial:
             nodes, edges = [], []
         else:
-            nodes, edges = writer.enter_context(graph.rebuild_stream(clear_search=False))
+            nodes, edges = writer.enter_context(graph.rebuild_stream(clear_search=False, compact=compact_edges))
         nodes.append(GraphNode(ws_id, "Workspace", config.workspace))
         symbol_by_project_file = {
             (sym.get("project", ""), sym.get("file", "")): sym
