@@ -311,3 +311,39 @@ def test_source_files_with_stats_skips_fifo(tmp_path):
     os.mkfifo(tmp_path / 'Pipe.java')
     found = [path.name for path, _st in source_files_with_stats(tmp_path)]
     assert found == ['Real.java']
+
+
+@pytest.mark.parametrize('modified', [False, True], ids=['unchanged', 'delta'])
+def test_save_during_final_scan_rejects_publication(service, monkeypatch, modified):
+    from memory_center.platform import jobs
+
+    _, _, platform, spaces = service
+    space = spaces[0]
+    wid = space['workspace_id']
+    settings(platform, wid, 'off')
+    _, original = build(platform, space)
+    path = Path(space['root']) / 'Entry.java'
+    if modified:
+        path.write_text(path.read_text() + ' // first save')
+
+    # Exercise a cache hit deterministically without waiting for the racy window.
+    monkeypatch.setattr(jobs, '_RACY_WINDOW_NS', 0)
+    scan = jobs.source_files_with_stats
+    saves = []
+
+    def save_after_stat(*args, **kwargs):
+        for pair in scan(*args, **kwargs):
+            yield pair
+            if pair[0] == path:
+                saves.append(path)
+                if len(saves) == 2:
+                    path.write_text(path.read_text() + ' // concurrent save')
+
+    monkeypatch.setattr(jobs, 'source_files_with_stats', save_after_stat)
+    job = platform.store.create('job', {'workspace_id': wid, 'status': 'running',
+                                        'config_version': space['config_version']})
+    jobs.run_index(platform.store.db.data_dir, platform.store.db.url, space, job['id'])
+    failed = platform.store.get('job', job['id'])
+    assert len(saves) == 2
+    assert failed['status'] == 'failed' and failed['error'] == 'SOURCE_CHANGED'
+    assert Path(platform.store.get('index', wid)['workspace_file']).parent == original

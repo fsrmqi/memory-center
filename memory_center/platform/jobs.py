@@ -435,7 +435,9 @@ def _digest_with_stat_cache(
         st_before = prefetched_stats.get(key) if prefetched_stats is not None else None
         if st_before is None:
             try:
-                st_before = path.stat()
+                st_before = path.lstat()
+                if not stat.S_ISREG(st_before.st_mode):
+                    continue
             except OSError:
                 continue
         fp_before = _stat_tuple(st_before)
@@ -459,6 +461,15 @@ def _digest_with_stat_cache(
         if _stat_tuple(st_after) == fp_before:
             updated[key] = (*fp_before, digest)
     return digests, updated
+
+
+def _recheck_source(root, limits, cache, expected):
+    # Entries visited early in the walk may have changed before it finishes.
+    # Re-stat after enumeration, retaining cached hashes for stable files.
+    digests, updated = _digest_with_stat_cache(scan_source_files(root, limits), cache)
+    if digests != expected:
+        raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
+    return updated
 
 
 def _active_index_healthy(active_index, workspace_id, data_dir: Path, database_url: str, store: PlatformStore) -> bool:
@@ -678,12 +689,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                                if mode != 'off' else [[] for _ in chunks])
                     for chunk, vector in zip(chunks, vectors, strict=True):
                         chunk.update(profile=profile, embedding=vector)
-                recheck_files, recheck_stats = scan_source_files_with_stats(root, limits)
-                recheck_digests, fast_stat = _digest_with_stat_cache(
-                    recheck_files, fast_stat, prefetched_stats=recheck_stats
-                )
-                if recheck_digests != fast_digests:
-                    raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
+                fast_stat = _recheck_source(root, limits, fast_stat, fast_digests)
                 current_ws = catalog.get(wid)
                 if current_ws['status'] != 'active' or current_ws['config_version'] != workspace['config_version']:
                     raise CatalogError('WORKSPACE_CHANGED', '项目配置已改变，未发布索引')
@@ -950,10 +956,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             embedding_cache.flush()
         for chunk, vector in zip(selected, vectors, strict=True):
             chunk.update(profile=embedder.profile, embedding=vector)
-        fresh_files, fresh_file_stats = scan_source_files_with_stats(root, limits)
-        fresh_digests, fresh_stat = _digest_with_stat_cache(fresh_files, new_stat_cache, prefetched_stats=fresh_file_stats)
-        if fresh_digests != source_digests:
-            raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
+        fresh_stat = _recheck_source(root, limits, new_stat_cache, source_digests)
         current = catalog.get(workspace['workspace_id'])
         if current['status'] != 'active' or current['config_version'] != workspace['config_version']:
             raise CatalogError('WORKSPACE_CHANGED', '项目配置已改变，未发布索引')
