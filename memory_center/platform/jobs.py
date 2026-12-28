@@ -506,6 +506,40 @@ def _publish_knowledge_change(store, workspace, job_id, index, chunks, wiki_sig,
         store._put(conn, 'job', job)
 
 
+class JavaFacts:
+    """Share one job's Java extraction with the service graph, even without disk caching.
+
+    Keep only small in-process payloads. Child workers use the content-addressed
+    backing cache and never pickle the parent buffer into every work item.
+    """
+
+    def __init__(self, backing):
+        self.backing = backing
+        self.local = {}
+        self.remaining = 4 << 20
+        self.reused = 0
+
+    def __getstate__(self):
+        return dict(backing=self.backing, local={}, remaining=0, reused=0)
+
+    def get(self, *key):
+        import json
+        if key in self.local:
+            self.reused += 1
+            return json.loads(self.local[key])
+        return self.backing.get(*key) if self.backing else None
+
+    def put(self, *key, value):
+        import json
+        if self.remaining > 0 and key not in self.local:
+            data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+            cost = len(data) + 256 + sum(len(part) for part in key)
+            if cost <= self.remaining:
+                self.local[key] = data
+                self.remaining -= cost
+        return self.backing.put(*key, value=value) if self.backing else key in self.local
+
+
 def run_index(data_dir, database_url, workspace, job_id, limits=None, file_workers=0):
     """子进程内装配旧事实引擎；派生 YAML 位于新服务 generation，绝不读源码旧配置。
 
@@ -635,7 +669,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 continue
         cache_budget = configured_budget_bytes(source_bytes=parseable_bytes)
         structural_cache = ParseCache(cache_root, STRUCTURAL_NAMESPACE) if cache_budget else None
-        java_cache = ParseCache(cache_root, JAVA_NAMESPACE) if cache_budget else None
+        java_cache = JavaFacts(ParseCache(cache_root, JAVA_NAMESPACE) if cache_budget else None)
         report('chunking', 0, len(files))
         for number, path in enumerate(files, 1):
             try:
@@ -659,7 +693,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         directory.mkdir(parents=True, exist_ok=True)
         import json
 
-        from memory_center.platform.code_graph import build_code_graph, coverage_summary, write_code_graph_sqlite
+        from memory_center.platform.code_graph import publish_code_graph
         svc_by_name = {s.name: s for s in services}
         java_targets: dict[str, tuple[str, str]] = {}
         for svc_name, svc_paths in owned_by_service.items():
@@ -671,13 +705,17 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                     java_targets[p_str] = (svc_name, config.service_logical_file_path(svc_obj, Path(p_str)))
         phases.mark('chunks_and_owners')
         report('parsing', 0, None)
-        code_graph = build_code_graph(
-            root, files, report, pool, structural_cache, source_digests,
-            java_cache=java_cache, java_targets=java_targets,
+        delta_source = None
+        changes = ()
+        if (planned and planned['mode'] == 'incremental' and not planned['added_files']
+                and not planned['deleted_files'] and source_digests == fast_digests):
+            delta_source = prev_dir / 'code-graph.db'
+            changes = planned['changed_paths']
+        coverage, code_mode, code_files = publish_code_graph(
+            directory, root, files, report, pool, structural_cache, source_digests,
+            java_cache, java_targets, delta_source, changes,
         )
-        write_code_graph_sqlite(directory, code_graph)
-        store.update('job', job_id, {'code_coverage': coverage_summary(code_graph)})
-        del code_graph
+        store.update('job', job_id, {'code_coverage': coverage})
         phases.mark('code_graph')
         workspace_file = directory / 'workspace.yaml'
         workspace_file.write_text(yaml.safe_dump({'workspace': config.workspace, 'root': config.root,
@@ -716,6 +754,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 if seeds:
                     narrow_rel_paths = compute_narrow_graph_paths(directory / 'graph' / 'graph.db', seeds)
         inc_summary = {k: v for k, v in incremental.items() if k != 'changed_paths'}
+        inc_summary.update(code_graph_mode=code_mode, code_graph_files=code_files)
         if narrow_rel_paths is not None:
             inc_summary['graph_mode'] = 'narrow'
             inc_summary['facts_unchanged'] = stable_facts
@@ -762,6 +801,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             )
             if isinstance(reindex_counts, dict) and reindex_counts.get('service_metrics'):
                 sm = dict(reindex_counts['service_metrics'])
+                sm['java_in_process_hits'] = java_cache.reused
                 outer_timing = reindex_counts.get('timing_ms') or {}
                 if isinstance(outer_timing, dict):
                     merged_timing = dict(sm.get('timing_ms') or {})

@@ -4,13 +4,16 @@ import json
 import posixpath
 import sqlite3
 import threading
+import zlib
 from collections import OrderedDict, defaultdict
+from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from memory_center.core.indexing.language_registry import get_language_spec_for_extension
 from memory_center.core.indexing.structural_parser import TreeSitterStructuralParser
+from memory_center.platform.code_delta import InvalidBaseline, resolver_context, resolver_rows, write_delta
 from memory_center.platform.module_resolution import alias_stems
 from memory_center.platform.parse_cache import decode_structural, encode_structural
 
@@ -105,7 +108,7 @@ def parse_file_unit(item):
 
 
 def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=None,
-                     java_cache=None, java_targets=None):
+                     java_cache=None, java_targets=None, *, persist_context=False, baseline=None):
     """构建通用代码图；传入 ``java_cache`` 与 ``java_targets`` 时启用 P3c 单次 Java AST 解析。"""
     units, symbols, coverage = {}, [], {}
     digests = digests or {}
@@ -163,9 +166,17 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
                                     'language': language, 'module': result.module or '', 'hash': digest})
         if progress:
             progress('parsing', number, len(parse_files), 'files')
-    by_file = {path: [] for path in units}
-    for symbol in symbols:
-        by_file[symbol['path']].append(symbol)
+    context = list(resolver_rows(units, symbols, coverage)) if persist_context else []
+    changed_units = list(units.items())
+    changed_symbols = len(symbols)
+    incomplete = set()
+    if baseline:
+        if not all(row['status'] == 'parsed' for row in coverage.values()):
+            raise InvalidBaseline
+        db, manifest = baseline
+        other_units, other_symbols, incomplete = resolver_context(db, coverage, manifest, context, _symbol_row_to_dict)
+        units.update(other_units)
+        symbols.extend(other_symbols)
 
     by_name, by_qualified, by_language_name = defaultdict(list), defaultdict(list), defaultdict(list)
     classes_by_path_name, classes_by_path_qname = defaultdict(list), defaultdict(list)
@@ -299,8 +310,8 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
 
     edges, unresolved = [], []
     if progress:
-        progress('relations', 0, len(units), 'files')
-    for number, (path, result) in enumerate(units.items(), 1):
+        progress('relations', 0, len(changed_units), 'files')
+    for number, (path, result) in enumerate(changed_units, 1):
         for call in result.calls:
             callers = by_qualified[(path, call.caller_qualified_name)]
             text = call.callee_text
@@ -374,7 +385,8 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
                     reason = 'qualified_type'
             if coverage[path]['status'] != 'parsed':
                 candidates = []
-            candidates = [c for c in candidates if coverage[c['path']]['status'] == 'parsed']
+            candidates = [c for c in candidates if c['path'] not in incomplete and
+                          (c['path'] not in coverage or coverage[c['path']]['status'] == 'parsed')]
             if len(callers) == len(candidates) == 1:
                 edges.append({'source': callers[0]['id'], 'target': candidates[0]['id'], 'line': call.line,
                               'path': path, 'type': 'CALLS', 'resolution': reason, 'evidence_level': 'INFERRED' if reason in {'qualified_type', 'inherited_method'} else 'EXTRACTED'})
@@ -382,8 +394,12 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
                 unresolved.append({'caller': call.caller_qualified_name, 'callee': text, 'path': path,
                                    'line': call.line, 'reason': 'ambiguous' if len(candidates) > 1 or len(callers) > 1 else 'unresolved'})
         if progress:
-            progress('relations', number, len(units), 'files')
-    return {'schema': 1, 'symbols': symbols, 'edges': edges, 'unresolved': unresolved, 'coverage': coverage}
+            progress('relations', number, len(changed_units), 'files')
+    del symbols[changed_symbols:]
+    graph = {'schema': 1, 'symbols': symbols, 'edges': edges, 'unresolved': unresolved, 'coverage': coverage}
+    if persist_context:
+        graph['context'] = context
+    return graph
 
 
 _LIKELY_EXTERNAL_CALLEES = frozenset({
@@ -561,6 +577,10 @@ def write_code_graph_sqlite(directory: Path, graph: dict) -> Path:
         conn.execute('PRAGMA journal_mode=OFF')
         conn.execute('PRAGMA synchronous=OFF')
         conn.execute('PRAGMA temp_store=MEMORY')
+        conn.execute('''CREATE TABLE cg_units(path TEXT PRIMARY KEY,language TEXT NOT NULL,
+                        digest TEXT NOT NULL,status TEXT NOT NULL,declarations INTEGER NOT NULL,
+                        surface BLOB NOT NULL,payload BLOB NOT NULL) WITHOUT ROWID''')
+        conn.executemany('INSERT INTO cg_units VALUES(?,?,?,?,?,?,?)', graph.get('context', ()))
         conn.execute('CREATE TABLE cg_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         conn.execute(
             '''CREATE TABLE cg_symbols(
@@ -605,13 +625,14 @@ def write_code_graph_sqlite(directory: Path, graph: dict) -> Path:
         conn.execute('CREATE INDEX idx_cg_sym_qname ON cg_symbols(qualified_name)')
         conn.execute('CREATE INDEX idx_cg_sym_pq ON cg_symbols(path_qualified)')
         conn.execute('CREATE INDEX idx_cg_sym_path_parent ON cg_symbols(path, type, parent)')
+        conn.execute('CREATE INDEX idx_cg_edge_path ON cg_edges(path)')
         conn.execute('CREATE INDEX idx_cg_edge_src ON cg_edges(source)')
         conn.execute('CREATE INDEX idx_cg_edge_tgt ON cg_edges(target)')
         conn.execute('CREATE INDEX idx_cg_unres_pc ON cg_unresolved(path, caller)')
         # Index candidate names even when the resolver has no target id.
         # Store each long project-relative path once, even for high fan-out files.
         paths = {path: i for i, path in enumerate(dict.fromkeys(r[0] for r in unresolved_rows), 1)}
-        conn.execute('CREATE TABLE cg_pending_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL)')
+        conn.execute('CREATE TABLE cg_pending_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE)')
         conn.executemany('INSERT INTO cg_pending_files(path,file_id) VALUES(?,?)', paths.items())
         conn.execute('''CREATE TABLE cg_pending_refs(name TEXT NOT NULL, file_id INTEGER NOT NULL,
                         PRIMARY KEY(name,file_id)) WITHOUT ROWID''')
@@ -818,3 +839,27 @@ def query_code_graph(workspace_file, query, mode, limit=10):
             _CG_QUERY_CACHE.popitem(last=False)
     return result
 
+
+
+def publish_code_graph(directory, root, files, progress, pool, cache, digests, java_cache, java_targets,
+                       source=None, changes=()):
+    options = dict(cache=cache, digests=digests, java_cache=java_cache, java_targets=java_targets,
+                   persist_context=True)
+    if source and source.is_file() and not source.is_symlink() and 0 < len(changes) <= 100:
+        manifest = {path.relative_to(root).as_posix(): digests.get(str(path)) for path in files
+                    if get_language_spec_for_extension(path.suffix) is not None}
+        if all(manifest.get(path) for path in changes):
+            source = source.resolve()
+            try:
+                with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as db:
+                    db.row_factory = sqlite3.Row
+                    graph = build_code_graph(root, [root / path for path in changes], progress,
+                                             baseline=(db, manifest), **options)
+                summary = write_delta(source, directory, graph, write_code_graph_sqlite, coverage_summary)
+                return summary, 'files', len(changes)
+            except (InvalidBaseline, sqlite3.Error, KeyError, ValueError, TypeError, AttributeError, zlib.error):
+                # An incomplete baseline or old schema must never publish a partial result.
+                (directory / '.tmp-delta.db').unlink(missing_ok=True)
+    graph = build_code_graph(root, files, progress, pool, **options)
+    write_code_graph_sqlite(directory, graph)
+    return coverage_summary(graph), 'full', len(graph['coverage'])
