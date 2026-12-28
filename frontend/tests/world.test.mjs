@@ -156,6 +156,11 @@ test('场景来访 Agent 匹配与聚合准确区分项目、工具与状态', (
   const skillHits = traces.filter(t => visits.matchTraceToScene(t, { islandKind: 'skills' }))
   assert.deepEqual(skillHits.map(t => t.id), ['t4'])
 
+  const transportRow = { id: 't5', tool: 'mcp.transport', client: 'unknown', actor: 'unverified', status: 'rejected', started_at: '2026-12-28T12:04:00Z' }
+  assert.equal(visits.matchTraceToScene(transportRow, { islandKind: 'project' }), false)
+  assert.equal(visits.matchTraceToScene(transportRow, { section: 'projects' }), false)
+  assert.equal(visits.matchTraceToScene(transportRow, { islandKind: 'system' }), true)
+
   assert.equal(visits.friendlyToolName('mcp.transport'), 'MCP 连接握手 / 传输')
 
   const summary = visits.summarizeAgentVisits(orderHits)

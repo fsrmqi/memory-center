@@ -43,10 +43,17 @@ const emit = defineEmits<{
 
 const stageEl = ref<HTMLElement | null>(null)
 const omniRef = ref<InstanceType<typeof GlobalOmnibar> | null>(null)
+const visitsWrapEl = ref<HTMLElement | null>(null)
+const dirWrapEl = ref<HTMLElement | null>(null)
 const labels = ref<ProjectedLabel[]>([])
 const hoverInfo = ref<HoverCardInfo | null>(null)
-const activeIslandId = ref<string>(readRoute().params.get('island') || '')
-const drawerTarget = ref<WorldDrawerTarget | null>(null)
+const rawInitialIsland = readRoute().params.get('island') || ''
+const activeIslandId = ref<string>(rawInitialIsland === 'project:__empty__' ? '' : rawInitialIsland)
+const drawerTarget = ref<WorldDrawerTarget | null>(
+  rawInitialIsland === 'project:__empty__'
+    ? { section: 'projects', title: '接入项目', subtitle: '选择一个源码目录即可生长新洲岛' }
+    : null
+)
 const inboxOpen = ref(false)
 const directoryOpen = ref(false)
 const sceneVisitsOpen = ref(false)
@@ -129,17 +136,21 @@ watch(astralMode, val => engine?.setAstralMode(val))
 watch(realmScroll, val => engine?.setRealmScroll(val))
 
 function enterIsland(id: string) {
-  drawerTarget.value = null
   inboxOpen.value = false
   directoryOpen.value = false
   sceneVisitsOpen.value = false
   hoverInfo.value = null
+  if (id === 'project:__empty__') {
+    activeIslandId.value = ''
+    rememberRoute({ island: '' })
+    engine?.focusNode(id, 1.15)
+    drawerTarget.value = { section: 'projects', title: '接入项目', subtitle: '选择一个源码目录即可生长新洲岛' }
+    return
+  }
+  drawerTarget.value = null
   activeIslandId.value = id
   const found = islands.value.find(i => i.id === id)
   if (found?.workspaceId) emit('selectWorkspace', found.workspaceId)
-  else if (id === 'project:__empty__') {
-    drawerTarget.value = { section: 'projects', title: '接入项目', subtitle: '选择一个源码目录即可生长新洲岛' }
-  }
   rememberRoute({ island: id })
 }
 
@@ -173,6 +184,8 @@ function handleLabelClick(labelId: string) {
   const b = buildContinentBuildings(found, props.selected).find(item => item.id === labelId)
   if (b) {
     inboxOpen.value = false
+    directoryOpen.value = false
+    sceneVisitsOpen.value = false
     hoverInfo.value = null
     drawerTarget.value = b.drawer
   }
@@ -200,7 +213,8 @@ function handleHighlightTarget(info: { workspaceId?: string; source?: string }) 
 
 function openSearchHit(hit: SearchHit) {
   const target = searchDestination(hit, props.selected)
-  enterIsland(target.section === 'document' ? projectIslandId(target.workspace) : target.section)
+  const nextIsland = target.section === 'document' ? projectIslandId(target.workspace) : target.section
+  if (islands.value.some(i => i.id === nextIsland)) enterIsland(nextIsland)
   drawerTarget.value = target
 }
 
@@ -238,6 +252,10 @@ function syncRouteFromHash() {
   const route = readRoute()
   if (route.section !== 'world') return
   const target = route.params.get('island')
+  if (target === 'project:__empty__') {
+    enterIsland('project:__empty__')
+    return
+  }
   const islandParam = personalOnly.value && target === 'skills' ? '' : target || ''
   if (islandParam !== activeIslandId.value) {
     drawerTarget.value = null
@@ -245,7 +263,18 @@ function syncRouteFromHash() {
   }
 }
 
+function handleOutsidePointer(e: PointerEvent) {
+  const node = e.target as Node | null
+  if (sceneVisitsOpen.value && visitsWrapEl.value && node && !visitsWrapEl.value.contains(node)) {
+    sceneVisitsOpen.value = false
+  }
+  if (directoryOpen.value && dirWrapEl.value && node && !dirWrapEl.value.contains(node)) {
+    directoryOpen.value = false
+  }
+}
+
 onMounted(() => {
+  if (rawInitialIsland === 'project:__empty__') rememberRoute({ island: '' })
   if (stageEl.value) {
     engine = new ScrollWorldEngine(stageEl.value, {
       onLabels: next => { labels.value = next },
@@ -263,6 +292,7 @@ onMounted(() => {
   pollTimer = setInterval(() => {
     if (!document.hidden) void refreshWorldEcosystem(props.workspaces)
   }, 20000)
+  document.addEventListener('pointerdown', handleOutsidePointer)
   window.addEventListener('keydown', handleKeydown)
   window.addEventListener('hashchange', syncRouteFromHash)
 })
@@ -270,6 +300,7 @@ onMounted(() => {
 onUnmounted(() => {
   clearInterval(pollTimer)
   resetWorldEcosystem()
+  document.removeEventListener('pointerdown', handleOutsidePointer)
   window.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('hashchange', syncRouteFromHash)
   engine?.dispose()
@@ -343,7 +374,7 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
       </div>
 
       <div class="world-hud-right">
-        <div v-if="activeIsland" class="dir-wrap">
+        <div v-if="activeIsland" ref="visitsWrapEl" class="dir-wrap">
           <button
             type="button"
             class="world-hud-btn"
@@ -374,10 +405,10 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
           title="切换外景长卷：洪荒三仙岛 / 青绿云海"
           @click="toggleRealmScroll"
         >
-          {{ realmScroll === 'honghuang' ? '🌊 洪荒三仙岛' : '☁️ 青绿云海' }}
+          {{ realmScroll === 'honghuang' ? '❖ 洪荒三仙岛' : '◈ 青绿云海' }}
         </button>
 
-        <div v-if="islands.length > 5" class="dir-wrap">
+        <div v-if="islands.length > 5" ref="dirWrapEl" class="dir-wrap">
           <button type="button" class="world-hud-btn" :aria-expanded="directoryOpen" @click="directoryOpen = !directoryOpen; inboxOpen = false">
             洲岛名录
           </button>

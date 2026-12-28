@@ -643,13 +643,16 @@ export class ScrollWorldEngine {
     }
     const bob = this.mode === 'overworld' ? Math.sin(this.elapsed * 1.15 + node.wx * 0.02) * 7 : 0
     const p = this.nodeScreenPos(node, bob)
+    const clampedX = Math.max(146, Math.min(Math.max(146, this.width - 146), p.x))
+    const belowY = p.y + node.size * p.scale * 0.42
+    const clampedY = belowY > this.height - 138 ? Math.max(72, p.y - node.size * p.scale * 0.52 - 76) : belowY
     this.callbacks.onHover({
       id: node.id,
       name: node.name,
       subtitle: node.subtitle,
       realmTag: this.nodeRealmTags[node.id],
-      x: p.x,
-      y: p.y + node.size * p.scale * 0.42,
+      x: clampedX,
+      y: clampedY,
       accent: node.accent,
       badgeCount: node.badgeCount,
       traceCount: this.traceCounts[node.id] || 0,
@@ -978,12 +981,17 @@ export class ScrollWorldEngine {
 
       ctx.restore()
 
+      const estHalfW = Math.min(138, 26 + n.name.length * 7.2)
+      const minX = Math.min(this.width * 0.5, estHalfW + 12)
+      const maxX = Math.max(this.width * 0.5, this.width - estHalfW - 12)
+      const minY = 96
+      const maxY = Math.max(minY, this.height - (this.mode === 'overworld' ? 84 : 20))
       labels.push({
         id: n.id,
         name: n.name,
         subtitle: n.subtitle,
-        x: p.x,
-        y: p.y - drawSize * 0.45,
+        x: Math.max(minX, Math.min(maxX, p.x)),
+        y: Math.max(minY, Math.min(maxY, p.y - drawSize * 0.45)),
         visible: p.x > -80 && p.x < this.width + 80 && p.y > -80 && p.y < this.height + 80,
         accent: n.accent,
         labelTheme: this.astralMix > 0.5 ? 'dark' : 'light',

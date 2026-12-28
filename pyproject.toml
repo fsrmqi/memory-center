@@ -108,7 +108,7 @@ build-backend = "setuptools.build_meta"
 include = ["memory_center*"]
 
 [tool.setuptools.package-data]
-memory_center = ["service/static/index.html", "service/static/assets/*", "resources/wiki/SKILL.md", "resources/wiki/agents/*.yaml"]
+memory_center = ["service/static/index.html", "service/static/assets/*", "service/static/world-art/*", "resources/wiki/SKILL.md", "resources/wiki/agents/*.yaml"]
 
 [tool.ruff]
 line-length = 120

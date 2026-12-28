@@ -114,6 +114,8 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
   top: 68px;
   right: 18px;
   bottom: 18px;
+  height: auto;
+  max-height: calc(100vh - 86px);
   width: min(660px, 54vw);
   max-width: calc(100vw - 36px);
   display: flex;

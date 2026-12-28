@@ -5,7 +5,7 @@ recursive-include docs *.md
 recursive-include examples *.yaml *.java *.yml *.md
 
 recursive-include memory_center/service/static *
-recursive-include frontend *.json *.ts *.vue *.html
+recursive-include frontend *.json *.ts *.vue *.html *.css *.webp *.mjs *.js
 prune frontend/node_modules
 include requirements-service.lock
 include Dockerfile
