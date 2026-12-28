@@ -2,7 +2,7 @@
 
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
-> **当前实现：6.0.0b32（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
+> **当前实现：6.0.0b33（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
 >
 > **6.0 索引、检索与存储演进**：
 > - **解析与调度**：重叠父子服务 Java 文件单次解析并按归属投影；范围过滤预归类；热解析缓存优先本进程命中；调度器按活跃/待启动项目数动态分配 worker 并受统一 CPU 预算和容器内存压力上限保护。
@@ -1257,3 +1257,26 @@ OrbStack with SQLite, four file workers and embeddings off. Each project starts 
 两次构建的文件与分块数量一致，关键词和符号查询均有命中。大项目冷建中通用图与服务图分别耗时 80.81 秒和 132.13 秒。单次结果无法证明稳定加速，也不等同于逐条校验全部图关系。
 
 File and chunk counts matched, and keyword and symbol lookups returned results. The larger build spent 80.81 s on the generic graph and 132.13 s on the service graph. Single runs do not establish repeatable speedups or edge-by-edge equivalence.
+
+<a id="index-b33"></a>
+## b33 文件级增量和关系存储 / File deltas and graph storage
+
+**解析复用**。通用图和服务图沿用同一棵 Java AST，单任务内可直接传递最多约 4 MiB 的序列化 Java 事实。键包含服务、逻辑路径和内容摘要。跨进程复用走现有内容缓存，未命中时仍可独立提取。关闭磁盘缓存不会写入新的解析缓存文件。Feign 目标等跨文件信息仍由服务层求值。
+
+**文件更新**。当 1 至 100 个已有源码文件发生变化时，比较声明、声明位置、导入、导出、继承、模块和解析状态。声明身份和跨文件解析条件稳定时，只对这些文件求解调用关系。其余文件提供相应语言的声明和解析上下文。新代际使用独立数据库快照，事务替换变更路径的符号、调用、未解析引用及计数。未变文件的解析不完整状态保留。增删文件、声明变化、重复声明 ID、缺少上下文或校验失败时走全量路径。文件级增量仍需核对清单和读取相关语言的声明，文件系统不支持写时复制时需要在线备份。
+
+**存储**。服务完整构图时，新库用 `edge_names` 字典与 `edge_rows` 整数端点。常规 ID 根据关系类型和原始端点还原，自定义 ID 原样保存。唯一键冲突更新前比较完整 ID，冲突时中止事务。`edges` 视图保留原有六列查询接口，写入通过 RuntimeStore 进行。旧表继续可读写，未变化任务不会触发格式迁移。旧版程序无法保证写入新图，回退时需使用兼容的旧代际或重新构建派生索引。源文件、个人数据和向量设置不随格式转换。
+
+**验证**。任务的 `incremental.code_graph_mode` 和 `code_graph_files` 分别记录通用图更新方式和解析文件数。用 `python -m pytest tests/service/test_compact_delta.py` 比较冷建、增量、撤销、旧库、双向查询和失败回滚。用 `python scripts/bench_edge_dictionary.py graph.db` 在临时库对照正式编码与旧表，输入只读。报告仅统计关系相关表和索引。
+
+The generic and service graphs share Java extraction with a bounded in-process handoff and an optional disk cache across workers. Cross-file targets are resolved separately. For 1–100 modified files with stable declaration and resolver inputs, update only the affected rows in an independent snapshot. Other files supply declarations and resolver context. Preserve incomplete coverage, and fall back to a full pass for unsafe baselines, changed declarations, additions or removals.
+
+Full service graph builds use integer endpoints, retain custom identifiers and verify identity on conflict. The six-column `edges` view is the read interface. Use RuntimeStore for writes. Existing tables remain supported and unchanged runs do not migrate data. Downgrading requires a compatible previous generation or rebuilding derived indexes. The benchmark above compares only edge tables and indexes using the actual production writer.
+
+### b33 本机对照 / Local comparison
+
+在本仓库 351 个 Python 文件的临时副本中，替换一次函数调用。三轮中位数，通用图热缓存全量重算 252.3 ms，文件增量 87.3 ms。逐轮核对符号、调用、未解析引用、候选、解析上下文和元数据。该时间不含分块、服务图或发布。
+
+独立生成 2 万个长方法名和 10 万条关系，在空库用同一批输入分别构建两种格式。SQLite 文件从 90,243,072 字节降至 23,703,552 字节，三轮写入中位数从 700 ms 增至 721 ms。完整查询结果摘要一致。长标识符重复率影响压缩收益，这组数字不能外推至实际项目或整个数据卷。
+
+In three local trials on a temporary copy of 351 Python files, changing one call took a median 87.3 ms for the generic graph delta versus 252.3 ms for a cached full pass. Six sets of records matched. This excludes chunking, service graphs and publication. For 100,000 synthetic edges over 20,000 long method identifiers, database size fell from 90,243,072 to 23,703,552 bytes. Median build time rose from 700 to 721 ms. Real savings depend on identifier length and reuse.

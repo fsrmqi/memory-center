@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b33 — 文件级代码图更新与整数关系存储 / File deltas and integer graph endpoints
+
+- 方法体等局部修改且声明与跨文件解析条件未变化时，只解析修改文件并替换对应的通用代码图记录。基线不完整、声明变化或范围过大时自动全量重算。Java 解析产物在任务内复用。
+- 服务完整构图时使用整数端点和名称字典，保留字符串查询接口与自定义关系 ID。旧图可继续读取，旧代际不原地迁移。详见[架构说明](ARCHITECTURE.md#index-b33)。
+- Reuse Java extraction within a job and replace generic graph rows for small edits with stable declarations and resolver inputs. Fall back to a full pass when the baseline cannot prove reuse safe.
+- Full service graph builds use integer endpoints with a dictionary. The SQL view retains string identifiers and evidence. Existing generations remain readable without in-place migration.
+
 ## 6.0.0b32 — 按变化范围更新索引 / Change-aware indexing
 
 - 仅知识变化且向量配置兼容时，在现有代际内更新知识检索数据。未变化的源码复用索引，手动检查仍校验文件内容。Linux 文件事件只用于提前检查，定时核验继续运行。
