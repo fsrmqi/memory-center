@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b35 — 快照 WAL 安全校验与扫描边界修复 / Pending-WAL snapshot guard and scan edge fixes
+
+- **快照验证凭据 WAL 保护**（`platform/incremental_index.py`）：`seed_facts()` 在信任 `verified-graph.json` 或走 `FICLONE` 前核查 `graph.db-wal` 不存在或为空，避免未 checkpoint 的 WAL 写入导致静默丢数据并跳过 `PRAGMA quick_check`；`record_verified_graph()` 改用临时文件 + `replace()` 原子写入。
+- **并发删除与非普通文件边界**（`platform/incremental_index.py`、`platform/jobs.py`）：`refresh_file_metadata()` 对 `stat()` 的 `OSError` 转为 `CatalogError('SOURCE_CHANGED')`；`source_files_with_stats()` 增加 `stat.S_ISREG(st.st_mode)` 过滤命名管道等非普通文件。
+- **无变化复查扫描对齐**（`platform/jobs.py`）：`unchanged` 快速路径二次扫描改用 `scan_source_files_with_stats()` 并透传 `prefetched_stats`，消除重复 `stat()`。
+- **测试**：`tests/service/test_file_delta.py` 新增 pending-WAL 回退 `backup` 校验、元数据刷新缺失文件报 `SOURCE_CHANGED`、以及命名管道跳过 3 项回归测试。
+
 ## 6.0.0b34 — 单文件增量更新与双轮扫描加速 / Single-file delta updates and faster source scanning
 
 - **跨语言重复声明隔离与 Java 按需加载**（`platform/code_delta.py`、`platform/code_graph.py`）：将重复声明检查限定在当前解析语言族内（按文件逐个计数核对，防止跨语言重复与不同文件抵消），Java 文件无继承且限定调用 ≤ 500 个时仅加载被引用的 `Function` 符号，消除无关 JS 重复声明触发 23,510 文件全量重算。

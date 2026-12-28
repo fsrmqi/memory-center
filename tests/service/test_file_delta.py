@@ -246,3 +246,68 @@ def test_concurrent_cancel_during_code_delta_publish_preserves_chunks_and_fts(se
         assert errors == ['JOB_CANCELLED']
         assert platform.store.get('index', wid) == baseline
         assert db_counts() == before_counts
+
+
+def test_seed_facts_rejects_pending_wal_even_with_verified_receipt(tmp_path, monkeypatch):
+    """存在未 checkpoint 的 graph.db-wal 时，即使主文件指纹与凭据一致也必须走 backup 并保留 WAL 数据。"""
+    from contextlib import closing
+
+    from memory_center.platform import incremental_index as ii
+
+    prev = tmp_path / 'prev'
+    nxt = tmp_path / 'next'
+    (prev / 'graph').mkdir(parents=True)
+    (prev / 'index').mkdir(parents=True)
+    db_path = prev / 'graph' / 'graph.db'
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('CREATE TABLE t(x INTEGER)')
+        conn.execute('INSERT INTO t VALUES (1)')
+        conn.commit()
+    ii.record_verified_graph(prev)
+    assert (prev / 'verified-graph.json').is_file()
+
+    wal_conn = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        wal_conn.execute('PRAGMA wal_autocheckpoint=0')
+        wal_conn.execute('INSERT INTO t VALUES (2)')
+        wal = db_path.with_name('graph.db-wal')
+        assert wal.exists() and wal.stat().st_size > 0
+        monkeypatch.setattr(ii, '_clone_snapshot', lambda src, dst: pytest.fail('must not clone when WAL is pending'))
+        mode = ii.seed_facts(prev, nxt)
+        assert mode == 'backup'
+        with closing(sqlite3.connect(nxt / 'graph' / 'graph.db')) as dst:
+            assert dst.execute('SELECT x FROM t ORDER BY x').fetchall() == [(1,), (2,)]
+    finally:
+        wal_conn.close()
+
+
+def test_refresh_file_metadata_missing_file_raises_source_changed(service):
+    """文件在元数据刷新阶段消失时应抛 SOURCE_CHANGED，而非未包装的 FileNotFoundError。"""
+    from memory_center.platform.incremental_index import refresh_file_metadata
+
+    _, _, platform, spaces = service
+    space = spaces[0]
+    wid = space['workspace_id']
+    settings(platform, wid, 'off')
+    _, generation = build(platform, space)
+    manifest = json.loads((generation / 'source-manifest.json').read_text())
+    missing = Path(space['root']) / 'Entry.java'
+    missing.unlink()
+    with pytest.raises(CatalogError) as exc_info:
+        refresh_file_metadata(generation / 'workspace.yaml', ['Entry.java'], manifest)
+    assert exc_info.value.code == 'SOURCE_CHANGED'
+
+
+def test_source_files_with_stats_skips_fifo(tmp_path):
+    """命名管道即使带有源码扩展名也必须被跳过，避免后续读取阻塞。"""
+    import os
+
+    from memory_center.platform.jobs import source_files_with_stats
+
+    if not hasattr(os, 'mkfifo'):
+        pytest.skip('os.mkfifo unavailable')
+    (tmp_path / 'Real.java').write_text('class Real {}')
+    os.mkfifo(tmp_path / 'Pipe.java')
+    found = [path.name for path, _st in source_files_with_stats(tmp_path)]
+    assert found == ['Real.java']

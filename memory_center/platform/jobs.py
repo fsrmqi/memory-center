@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import shutil
 import signal
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -195,6 +196,8 @@ def source_files_with_stats(root, *, on_directory=None):
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             file_entries.append((name, Path(entry.path), st))
         subdirs.sort(key=lambda item: item[0], reverse=True)
@@ -675,8 +678,10 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                                if mode != 'off' else [[] for _ in chunks])
                     for chunk, vector in zip(chunks, vectors, strict=True):
                         chunk.update(profile=profile, embedding=vector)
-                recheck_files = scan_source_files(root, limits)
-                recheck_digests, fast_stat = _digest_with_stat_cache(recheck_files, fast_stat)
+                recheck_files, recheck_stats = scan_source_files_with_stats(root, limits)
+                recheck_digests, fast_stat = _digest_with_stat_cache(
+                    recheck_files, fast_stat, prefetched_stats=recheck_stats
+                )
                 if recheck_digests != fast_digests:
                     raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
                 current_ws = catalog.get(wid)

@@ -274,7 +274,10 @@ def record_verified_graph(directory):
     path = directory / 'graph' / 'graph.db'
     wal = path.with_name('graph.db-wal')
     if not wal.exists() or not wal.stat().st_size:
-        (directory / 'verified-graph.json').write_text(json.dumps(_graph_identity(path)))
+        receipt = directory / 'verified-graph.json'
+        tmp = directory / '.tmp-verified-graph.json'
+        tmp.write_text(json.dumps(_graph_identity(path)))
+        tmp.replace(receipt)
 
 
 def seed_facts(previous_dir, directory):
@@ -302,15 +305,24 @@ def seed_facts(previous_dir, directory):
                 shutil.copy2(path, dest)
     target_db = directory / 'graph' / 'graph.db'
     target_db.parent.mkdir(parents=True, exist_ok=True)
-    verified = _verified_graph(previous_dir, source_db)
-    cloned = _clone_snapshot(source_db, target_db)
+    source_wal = source_db.with_name('graph.db-wal')
+    try:
+        pending_wal = source_wal.exists() and source_wal.stat().st_size > 0
+    except OSError:
+        pending_wal = True
+    verified = None if pending_wal else _verified_graph(previous_dir, source_db)
+    cloned = False if pending_wal else _clone_snapshot(source_db, target_db)
     with closing(sqlite3.connect(target_db)) as target:
         if not cloned:
             with closing(sqlite3.connect(source_db.resolve().as_uri() + '?mode=ro', uri=True)) as source:
                 source.backup(target)
+        try:
+            still_no_wal = not source_wal.exists() or source_wal.stat().st_size == 0
+        except OSError:
+            still_no_wal = False
         # FICLONE is atomic. Only carry validation forward for the exact
         # same source inode, with no pending WAL and a complete target.
-        trusted = (cloned and verified and verified == _graph_identity(source_db)
+        trusted = (cloned and still_no_wal and verified and verified == _graph_identity(source_db)
                    and target_db.stat().st_size == verified[2])
         if not trusted and target.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise ValueError('事实库基线校验失败')
@@ -376,7 +388,10 @@ def refresh_file_metadata(workspace_file, changes, manifest):
             if path not in changed:
                 continue
             owners[path].add(item['project'])
-            stat = Path(path).stat()
+            try:
+                stat = Path(path).stat()
+            except OSError:
+                raise CatalogError('SOURCE_CHANGED', '源码文件已变化，未发布索引') from None
             item.update(source_size=stat.st_size, source_mtime_ns=stat.st_mtime_ns)
             key = node_id('File', item['path'])
             if key not in updates:
