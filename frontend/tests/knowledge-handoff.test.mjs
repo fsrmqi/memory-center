@@ -104,3 +104,31 @@ test('九个活跃项目只请求一次概览，暂停项目不参与',async t=>
   assert.equal(world.pendingLetters.value[0].title,'第九个项目')
   assert.equal(world.vitalityByWorkspace.value.ws_8.recentTraceCount,1)
 })
+
+test('寻脉在两种视图共用来源定位，保留同名项目结果的文件位置和完整片段', async t => {
+  const { unifiedSearch, readSearchHit, searchDestination } = await server.ssrLoadModule('/src/unifiedSearch.ts')
+  const content = 'a'.repeat(350) + ' end'
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body)
+    requests.push({url, body})
+    if (url.endsWith('/assistant_knowledge')) return Response.json({content:'Wiki 正文'})
+    return Response.json({sources:{project:'top_k',wiki:'top_k'},items:[
+      {source_kind:'project',id:'chunk1',workspace_id:'ws_demo',title:'Demo.java',line:1,excerpt:'first'},
+      {source_kind:'project',id:'chunk2',workspace_id:'ws_demo',title:'Demo.java',line:42,excerpt:content},
+      {source_kind:'wiki',id:'guide.md',title:'指南',excerpt:'摘要'},
+    ]})
+  })
+  const {groups} = await unifiedSearch('demo','ws_demo','',true)
+  const [,second] = groups[0].hits
+  assert.equal(requests[0].body.full_text,true)
+  assert.equal(await readSearchHit(second),content)
+  assert.equal(searchDestination(second,'another').workspace,'ws_demo')
+  assert.match(second.location,/第 42 行/)
+  assert.equal(requests.length,1)
+  assert.equal(await readSearchHit(groups[1].hits[0]),'Wiki 正文')
+  assert.deepEqual(requests[1].body.parameters,{action:'read',path:'guide.md'})
+  for (const [source,view] of Object.entries({review:'reviews',todo:'today',record:'records',personal_knowledge:'candidates'})) {
+    assert.equal(searchDestination({source},'').personalView,view)
+  }
+})

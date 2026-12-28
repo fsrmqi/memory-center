@@ -1,26 +1,31 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import {personalOnly,noteSession,type Workspace} from '../api'
-import {readDraft,storeDraft,removeDraft} from '../drafts'
-import {leaveGuards} from '../navigation'
-import {confirmAction} from '../confirmation'
-import {unifiedSearch} from '../unifiedSearch'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { personalOnly, type Workspace } from '../api'
 import { readRoute, rememberRoute } from '../navigation'
+import { searchDestination, type SearchHit } from '../unifiedSearch'
+import GlobalOmnibar from '../components/GlobalOmnibar.vue'
+import InboxPopover from './InboxPopover.vue'
+import SceneVisits from '../components/SceneVisits.vue'
+import WorldDrawer from './WorldDrawer.vue'
 import type { IslandSpec, ProjectedLabel, WorldDrawerTarget } from './biomes/types'
 import { buildContinentBuildings, buildOverworldIslands, projectIslandId } from './data/worldLayout'
 import {
-  decideLetter,
-  pendingLetters,
-  quickCaptureNote,
+  activeTraceTargets,
   refreshWorldEcosystem,
   resetWorldEcosystem,
   runningWorkspaceIds,
   vitalityByWorkspace,
-  type SearchHit,
 } from './data/worldStore'
-import { ScrollWorldEngine } from './engine/ScrollWorldEngine'
-import { astralMode, toggleAstralTheme } from './themeMode'
-import WorldDrawer from './WorldDrawer.vue'
+import { ScrollWorldEngine, type HoverCardInfo } from './engine/ScrollWorldEngine'
+import { astralMode, realmScroll, toggleAstralTheme, toggleRealmScroll } from './themeMode'
+
+const REALM_NAMES: Record<IslandSpec['kind'], string> = {
+  personal: '桃源书院',
+  wiki: '千里江山',
+  project: '清明上河',
+  skills: '天工开物',
+  system: '紫微钦天',
+}
 
 const props = defineProps<{
   workspaces: Workspace[]
@@ -35,53 +40,31 @@ const emit = defineEmits<{
 }>()
 
 const stageEl = ref<HTMLElement | null>(null)
-const omniInput = ref<HTMLInputElement | null>(null)
+const omniRef = ref<InstanceType<typeof GlobalOmnibar> | null>(null)
 const labels = ref<ProjectedLabel[]>([])
+const hoverInfo = ref<HoverCardInfo | null>(null)
 const activeIslandId = ref<string>(readRoute().params.get('island') || '')
 const drawerTarget = ref<WorldDrawerTarget | null>(null)
 const inboxOpen = ref(false)
-
-// Omnibar state (寻脉搜索 / 随手记)
-const draftKey = 'mc:world:note:' + (props.localAuth ? 'local' : noteSession.value)
-const draft = readDraft(draftKey)
-const note = ref<string>(draft?.text || '')
-let captureKey = draft?.key || crypto.randomUUID()
-const query = ref('')
-const omniMode = ref<'search' | 'note'>(note.value ? 'note' : 'search')
-const omniText = computed({
-  get: () => omniMode.value === 'note' ? note.value : query.value,
-  set: value => { if (omniMode.value === 'note') note.value = value; else query.value = value },
-})
-const draftWarning = ref(false)
-watch(note, text => {
-  captureKey = crypto.randomUUID()
-  if (!text) removeDraft(draftKey)
-  draftWarning.value = !!text && !storeDraft(draftKey, {text, key:captureKey})
-}, {flush:'sync'})
-function canLeaveNote() {
-  return !draftWarning.value || confirmAction('浏览器无法保存速记草稿，离开会丢失内容。','放弃草稿',{title:'放弃速记草稿？',cancel:'继续编辑',destructive:true})
-}
-function warnUnload(event:BeforeUnloadEvent) {
-  if (draftWarning.value) { event.preventDefault(); event.returnValue = '' }
-}
-const searchStatus = ref('')
-const nextPage = ref('')
-let searchVersion = 0
-watch([query,omniMode,()=>props.selected], () => {
-  searchVersion++
-  searchHits.value = null
-  nextPage.value = searchStatus.value = highlightedIslandId.value = ''
-})
-const omniBusy = ref(false)
-const searchHits = ref<SearchHit[] | null>(null)
-const highlightedIslandId = ref<string>('')
+const directoryOpen = ref(false)
+const sceneVisitsOpen = ref(false)
+const highlightedIslandId = ref('')
 
 let engine: ScrollWorldEngine | null = null
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const islands = computed<IslandSpec[]>(() =>
-  buildOverworldIslands(props.workspaces, runningWorkspaceIds.value, vitalityByWorkspace.value).filter(i=>!personalOnly.value||i.kind!=='skills')
+  buildOverworldIslands(props.workspaces, runningWorkspaceIds.value, vitalityByWorkspace.value)
+    .filter(i => !personalOnly.value || i.kind !== 'skills')
 )
+
+const traceCounts = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = {}
+  for (const id of activeTraceTargets.value) {
+    counts[id] = (counts[id] || 0) + 1
+  }
+  return counts
+})
 
 const activeIsland = computed<IslandSpec | null>(() => {
   if (!activeIslandId.value) return null
@@ -98,7 +81,9 @@ function syncScene(keepCamera = false) {
         astralMode: astralMode.value,
         onSelectBuilding: building => {
           inboxOpen.value = false
-          searchHits.value = null
+          directoryOpen.value = false
+          sceneVisitsOpen.value = false
+          hoverInfo.value = null
           drawerTarget.value = building.drawer
         },
       },
@@ -109,7 +94,9 @@ function syncScene(keepCamera = false) {
       {
         islands: islands.value,
         astralMode: astralMode.value,
+        realm: realmScroll.value,
         highlightedIslandId: highlightedIslandId.value,
+        traceCounts: traceCounts.value,
         onEnterIsland: island => enterIsland(island.id),
       },
       keepCamera
@@ -121,14 +108,15 @@ function toggleAstralMode() {
   toggleAstralTheme()
   engine?.setAstralMode(astralMode.value)
 }
-watch(astralMode, val => {
-  engine?.setAstralMode(val)
-})
+watch(astralMode, val => engine?.setAstralMode(val))
+watch(realmScroll, val => engine?.setRealmScroll(val))
 
 function enterIsland(id: string) {
   drawerTarget.value = null
   inboxOpen.value = false
-  searchHits.value = null
+  directoryOpen.value = false
+  sceneVisitsOpen.value = false
+  hoverInfo.value = null
   activeIslandId.value = id
   const found = islands.value.find(i => i.id === id)
   if (found?.workspaceId) emit('selectWorkspace', found.workspaceId)
@@ -140,8 +128,22 @@ function enterIsland(id: string) {
 
 function returnToOverworld() {
   drawerTarget.value = null
+  directoryOpen.value = false
+  sceneVisitsOpen.value = false
+  hoverInfo.value = null
   activeIslandId.value = ''
   rememberRoute({ island: '', page: '', size: '', q: '', status: '', item: '', task: '', type: '' })
+}
+
+function locateIsland(id: string) {
+  directoryOpen.value = false
+  if (activeIsland.value) {
+    enterIsland(id)
+    return
+  }
+  highlightedIslandId.value = id
+  syncScene(true)
+  engine?.focusNode(id, 1.2)
 }
 
 function handleLabelClick(labelId: string) {
@@ -154,71 +156,35 @@ function handleLabelClick(labelId: string) {
   const b = buildContinentBuildings(found, props.selected).find(item => item.id === labelId)
   if (b) {
     inboxOpen.value = false
-    searchHits.value = null
+    hoverInfo.value = null
     drawerTarget.value = b.drawer
   }
 }
 
-async function submitOmnibar(append=false) {
-  const text = omniText.value.trim()
-  if (!text || omniBusy.value) return
-  omniBusy.value = true
-  const version = ++searchVersion
-  try {
-    if (omniMode.value === 'note') {
-      const key = captureKey
-      const ok = await quickCaptureNote(text,key)
-      if (ok && key === captureKey) note.value = ''
-      return
+function handleHighlightTarget(info: { workspaceId?: string; source?: string }) {
+  if (info.workspaceId) {
+    const id = projectIslandId(info.workspaceId)
+    highlightedIslandId.value = id
+    if (!activeIsland.value) {
+      syncScene(true)
+      engine?.focusNode(id, 1.15)
     }
-    const workspace = props.workspaces.find(w=>w.workspace_id===props.selected && w.status==='active')
-    const page = await unifiedSearch(text,workspace?.workspace_id||'',append?nextPage.value:'')
-    if (version !== searchVersion) return
-    const hits = [...(append ? searchHits.value||[] : []), ...page.groups.flatMap(g=>g.hits)]
-    nextPage.value = page.cursor
-    const unavailable = page.groups.filter(g=>g.error).map(g=>g.label)
-    if (!append) searchStatus.value = 'Wiki 和项目仅展示最相关的结果。'
-    if (unavailable.length) searchStatus.value += unavailable.join('、')+'暂时无法查询。'
-    searchHits.value = hits
-    const wsHit = hits.find(h => h.workspaceId)
-    if (wsHit?.workspaceId) {
-      highlightedIslandId.value = projectIslandId(wsHit.workspaceId)
-      if (!activeIsland.value) syncScene(true)
-    } else if (hits.some(h => h.source === 'wiki')) {
-      highlightedIslandId.value = 'wiki'
-      if (!activeIsland.value) syncScene(true)
+  } else if (info.source === 'wiki') {
+    highlightedIslandId.value = 'wiki'
+    if (!activeIsland.value) {
+      syncScene(true)
+      engine?.focusNode('wiki', 1.15)
     }
-  } catch(error) {
-    if (version === searchVersion) {
-      searchStatus.value = error instanceof Error ? error.message : '查询失败，请重试'
-      searchHits.value ||= []
-    }
-  } finally {
-    omniBusy.value = false
+  } else {
+    highlightedIslandId.value = ''
+    if (!activeIsland.value) syncScene(true)
   }
 }
 
 function openSearchHit(hit: SearchHit) {
-  searchVersion++
-  searchHits.value = null
-  if (hit.source==='project' && hit.workspaceId) {
-    const targetId = projectIslandId(hit.workspaceId)
-    enterIsland(targetId)
-    drawerTarget.value = {
-      section: 'document',
-      title: hit.title,
-      subtitle: hit.location,
-      workspace: hit.workspaceId,
-    }
-    return
-  }
-  if (hit.source === 'wiki') {
-    enterIsland('wiki')
-    drawerTarget.value = { section: 'wiki', title: 'Wiki 知识库', subtitle: hit.location, workspace: props.selected }
-    return
-  }
-  enterIsland('personal')
-  drawerTarget.value = { section: 'personal', personalView: hit.source==='review'?'reviews':hit.source==='todo'?'today':hit.source==='personal_knowledge'?'candidates':'records', title: hit.group, workspace: props.selected }
+  const target = searchDestination(hit, props.selected)
+  enterIsland(target.section === 'document' ? projectIslandId(target.workspace) : target.section)
+  drawerTarget.value = target
 }
 
 function handleKeydown(e: KeyboardEvent) {
@@ -226,8 +192,7 @@ function handleKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     if (drawerTarget.value) return
     e.preventDefault()
-    omniMode.value = 'search'
-    void nextTick(() => omniInput.value?.focus())
+    omniRef.value?.focus()
     return
   }
   if (
@@ -235,19 +200,15 @@ function handleKeydown(e: KeyboardEvent) {
     e.target instanceof HTMLTextAreaElement ||
     e.target instanceof HTMLSelectElement
   ) {
-    if (e.key === 'Escape') {
-      searchVersion++
-      ;(e.target as HTMLElement).blur()
-      searchHits.value = null
-    }
     return
   }
   if (e.code === 'Space' && !(e.target instanceof HTMLButtonElement)) {
     e.preventDefault()
     toggleAstralMode()
   } else if (e.key === 'Escape') {
-    if (searchHits.value) { searchVersion++; searchHits.value = null }
-    else if (inboxOpen.value) inboxOpen.value = false
+    if (inboxOpen.value) inboxOpen.value = false
+    else if (sceneVisitsOpen.value) sceneVisitsOpen.value = false
+    else if (directoryOpen.value) directoryOpen.value = false
     else if (drawerTarget.value) drawerTarget.value = null
     else if (activeIsland.value) returnToOverworld()
   } else if (e.key === 'r' || e.key === 'R') {
@@ -259,7 +220,7 @@ function syncRouteFromHash() {
   const route = readRoute()
   if (route.section !== 'world') return
   const target = route.params.get('island')
-  const islandParam = personalOnly.value && target==='skills' ? '' : target || ''
+  const islandParam = personalOnly.value && target === 'skills' ? '' : target || ''
   if (islandParam !== activeIslandId.value) {
     drawerTarget.value = null
     activeIslandId.value = islandParam
@@ -267,18 +228,15 @@ function syncRouteFromHash() {
 }
 
 onMounted(() => {
-  leaveGuards.add(canLeaveNote)
-  window.addEventListener('beforeunload',warnUnload)
   if (stageEl.value) {
     engine = new ScrollWorldEngine(stageEl.value, {
-      onLabels: next => {
-        labels.value = next
-      },
-      onHover: () => {},
+      onLabels: next => { labels.value = next },
+      onHover: info => { hoverInfo.value = info },
       onBackgroundClick: () => {
         drawerTarget.value = null
         inboxOpen.value = false
-        searchHits.value = null
+        directoryOpen.value = false
+        sceneVisitsOpen.value = false
       },
     })
     syncScene()
@@ -292,9 +250,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  searchVersion++
-  leaveGuards.delete(canLeaveNote)
-  window.removeEventListener('beforeunload',warnUnload)
   clearInterval(pollTimer)
   resetWorldEcosystem()
   window.removeEventListener('keydown', handleKeydown)
@@ -304,21 +259,15 @@ onUnmounted(() => {
 })
 
 watch(activeIslandId, () => syncScene(false))
-watch(islands, () => syncScene(true))
-watch(
-  () => props.workspaces.length,
-  () => {
-    void refreshWorldEcosystem(props.workspaces)
-  }
-)
+watch([islands, traceCounts], () => syncScene(true))
+watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.workspaces) })
 </script>
 
 <template>
   <div class="world-shell" :class="{ astral: astralMode }">
-    <!-- 3D Stage -->
     <div ref="stageEl" class="world-stage" />
 
-    <!-- Projected Labels -->
+    <!-- Projected Island / Building Labels -->
     <div class="world-labels" role="region" aria-label="洲岛与建筑导览">
       <button
         v-for="lbl in labels"
@@ -336,22 +285,93 @@ watch(
       </button>
     </div>
 
-    <!-- Top Minimal Song-Celadon HUD -->
+    <!-- Floating Hover Micro-Card -->
+    <div
+      v-if="hoverInfo && !drawerTarget && !inboxOpen"
+      class="hover-card"
+      :style="{ left: `${hoverInfo.x}px`, top: `${hoverInfo.y}px` }"
+      aria-hidden="true"
+    >
+      <div class="hover-card-title">
+        <span v-if="hoverInfo.realmTag" class="realm-seal">{{ hoverInfo.realmTag }}</span>
+        <span v-else class="hover-dot" :style="{ background: hoverInfo.accent }" />
+        <strong>{{ hoverInfo.name }}</strong>
+        <span v-if="hoverInfo.status === 'running'" class="hover-running">同步中</span>
+      </div>
+      <p>{{ hoverInfo.subtitle }}</p>
+      <div v-if="hoverInfo.badgeCount || hoverInfo.traceCount" class="hover-meta">
+        <small v-if="hoverInfo.badgeCount">{{ hoverInfo.badgeCount }} 项待你确认</small>
+        <small v-if="hoverInfo.traceCount" class="trace-meta">近期调用 {{ hoverInfo.traceCount }} 次</small>
+      </div>
+    </div>
+
+    <!-- Top Minimal HUD -->
     <header class="world-hud">
       <div class="world-hud-left">
         <button type="button" class="world-crumb" :class="{ active: !activeIsland }" @click="returnToOverworld">
-          山水云海
+          {{ realmScroll === 'honghuang' ? '洪荒三仙岛' : '青绿云海' }}
         </button>
         <template v-if="activeIsland">
           <span class="world-sep">/</span>
+          <span class="world-crumb realm-tag">{{ REALM_NAMES[activeIsland.kind] }}</span>
+          <span class="world-sep">·</span>
           <span class="world-crumb active">{{ activeIsland.name }}</span>
         </template>
       </div>
 
       <div class="world-hud-right">
+        <div v-if="activeIsland" class="dir-wrap">
+          <button
+            type="button"
+            class="world-hud-btn"
+            :aria-expanded="sceneVisitsOpen"
+            title="查看最近访问过此场景的 Agent 与任务进度"
+            @click="sceneVisitsOpen = !sceneVisitsOpen; inboxOpen = false; directoryOpen = false"
+          >
+            来访与进度
+          </button>
+          <div v-if="sceneVisitsOpen" class="scene-popover-anchor">
+            <SceneVisits
+              :target="{ islandKind: activeIsland.kind, workspace: activeIsland.workspaceId || undefined }"
+              :label="activeIsland.name"
+              variant="popover"
+              show-jobs-tab
+              @open-traces="sceneVisitsOpen = false; drawerTarget = { section: 'traces', title: `${activeIsland.name} · 调用监控`, subtitle: 'MCP 实时调用链路', workspace: activeIsland.workspaceId || props.selected }"
+              @open-jobs="sceneVisitsOpen = false; drawerTarget = { section: 'jobs', title: '后台任务', subtitle: '索引与整理进度', workspace: activeIsland.workspaceId || props.selected }"
+            />
+          </div>
+        </div>
         <button v-if="activeIsland" type="button" class="world-hud-btn" title="返回云海 (Esc)" @click="returnToOverworld">
           返回云海
         </button>
+        <button
+          v-else
+          type="button"
+          class="world-hud-btn"
+          title="切换外景长卷：洪荒三仙岛 / 青绿云海"
+          @click="toggleRealmScroll"
+        >
+          {{ realmScroll === 'honghuang' ? '🌊 洪荒三仙岛' : '☁️ 青绿云海' }}
+        </button>
+
+        <div v-if="islands.length > 5" class="dir-wrap">
+          <button type="button" class="world-hud-btn" :aria-expanded="directoryOpen" @click="directoryOpen = !directoryOpen; inboxOpen = false">
+            洲岛名录
+          </button>
+          <div v-if="directoryOpen" class="dir-popover" role="menu">
+            <button
+              v-for="item in islands"
+              :key="item.id"
+              type="button"
+              role="menuitem"
+              class="dir-item"
+              @click="locateIsland(item.id)"
+            >
+              <span>{{ item.name }}</span>
+              <small>{{ item.badgeCount ? `${item.badgeCount} 待审` : item.status === 'running' ? '准备中' : '' }}</small>
+            </button>
+          </div>
+        </div>
 
         <button
           type="button"
@@ -364,108 +384,39 @@ watch(
           <kbd>空格</kbd>
         </button>
 
-        <div class="inbox-wrap">
-          <button
-            type="button"
-            class="world-hud-btn"
-            :class="{ 'has-letters': pendingLetters.length > 0, 'popover-open': inboxOpen }"
-            @click="inboxOpen = !inboxOpen; searchHits = null"
-          >
-            信笺匣
-            <span v-if="pendingLetters.length" class="cinnabar-badge">{{ pendingLetters.length }}</span>
-          </button>
-
-          <!-- Floating Rice-Paper Inbox Cards (待我拍板) -->
-          <div v-if="inboxOpen" class="inbox-popover">
-            <div class="inbox-head">
-              <strong>待我拍板</strong>
-              <small>{{ pendingLetters.length ? `${pendingLetters.length} 封新信笺` : '万事俱妥' }}</small>
-            </div>
-            <p v-if="!pendingLetters.length" class="inbox-empty">
-              暂无待确认的经验或记忆。Agent 在项目中沉淀的新发现会自动飞入此处。
-            </p>
-            <div v-else class="inbox-list">
-              <article v-for="letter in pendingLetters" :key="letter.id" class="letter-card">
-                <div class="letter-meta">{{ letter.workspaceName }}</div>
-                <p class="letter-body">{{ letter.content.slice(0, 160) }}</p>
-                <div class="letter-actions">
-                  <button type="button" class="btn-accept" @click="decideLetter(letter, 'confirmed', workspaces)">
-                    收入记忆
-                  </button>
-                  <button type="button" class="btn-dismiss" @click="decideLetter(letter, 'rejected', workspaces)">
-                    拂去
-                  </button>
-                </div>
-              </article>
-            </div>
-          </div>
-        </div>
+        <InboxPopover
+          v-model:open="inboxOpen"
+          :workspaces="workspaces"
+          variant="world"
+          @update:open="val => { if (val) directoryOpen = false }"
+        />
 
         <button type="button" class="world-hud-btn switch-2d" @click="emit('exit2d')">2D 视图</button>
       </div>
     </header>
 
-    <!-- Bottom-Center Unified Omnibar (寻脉搜索 / 随手记) -->
-    <div v-show="!drawerTarget" class="omnibar-zone">
-      <!-- Floating Search Results Scroll Card -->
-      <div v-if="searchHits" class="omni-results">
-        <div class="omni-results-head">
-          <span>寻脉结果 · {{ searchHits.length }} 条</span>
-          <button type="button" @click="searchVersion++; searchHits = null; highlightedIslandId = ''">收起</button>
-        </div>
-        <p role="status">{{searchStatus}}</p>
-        <button v-if="nextPage" :disabled="omniBusy" @click="submitOmnibar(true)">加载更多</button>
-        <p v-if="!searchHits.length" class="omni-empty">本次查询未返回结果。</p>
-        <div v-else class="omni-hit-list">
-          <button v-for="hit in searchHits" :key="hit.id" type="button" class="omni-hit" @click="openSearchHit(hit)">
-            <div class="omni-hit-top">
-              <span class="omni-hit-tag">{{ hit.group }}</span>
-              <span class="omni-hit-loc">{{ hit.location }}</span>
-            </div>
-            <strong>{{ hit.title }}</strong>
-            <p v-if="hit.excerpt">{{ hit.excerpt }}</p>
-          </button>
-        </div>
-      </div>
+    <!-- Bottom Shared Omnibar (hidden when right drawer is open) -->
+    <GlobalOmnibar
+      :open="!drawerTarget"
+      ref="omniRef"
+      :workspaces="workspaces"
+      :selected="selected"
+      :local-auth="localAuth"
+      mode="dock"
+      @select-hit="openSearchHit"
+      @highlight-target="handleHighlightTarget"
+    />
 
-      <p v-if="draftWarning" role="alert">浏览器无法暂存速记，请在离开前保存。</p>
-      <form class="omnibar" @submit.prevent="submitOmnibar()">
-        <div class="omni-modes" role="tablist">
-          <button
-            type="button"
-            :class="{ active: omniMode === 'search' }"
-            @click="omniMode = 'search'; omniInput?.focus()"
-          >
-            寻脉
-          </button>
-          <button
-            type="button"
-            :class="{ active: omniMode === 'note' }"
-            @click="omniMode = 'note'; searchHits = null; omniInput?.focus()"
-          >
-            随手记
-          </button>
-        </div>
-        <input
-          ref="omniInput"
-          v-model="omniText" :maxlength="omniMode==='search'?200:500"
-          :placeholder="omniMode === 'search' ? '搜问题、记忆或代码符号（⌘K）…' : '记下一个想法或发现，回车即存…'"
-          :disabled="omniBusy"
-        />
-        <button type="submit" class="omni-submit" :disabled="omniBusy || !omniText.trim()">
-          {{ omniBusy ? '…' : omniMode === 'search' ? '寻脉' : '记下' }}
-        </button>
-      </form>
-    </div>
-
-    <!-- Focused Scroll Drawer -->
+    <!-- Right-side Scroll Drawer -->
     <WorldDrawer
       :target="drawerTarget"
       :workspaces="workspaces"
       :selected-workspace="selected"
       :local-auth="localAuth"
+      :island-kind="activeIsland?.kind"
       @close="drawerTarget = null"
       @open2d="emit('exit2d', $event)"
+      @open-section="drawerTarget = $event"
       @select-workspace="emit('selectWorkspace', $event)"
       @refresh-workspaces="emit('refreshWorkspaces')"
     />
@@ -478,16 +429,9 @@ watch(
   inset: 0;
   overflow: hidden;
   user-select: none;
-  background: #dfd6c1;
-  color: #1f2d2a;
-  color-scheme: light;
+  background: var(--surface-alt);
+  color: var(--ink);
   transition: background 420ms ease, color 280ms ease;
-}
-
-.world-shell.astral {
-  background: #060b14;
-  color: #f1f5f9;
-  color-scheme: dark;
 }
 
 .world-stage {
@@ -522,13 +466,13 @@ watch(
 }
 
 .world-label.light {
-  background: rgba(251, 246, 234, 0.88);
+  background: rgba(251, 246, 234, 0.9);
   color: #1f2d2a;
   box-shadow: 0 4px 14px rgba(42, 54, 48, 0.14);
 }
 
 .world-label.dark {
-  background: rgba(8, 17, 29, 0.82);
+  background: rgba(8, 17, 29, 0.84);
   color: #f1f5f9;
   border-color: var(--lbl-accent, #fbbf24);
   box-shadow: 0 0 16px rgba(251, 191, 36, 0.18);
@@ -551,8 +495,7 @@ watch(
   background: var(--lbl-accent, #2f6b58);
 }
 
-.world-label-badge,
-.cinnabar-badge {
+.world-label-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -560,10 +503,86 @@ watch(
   height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background: #b91c1c;
+  background: #9e2a25;
   color: #fff8f0;
   font-size: 11px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.hover-card {
+  position: absolute;
+  transform: translate(-50%, 6px);
+  pointer-events: none;
+  max-width: 240px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  border: 1px solid var(--line-accent);
+  color: var(--ink);
+  box-shadow: 0 10px 26px var(--overlay-shadow);
+  z-index: 18;
+}
+
+.hover-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.hover-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.hover-running {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--caution);
+  font-weight: 600;
+}
+
+.hover-card p {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.hover-card small {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--negative);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.hover-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.hover-card .trace-meta {
+  color: var(--accent);
+}
+
+.realm-seal {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #9e2a25;
+  color: #fff8f0;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: "Songti SC", "STSong", "Noto Serif SC", serif;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
 }
 
 .world-hud {
@@ -577,19 +596,12 @@ watch(
   gap: 10px;
   padding: 7px 12px;
   border-radius: 14px;
-  background: rgba(248, 242, 228, 0.78);
-  border: 1px solid rgba(92, 110, 98, 0.24);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  border: 1px solid var(--line-accent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  color: #1f2d2a;
+  color: var(--ink);
   z-index: 25;
-  transition: background 280ms ease, color 280ms ease, border-color 280ms ease;
-}
-
-.world-shell.astral .world-hud {
-  background: rgba(10, 18, 32, 0.78);
-  border-color: rgba(251, 191, 36, 0.25);
-  color: #f8fafc;
 }
 
 .world-hud-left,
@@ -602,7 +614,7 @@ watch(
 .world-crumb {
   border: none;
   background: transparent;
-  color: inherit;
+  color: var(--ink);
   opacity: 0.72;
   font-size: 13px;
   font-weight: 600;
@@ -611,25 +623,19 @@ watch(
   border-radius: 8px;
 }
 
-.world-crumb.active {
-  opacity: 1;
-}
-
-.world-crumb:hover {
-  background: rgba(128, 128, 128, 0.12);
-}
-
-.world-sep {
-  opacity: 0.35;
-}
+.world-crumb.active { opacity: 1; }
+.world-crumb.realm-tag { color: var(--accent); opacity: 0.92; cursor: default; font-family: "Songti SC", "STSong", "Noto Serif SC", serif; }
+.world-crumb.realm-tag:hover { background: transparent; }
+.world-crumb:hover { background: var(--surface-hover); }
+.world-sep { opacity: 0.35; }
 
 .world-hud-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  border: 1px solid rgba(82, 102, 92, 0.3);
-  background: rgba(255, 252, 244, 0.72);
-  color: #1f2d2a;
+  border: 1px solid var(--line-control);
+  background: var(--surface-raised);
+  color: var(--ink-secondary);
   border-radius: 999px;
   padding: 5px 12px;
   font-size: 12px;
@@ -638,379 +644,86 @@ watch(
   transition: all 160ms ease;
 }
 
-.world-hud-btn.popover-open {
-  background: #275950;
-  border-color: #275950;
-  color: #f8f5ec;
-}
-
-.world-shell.astral .world-hud-btn {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.2);
-  color: #f1f5f9;
-}
-
-.world-shell.astral .world-hud-btn.popover-open {
-  background: #d97706;
-  border-color: #d97706;
-  color: #0b1220;
-}
-
 .world-hud-btn:hover {
-  border-color: #2f6b58;
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .meridian-toggle.active {
-  background: rgba(251, 191, 36, 0.18);
-  border-color: #fbbf24;
-  color: #fde68a;
+  background: rgba(251, 191, 36, 0.16);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .meridian-toggle kbd {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: rgba(128, 128, 128, 0.18);
+  background: var(--surface-hover);
   font-family: inherit;
 }
 
 .switch-2d {
-  background: #275950;
-  border-color: #275950;
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
   color: #f8f5ec;
 }
 
-.world-shell.astral .switch-2d {
-  background: #0d9488;
-  border-color: #0d9488;
+.switch-2d:hover {
+  background: var(--accent-fill-hover);
+  color: #f8f5ec;
 }
 
-/* Inbox Popover */
-.inbox-wrap {
+.dir-wrap {
   position: relative;
 }
 
-.inbox-popover {
+.scene-popover-anchor {
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
-  width: min(360px, 88vw);
-  max-height: 68vh;
+  z-index: 42;
+}
+
+.dir-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  min-width: 220px;
+  max-height: 60vh;
   overflow-y: auto;
-  padding: 14px;
-  border-radius: 16px;
-  background: #fbf6eb;
-  border: 1px solid rgba(92, 110, 98, 0.34);
-  color: #1f2d2a;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.26);
-  z-index: 30;
-}
-
-.world-shell.astral .inbox-popover {
-  background: #0d1726;
-  border-color: rgba(251, 191, 36, 0.32);
-  color: #f1f5f9;
-}
-
-.inbox-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  padding-bottom: 10px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
-}
-
-.inbox-head small,
-.inbox-empty {
-  font-size: 12px;
-  opacity: 0.72;
-}
-
-.inbox-empty {
-  margin: 14px 0 4px;
-  line-height: 1.6;
-}
-
-.inbox-list {
+  padding: 8px;
   display: grid;
+  gap: 4px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line-accent);
+  box-shadow: 0 18px 44px var(--overlay-shadow);
+  z-index: 40;
+}
+
+.dir-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
-  margin-top: 10px;
-}
-
-.letter-card {
-  padding: 11px 12px;
-  border-radius: 12px;
-  background: rgba(128, 128, 128, 0.08);
-  border: 1px solid rgba(128, 128, 128, 0.16);
-}
-
-.letter-meta {
-  font-size: 11px;
-  font-weight: 600;
-  color: #0f766e;
-}
-
-.world-shell.astral .letter-meta {
-  color: #5eead4;
-}
-
-.letter-body {
-  margin: 6px 0 10px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
   font-size: 12.5px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-}
-
-.letter-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.btn-accept,
-.btn-dismiss {
-  padding: 4px 11px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
   cursor: pointer;
-  border: 1px solid transparent;
-}
-
-.btn-accept {
-  background: #275950;
-  color: #fff;
-}
-
-.btn-dismiss {
-  background: transparent;
-  border-color: rgba(128, 128, 128, 0.32);
-  color: inherit;
-}
-
-/* Bottom Omnibar */
-.omnibar-zone {
-  position: absolute;
-  left: 50%;
-  bottom: 20px;
-  transform: translateX(-50%);
-  width: min(560px, calc(100vw - 32px));
-  z-index: 16;
-}
-
-.omnibar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 999px;
-  background: rgba(251, 246, 235, 0.94);
-  border: 1px solid rgba(82, 102, 92, 0.34);
-  color: #1f2d2a;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  box-shadow: 0 12px 34px rgba(25, 38, 34, 0.18);
-}
-
-.world-shell.astral .omnibar {
-  background: rgba(10, 18, 32, 0.9);
-  border-color: rgba(251, 191, 36, 0.35);
-  color: #f1f5f9;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
-}
-
-.omni-modes {
-  display: inline-flex;
-  background: rgba(39, 89, 80, 0.1);
-  border-radius: 999px;
-  padding: 2px;
-  flex-shrink: 0;
-}
-
-.world-shell.astral .omni-modes {
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.omni-modes button {
-  border: none;
-  background: transparent;
-  color: #2c3e39;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 5px 10px;
-  border-radius: 999px;
-  cursor: pointer;
-}
-
-.world-shell.astral .omni-modes button {
-  color: #cbd5e1;
-}
-
-.omni-modes button.active {
-  background: #275950;
-  color: #ffffff;
-}
-
-.world-shell.astral .omni-modes button.active {
-  background: #d97706;
-  color: #0b1220;
-}
-
-.omnibar input {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: #1f2d2a;
-  font-size: 13px;
-  padding: 4px 6px;
-}
-
-.omnibar input::placeholder {
-  color: rgba(31, 45, 42, 0.58);
-}
-
-.world-shell.astral .omnibar input {
-  color: #f8fafc;
-}
-
-.world-shell.astral .omnibar input::placeholder {
-  color: rgba(226, 232, 240, 0.55);
-}
-
-.omni-submit {
-  border: none;
-  background: #275950;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 6px 14px;
-  border-radius: 999px;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.omni-submit:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.omni-results {
-  margin-bottom: 10px;
-  max-height: 44vh;
-  overflow-y: auto;
-  padding: 12px;
-  border-radius: 16px;
-  background: rgba(251, 246, 235, 0.96);
-  border: 1px solid rgba(92, 110, 98, 0.28);
-  color: #1f2d2a;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
-}
-
-.world-shell.astral .omni-results {
-  background: rgba(13, 23, 38, 0.95);
-  border-color: rgba(251, 191, 36, 0.28);
-  color: #f1f5f9;
-}
-
-.omni-results-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 12px;
-  font-weight: 600;
-  padding-bottom: 8px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
-}
-
-.omni-results-head button {
-  border: none;
-  background: transparent;
-  color: inherit;
-  opacity: 0.7;
-  cursor: pointer;
-  font-size: 12px;
-}
-
-.omni-empty {
-  font-size: 12px;
-  opacity: 0.75;
-  margin: 10px 0 4px;
-}
-
-.omni-hit-list {
-  display: grid;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.omni-hit {
   text-align: left;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid rgba(128, 128, 128, 0.16);
-  background: rgba(128, 128, 128, 0.06);
-  color: inherit;
-  cursor: pointer;
 }
 
-.omni-hit:hover {
-  border-color: #275950;
+.dir-item:hover {
+  background: var(--surface-hover);
 }
 
-.omni-hit-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.dir-item small {
+  color: var(--negative);
   font-size: 11px;
-  margin-bottom: 3px;
-}
-
-.omni-hit-tag {
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: rgba(39, 89, 80, 0.15);
-  color: #0f766e;
-  font-weight: 600;
-}
-
-.world-shell.astral .omni-hit-tag {
-  background: rgba(251, 191, 36, 0.18);
-  color: #fde68a;
-}
-
-.omni-hit-loc {
-  opacity: 0.65;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.omni-hit strong {
-  display: block;
-  font-size: 13px;
-}
-
-.omni-hit p {
-  margin: 3px 0 0;
-  font-size: 12px;
-  opacity: 0.78;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.world-fallback {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  background: rgba(15, 23, 42, 0.92);
-  color: #f8fafc;
-  z-index: 30;
+  font-variant-numeric: tabular-nums;
 }
 </style>

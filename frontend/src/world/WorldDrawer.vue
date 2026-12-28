@@ -11,17 +11,20 @@ import CallTraces from '../components/CallTraces.vue'
 import Knowledge from '../components/Knowledge.vue'
 import WikiSources from '../components/WikiSources.vue'
 import Settings from '../components/Settings.vue'
+import SceneVisits from '../components/SceneVisits.vue'
 
 const props = defineProps<{
   target: WorldDrawerTarget | null
   workspaces: Workspace[]
   selectedWorkspace: string
   localAuth: boolean
+  islandKind?: 'personal' | 'wiki' | 'project' | 'skills' | 'system'
 }>()
 
 const emit = defineEmits<{
   close: []
   open2d: [target: WorldDrawerTarget]
+  openSection: [target: WorldDrawerTarget]
   selectWorkspace: [id: string]
   refreshWorkspaces: []
 }>()
@@ -53,6 +56,13 @@ const activeWorkspace = computed(() => props.target?.workspace || props.selected
         </div>
       </header>
       <div class="world-drawer-body">
+        <SceneVisits
+          v-if="target.section !== 'traces'"
+          :target="{ section: target.section, personalView: target.personalView, workspace: activeWorkspace, islandKind: props.islandKind }"
+          :label="target.title"
+          variant="strip"
+          @open-traces="emit('openSection', { section: 'traces', title: '调用监控', subtitle: 'MCP 实时调用链路', workspace: activeWorkspace })"
+        />
         <Projects
           v-if="target.section === 'projects'"
           :workspaces="workspaces"

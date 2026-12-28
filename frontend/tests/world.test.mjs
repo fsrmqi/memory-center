@@ -15,6 +15,7 @@ async function loadTsModule(relPath) {
 const navigation = await loadTsModule('../src/navigation.ts')
 const registry = await loadTsModule('../src/world/biomes/registry.ts')
 const layout = await loadTsModule('../src/world/data/worldLayout.ts')
+const visits = await loadTsModule('../src/world/data/sceneVisits.ts')
 
 const store = new Map()
 globalThis.localStorage = {
@@ -112,4 +113,33 @@ test('子岛大陆生成器为各类浮岛生成对应的 2D 业务抽屉映射'
   const projBuildings = layout.buildContinentBuildings(islands.find(i => i.id === 'project:ws_order'), 'ws_order')
   assert.ok(projBuildings.some(b => b.drawer.section === 'projects'))
   assert.ok(projBuildings.some(b => b.name === 'order-api'))
+})
+
+test('场景来访 Agent 匹配与聚合准确区分项目、工具与状态', () => {
+  const traces = [
+    { id: 't1', tool: 'mc_lookup', client: 'Codex', actor: 'local', workspace_id: 'ws_order', status: 'succeeded', started_at: '2026-12-28T12:00:00Z', duration_ms: 42 },
+    { id: 't2', tool: 'mc_analyze', client: 'Codex', actor: 'local', workspace_id: 'ws_order', status: 'failed', started_at: '2026-12-28T12:02:00Z', duration_ms: 120 },
+    { id: 't3', tool: 'assistant_todo', client: 'Claude', actor: 'cred_1', status: 'succeeded', started_at: '2026-12-28T12:03:00Z', duration_ms: 18, caller: { identity_assurance: 'credential' } },
+    { id: 't4', tool: 'assistant_skill', client: 'Cursor', actor: 'local', status: 'succeeded', started_at: '2026-12-28T11:50:00Z', duration_ms: 12 },
+  ]
+
+  const orderHits = traces.filter(t => visits.matchTraceToScene(t, { islandKind: 'project', workspace: 'ws_order' }))
+  assert.deepEqual(orderHits.map(t => t.id), ['t1', 't2'])
+
+  const personalHits = traces.filter(t => visits.matchTraceToScene(t, { section: 'personal', personalView: 'today' }))
+  assert.deepEqual(personalHits.map(t => t.id), ['t3'])
+
+  const skillHits = traces.filter(t => visits.matchTraceToScene(t, { islandKind: 'skills' }))
+  assert.deepEqual(skillHits.map(t => t.id), ['t4'])
+
+  assert.equal(visits.friendlyToolName('mcp.transport'), 'MCP 连接握手 / 传输')
+
+  const summary = visits.summarizeAgentVisits(orderHits)
+  assert.equal(summary.length, 1)
+  assert.equal(summary[0].client, 'Codex')
+  assert.equal(summary[0].count, 2)
+  assert.equal(summary[0].failedCount, 1)
+  assert.equal(summary[0].lastStatus, 'failed')
+  assert.equal(visits.friendlyToolName('mc_lookup'), '查询代码与知识')
+  assert.equal(visits.formatRelativeTime('2026-12-28T12:00:00Z', Date.parse('2026-12-28T12:03:00Z')), '3 分钟前')
 })

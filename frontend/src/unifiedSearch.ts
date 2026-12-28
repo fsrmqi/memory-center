@@ -42,3 +42,25 @@ export async function unifiedSearch(query:string, workspace:string, cursor='', f
   })
   return {groups,cursor:result.next_cursor as string}
 }
+
+// Open the exact returned item first. Only Wiki search returns snippets even
+// with full_text enabled, so only that source needs a second request.
+export async function readSearchHit(hit: SearchHit): Promise<string> {
+  if (!hit.wikiPath) return hit.excerpt || hit.title
+  const page = await api('/governance/assistant_knowledge', 'POST', {
+    parameters: { action: 'read', path: hit.wikiPath },
+  })
+  return page.content || page.text || '此页面没有可显示的正文。'
+}
+
+export function searchDestination(hit: SearchHit, selected: string) {
+  if (hit.source === 'project') {
+    return { section: 'document', workspace: hit.workspaceId || selected, title: hit.title, subtitle: hit.location } as const
+  }
+  if (hit.source === 'wiki') {
+    return { section: 'wiki', workspace: selected, title: hit.title, subtitle: hit.location } as const
+  }
+  const views = { review: 'reviews', todo: 'today', personal_knowledge: 'candidates', record: 'records' } as const
+  return { section: 'personal', workspace: selected, title: hit.group,
+    personalView: views[hit.source as keyof typeof views] || 'records' } as const
+}

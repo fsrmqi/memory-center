@@ -48,7 +48,9 @@ export async function refreshWorldEcosystem(workspaces: Workspace[]) {
       for (const key of page.jobs) running.add(key)
       if (!start) for (const {workspace_id,tool} of page.traces) {
         targets.push(workspace_id ? 'project:'+workspace_id :
-          /knowledge|wiki/.test(tool) ? 'wiki' : tool.includes('skill') ? 'skills' : 'personal')
+          /knowledge|wiki/.test(tool) ? 'wiki' :
+          tool.includes('skill') ? 'skills' :
+          /transport|admin|service_status|job/.test(tool) ? 'system' : 'personal')
       }
       for (const {workspace_id:id,name} of batch) {
         const item = page.projects[id]

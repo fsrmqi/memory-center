@@ -1,20 +1,28 @@
 import type { ContinentBuildingSpec, IslandSpec, ProjectedLabel } from '../biomes/types'
 import { buildContinentBuildings } from '../data/worldLayout'
 
+export type SpriteKey =
+  | 'island-personal'
+  | 'island-wiki'
+  | 'island-project'
+  | 'island-skills'
+  | 'island-system'
+  | 'pavilion-tower'
+  | 'pavilion-hall'
+  | 'pavilion-observatory'
+  | 'pavilion-workshop'
+  | 'pavilion-stele'
+  | 'pavilion-study'
+
 export interface ScrollNode {
   id: string
   name: string
   subtitle: string
-  spriteKey:
-    | 'island-personal'
-    | 'island-wiki'
-    | 'island-project'
-    | 'island-skills'
-    | 'island-system'
-    | 'pavilion-tower'
-    | 'pavilion-hall'
+  spriteKey: SpriteKey
   wx: number
   wy: number
+  /** Normalized (0..1) anchor inside continent backdrop image so buildings stay pixel-locked on any viewport. */
+  uv?: [number, number]
   size: number
   depth: number
   accent: string
@@ -25,32 +33,82 @@ export interface ScrollNode {
   onSelect: () => void
 }
 
+export interface HoverCardInfo {
+  id: string
+  name: string
+  subtitle: string
+  realmTag?: string
+  x: number
+  y: number
+  accent: string
+  badgeCount?: number
+  traceCount?: number
+  status?: string
+}
+
 export interface ScrollLink {
   fromId: string
   toId: string
   color: string
   highlighted?: boolean
   astralOnly?: boolean
+  activity?: number
 }
 
 export interface ScrollEngineCallbacks {
   onLabels(labels: ProjectedLabel[]): void
-  onHover(id: string | null): void
+  onHover(info: HoverCardInfo | null): void
   onBackgroundClick(): void
 }
 
 const ART_BASE = '/admin/world-art/'
-const ASSET_KEYS = [
-  'backdrop-overworld',
-  'backdrop-continent',
+const ISLAND_KEYS: SpriteKey[] = [
   'island-personal',
   'island-wiki',
   'island-project',
   'island-skills',
   'island-system',
+]
+const PAVILION_KEYS: SpriteKey[] = [
   'pavilion-tower',
   'pavilion-hall',
+  'pavilion-observatory',
+  'pavilion-workshop',
+  'pavilion-stele',
+  'pavilion-study',
+]
+const CONTINENT_BACKDROPS = [
+  'backdrop-continent',
+  'backdrop-qianli',
+  'backdrop-taoyuan',
+  'backdrop-tiangong',
+  'backdrop-qintian',
 ] as const
+
+type BackdropKey = 'backdrop-honghuang' | 'backdrop-overworld' | typeof CONTINENT_BACKDROPS[number]
+
+const REALM_TAGS: Record<IslandSpec['kind'], string> = {
+  personal: '桃源书院',
+  wiki: '千里江山',
+  project: '清明上河',
+  skills: '天工开物',
+  system: '紫微钦天',
+}
+
+function continentBackdropFor(kind: IslandSpec['kind']): BackdropKey {
+  switch (kind) {
+    case 'wiki':
+      return 'backdrop-qianli'
+    case 'personal':
+      return 'backdrop-taoyuan'
+    case 'skills':
+      return 'backdrop-tiangong'
+    case 'system':
+      return 'backdrop-qintian'
+    default:
+      return 'backdrop-continent'
+  }
+}
 
 const MANSIONS_28 = [
   '角', '亢', '氐', '房', '心', '尾', '箕',
@@ -58,6 +116,38 @@ const MANSIONS_28 = [
   '奎', '娄', '胃', '昴', '毕', '觜', '参',
   '井', '鬼', '柳', '星', '张', '翼', '轸',
 ]
+
+function resolveBuildingSprite(b: ContinentBuildingSpec, idx: number): SpriteKey {
+  switch (b.id) {
+    case 'b-today':
+    case 'b-memory-terrace':
+      return 'pavilion-study'
+    case 'b-doc-search':
+    case 'b-governance':
+    case 'b-project-wiki':
+      return 'pavilion-stele'
+    case 'b-jobs':
+      return 'pavilion-workshop'
+    case 'b-project-traces':
+    case 'b-traces':
+      return 'pavilion-observatory'
+    case 'b-skills-published':
+    case 'b-candidates-forge':
+    case 'b-candidates':
+      return 'pavilion-workshop'
+    case 'b-wiki-library':
+    case 'b-models':
+    case 'b-project-hub':
+      return 'pavilion-tower'
+    case 'b-records':
+    case 'b-reviews':
+    case 'b-wiki-sources':
+    case 'b-credentials':
+      return 'pavilion-hall'
+    default:
+      return (['pavilion-hall', 'pavilion-workshop', 'pavilion-tower', 'pavilion-stele'] as SpriteKey[])[idx % 4]
+  }
+}
 
 export class ScrollWorldEngine {
   private container: HTMLElement
@@ -67,8 +157,14 @@ export class ScrollWorldEngine {
 
   private images = new Map<string, HTMLImageElement>()
   private mode: 'overworld' | 'continent' = 'overworld'
+  private overworldBackdrop: BackdropKey = 'backdrop-honghuang'
+  private prevBackdrop: BackdropKey | null = null
+  private backdropFade = 0
+  private continentBackdrop: BackdropKey = 'backdrop-continent'
   private nodes: ScrollNode[] = []
   private links: ScrollLink[] = []
+  private traceCounts: Record<string, number> = {}
+  private nodeRealmTags: Record<string, string> = {}
 
   private width = 1280
   private height = 760
@@ -103,6 +199,10 @@ export class ScrollWorldEngine {
   private elapsed = 0
   private paused = false
   private disposed = false
+  private needsRender = true
+  private reducedMotion = false
+  private motionMedia: MediaQueryList | null = null
+  private idleWarmupTimer: number | null = null
   private resizeObserver: ResizeObserver
 
   private stars = Array.from({ length: 150 }, (_, i) => ({
@@ -111,6 +211,12 @@ export class ScrollWorldEngine {
     r: 0.7 + (i % 4) * 0.45,
     phase: i * 0.73,
   }))
+
+  private cranes = [
+    { yFrac: 0.21, speed: 0.022, offset: 0.08, scale: 1.0, wingPhase: 0 },
+    { yFrac: 0.25, speed: 0.020, offset: 0.12, scale: 0.82, wingPhase: 1.3 },
+    { yFrac: 0.34, speed: 0.015, offset: 0.62, scale: 0.72, wingPhase: 2.6 },
+  ]
 
   constructor(container: HTMLElement, callbacks: ScrollEngineCallbacks) {
     this.container = container
@@ -124,7 +230,11 @@ export class ScrollWorldEngine {
     container.appendChild(this.canvas)
     this.ctx = this.canvas.getContext('2d')!
 
-    this.preloadAssets()
+    this.motionMedia = window.matchMedia?.('(prefers-reduced-motion: reduce)') || null
+    this.reducedMotion = Boolean(this.motionMedia?.matches)
+    this.motionMedia?.addEventListener('change', this.onMotionChange)
+
+    this.preloadInitialAssets()
     this.resize()
 
     this.canvas.addEventListener('pointerdown', this.onPointerDown)
@@ -140,43 +250,103 @@ export class ScrollWorldEngine {
     this.loop(this.lastTs)
   }
 
-  private preloadAssets() {
-    for (const key of ASSET_KEYS) {
-      const img = new Image()
-      img.decoding = 'async'
-      img.src = `${ART_BASE}${key}.webp`
-      this.images.set(key, img)
+  private ensureImage(key: string): HTMLImageElement {
+    const existing = this.images.get(key)
+    if (existing) return existing
+    const img = new Image()
+    img.decoding = 'async'
+    img.onload = () => { this.needsRender = true }
+    img.src = `${ART_BASE}${key}.webp`
+    this.images.set(key, img)
+    return img
+  }
+
+  /** Tiered loading: immediately fetch only active overworld backdrop + 5 islands (~65% lighter first load). */
+  private preloadInitialAssets() {
+    this.ensureImage(this.overworldBackdrop)
+    for (const key of ISLAND_KEYS) this.ensureImage(key)
+    const warmRest = () => {
+      if (this.disposed) return
+      const alt = this.overworldBackdrop === 'backdrop-honghuang' ? 'backdrop-overworld' : 'backdrop-honghuang'
+      this.ensureImage(alt)
+      for (const k of CONTINENT_BACKDROPS) this.ensureImage(k)
+      for (const k of PAVILION_KEYS) this.ensureImage(k)
     }
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback
+    if (ric) ric(warmRest, { timeout: 2200 })
+    else this.idleWarmupTimer = window.setTimeout(warmRest, 1200)
+  }
+
+  private onMotionChange = (e: MediaQueryListEvent) => {
+    this.reducedMotion = e.matches
+    this.needsRender = true
   }
 
   setAstralMode(astral: boolean) {
     this.astralTarget = astral ? 1 : 0
+    if (this.reducedMotion) this.astralMix = this.astralTarget
+    this.needsRender = true
+  }
+
+  setRealmScroll(realm: 'honghuang' | 'celadon') {
+    const next: BackdropKey = realm === 'celadon' ? 'backdrop-overworld' : 'backdrop-honghuang'
+    if (next === this.overworldBackdrop) return
+    this.prevBackdrop = this.overworldBackdrop
+    this.overworldBackdrop = next
+    this.ensureImage(next)
+    this.backdropFade = this.reducedMotion ? 0 : 1
+    this.needsRender = true
   }
 
   resetCamera() {
     this.targetCamX = 0
     this.targetCamY = 0
     this.targetZoom = 1
+    this.needsRender = true
+  }
+
+  focusNode(nodeId: string, zoomLevel = 1.18) {
+    const target = this.nodes.find(n => n.id === nodeId)
+    if (!target) return
+    this.targetCamX = Math.max(-420, Math.min(420, target.wx * 0.72))
+    this.targetCamY = Math.max(-260, Math.min(260, target.wy * 0.72))
+    this.targetZoom = Math.max(0.85, Math.min(1.5, zoomLevel))
+    this.needsRender = true
   }
 
   mountOverworld(opts: {
     islands: IslandSpec[]
     astralMode: boolean
+    realm?: 'honghuang' | 'celadon'
     highlightedIslandId?: string
+    traceCounts?: Record<string, number>
     onEnterIsland: (island: IslandSpec) => void
   }, keepCamera = false) {
     const switchingMode = this.mode !== 'overworld'
     this.mode = 'overworld'
+    if (opts.realm) {
+      const next: BackdropKey = opts.realm === 'celadon' ? 'backdrop-overworld' : 'backdrop-honghuang'
+      if (next !== this.overworldBackdrop) {
+        this.prevBackdrop = switchingMode ? null : this.overworldBackdrop
+        this.overworldBackdrop = next
+        this.backdropFade = this.reducedMotion || switchingMode ? 0 : 1
+      }
+    }
+    this.ensureImage(this.overworldBackdrop)
+    this.traceCounts = opts.traceCounts || {}
+    this.nodeRealmTags = {}
     this.astralTarget = opts.astralMode ? 1 : 0
+    if (this.reducedMotion) this.astralMix = this.astralTarget
     if (!keepCamera) {
       this.targetCamX = 0
       this.targetCamY = 0
       this.targetZoom = 1
-      if (switchingMode) {
+      if (switchingMode && !this.reducedMotion) {
         this.zoom = 0.86
         this.sceneFade = 1
       }
     }
+    this.needsRender = true
 
     const nodes: ScrollNode[] = []
     const links: ScrollLink[] = []
@@ -189,51 +359,65 @@ export class ScrollWorldEngine {
       let wy = 0
       let size = 210
       let depth = 1.0
-      let spriteKey: ScrollNode['spriteKey'] = 'island-project'
+      let spriteKey: SpriteKey = 'island-project'
       let accent = '#1e6b5c'
 
       if (spec.kind === 'personal') {
-        wx = -25
-        wy = 12
-        size = 252
+        wx = -18
+        wy = pCount > 4 ? -12 : 12
+        size = 248
         depth = 1.12
         spriteKey = 'island-personal'
         accent = '#15803d'
       } else if (spec.kind === 'wiki') {
-        wx = -370
-        wy = -55
-        size = 232
+        wx = -375
+        wy = -60
+        size = 228
         depth = 0.96
         spriteKey = 'island-wiki'
         accent = '#b45309'
       } else if (spec.kind === 'skills') {
-        wx = 375
-        wy = 22
-        size = 220
+        wx = 380
+        wy = 12
+        size = 218
         depth = 0.98
         spriteKey = 'island-skills'
         accent = '#be123c'
       } else if (spec.kind === 'system') {
         wx = 205
         wy = -132
-        size = 198
+        size = 196
         depth = 0.88
         spriteKey = 'island-system'
         accent = '#0f766e'
       } else {
         const idx = projects.indexOf(spec)
-        const spread = Math.min(680, Math.max(280, (pCount - 1) * 250))
-        wx = pCount === 1 ? -230 : -spread / 2 + (idx / (pCount - 1)) * spread
-        const arcOffset = pCount === 1 ? 0 : (idx % 2 === 0 ? -12 : 18)
-        wy = 186 + arcOffset
-        const prospBoost = (spec.prosperity ?? 1) * 12
-        size = 182 + prospBoost
-        depth = 1.05 + (idx % 2) * 0.08
+        if (pCount === 1) {
+          wx = -230
+          wy = 186
+        } else if (pCount <= 4) {
+          const spread = Math.min(720, (pCount - 1) * 235)
+          wx = -spread / 2 + (idx / (pCount - 1)) * spread
+          wy = 182 + (idx % 2 === 0 ? -12 : 16)
+        } else {
+          // Two balanced arched rows when there are 5+ projects so nothing overflows the Omnibar
+          const firstRow = Math.ceil(pCount / 2)
+          const row = idx < firstRow ? 0 : 1
+          const rowCount = row === 0 ? firstRow : pCount - firstRow
+          const col = row === 0 ? idx : idx - firstRow
+          const spread = Math.min(820, Math.max(260, (rowCount - 1) * 205))
+          wx = rowCount === 1 ? 0 : -spread / 2 + (col / (rowCount - 1)) * spread
+          wy = row === 0 ? 148 + (col % 2 === 0 ? -10 : 10) : 258 + (col % 2 === 0 ? 8 : -8)
+        }
+        const prospBoost = (spec.prosperity ?? 1) * 10
+        size = (pCount > 4 ? 148 : 178) + prospBoost
+        depth = 1.04 + (idx % 2) * 0.08
         spriteKey = 'island-project'
         accent = '#0d9488'
       }
 
       const isHighlighted = opts.highlightedIslandId === spec.id
+      this.nodeRealmTags[spec.id] = REALM_TAGS[spec.kind]
       nodes.push({
         id: spec.id,
         name: spec.name,
@@ -252,11 +436,13 @@ export class ScrollWorldEngine {
       })
 
       if (spec.id !== 'personal') {
+        const activity = this.traceCounts[spec.id] || 0
         links.push({
           fromId: 'personal',
           toId: spec.id,
-          color: isHighlighted ? '#fde047' : spec.kind === 'project' ? '#2dd4bf' : '#fbbf24',
+          color: isHighlighted ? '#fde047' : activity > 0 ? '#f59e0b' : spec.kind === 'project' ? '#2dd4bf' : '#fbbf24',
           highlighted: isHighlighted,
+          activity,
         })
         if (spec.kind === 'project' && (spec.knowledgeCount || 0) > 0) {
           links.push({
@@ -281,48 +467,66 @@ export class ScrollWorldEngine {
   }, keepCamera = false) {
     const switchingMode = this.mode !== 'continent'
     this.mode = 'continent'
+    this.continentBackdrop = continentBackdropFor(opts.island.kind)
+    this.ensureImage(this.continentBackdrop)
+    for (const k of PAVILION_KEYS) this.ensureImage(k)
+    this.nodeRealmTags = {}
     this.astralTarget = opts.astralMode ? 1 : 0
+    if (this.reducedMotion) this.astralMix = this.astralTarget
     if (!keepCamera) {
       this.targetCamX = 0
       this.targetCamY = 0
       this.targetZoom = 1
-      if (switchingMode) {
+      if (switchingMode && !this.reducedMotion) {
         this.zoom = 1.16
         this.sceneFade = 1
       }
     }
+    this.needsRender = true
 
     const buildings = buildContinentBuildings(opts.island, opts.fallbackWorkspaceId)
-    // Natural stone courtyard terrace anchors aligned with `backdrop-continent.webp` (left & right banks of Rainbow Bridge)
-    const terraceSlots: [number, number][] = [
-      [-185, -88],  // Hub overlooking north-west stone terrace
-      [215, -75],   // North-east grand terrace
-      [-265, 58],   // West lower terrace
-      [245, 72],    // East lower terrace
-      [-115, 168],  // South-west riverbank
-      [135, 168],   // South-east riverbank
-      [-45, -185],  // Upper mountain courtyard
-      [85, -175],   // Upper east courtyard
-      [-355, -35],  // Outer west courtyard
-      [355, -15],   // Outer east courtyard
-      [0, 210],     // South pavilion
-    ]
+    const uvMap: Record<IslandSpec['kind'], [number, number][]> = {
+      wiki: [
+        [0.295, 0.34], [0.708, 0.34], [0.238, 0.725], [0.762, 0.725],
+        [0.39, 0.80], [0.61, 0.80], [0.46, 0.25], [0.56, 0.25],
+      ],
+      personal: [
+        [0.285, 0.36], [0.715, 0.36], [0.262, 0.73], [0.738, 0.73],
+        [0.40, 0.80], [0.60, 0.80], [0.46, 0.24], [0.55, 0.24],
+      ],
+      skills: [
+        [0.298, 0.36], [0.695, 0.36], [0.278, 0.705], [0.712, 0.705],
+        [0.40, 0.80], [0.60, 0.80], [0.46, 0.24], [0.55, 0.24],
+      ],
+      system: [
+        [0.252, 0.255], [0.748, 0.255], [0.212, 0.745], [0.788, 0.745],
+        [0.40, 0.80], [0.60, 0.80], [0.46, 0.22], [0.56, 0.22],
+      ],
+      project: [
+        [0.225, 0.42], [0.728, 0.345], [0.242, 0.66], [0.738, 0.645],
+        [0.38, 0.79], [0.62, 0.79], [0.46, 0.24], [0.56, 0.24],
+        [0.14, 0.48], [0.86, 0.48], [0.50, 0.82],
+      ],
+    }
+    const uvSlots = uvMap[opts.island.kind] || uvMap.project
 
     const nodes: ScrollNode[] = []
     const links: ScrollLink[] = []
 
     buildings.forEach((b, idx) => {
-      const slot = terraceSlots[idx % terraceSlots.length]
-      const isTower = b.role === 'hub' || b.role === 'library' || b.role === 'tower' || b.role === 'beacon'
+      const uv = uvSlots[idx % uvSlots.length]
+      const spriteKey = resolveBuildingSprite(b, idx)
+      const isLandmark = spriteKey === 'pavilion-tower' || spriteKey === 'pavilion-stele' || spriteKey === 'pavilion-observatory'
       nodes.push({
         id: b.id,
         name: b.name,
         subtitle: b.subtitle,
-        spriteKey: isTower ? 'pavilion-tower' : 'pavilion-hall',
-        wx: slot[0],
-        wy: slot[1],
-        size: (idx === 0 ? 186 : isTower ? 156 : 148) * (b.scale ? Math.min(1.12, Math.max(0.88, b.scale)) : 1),
-        depth: 1.0 + (slot[1] / 600) * 0.15,
+        spriteKey,
+        wx: (uv[0] - 0.5) * 1120,
+        wy: (uv[1] - 0.5) * 700,
+        uv,
+        size: (idx === 0 ? 188 : isLandmark ? 162 : 154) * (b.scale ? Math.min(1.12, Math.max(0.9, b.scale)) : 1),
+        depth: 0.72,
         accent: b.accent || '#b45309',
         onSelect: () => opts.onSelectBuilding(b),
       })
@@ -363,6 +567,34 @@ export class ScrollWorldEngine {
     if (!this.paused) this.lastTs = performance.now()
   }
 
+  private getBackdropRect(): { ox: number; oy: number; dw: number; dh: number } {
+    const bleed = 1.08 * (0.94 + this.zoom * 0.06)
+    const imgAspect = 16 / 9
+    const viewAspect = this.width / Math.max(1, this.height)
+    let dw = this.width * bleed
+    let dh = this.height * bleed
+    if (viewAspect > imgAspect) dh = dw / imgAspect
+    else dw = dh * imgAspect
+
+    const parallaxScale = this.mode === 'overworld' ? 0.22 : 0.72
+    const ox = (this.width - dw) * 0.5 - this.camX * parallaxScale + this.smoothMouseX * 10
+    const oy = (this.height - dh) * 0.5 - this.camY * parallaxScale + this.smoothMouseY * 7
+    return { ox, oy, dw, dh }
+  }
+
+  private nodeScreenPos(n: ScrollNode, bobY = 0): { x: number; y: number; scale: number } {
+    if (this.mode === 'continent' && n.uv) {
+      const rect = this.getBackdropRect()
+      const scale = Math.max(0.58, Math.min(1.42, rect.dw / 1380))
+      return {
+        x: rect.ox + n.uv[0] * rect.dw,
+        y: rect.oy + n.uv[1] * rect.dh,
+        scale,
+      }
+    }
+    return this.worldToScreen(n.wx, n.wy, n.depth, bobY)
+  }
+
   private worldToScreen(wx: number, wy: number, depth = 1, bobY = 0): { x: number; y: number; scale: number } {
     const baseScale = Math.min(this.width / 1120, this.height / 700)
     const s = Math.max(0.58, Math.min(1.38, baseScale)) * this.zoom
@@ -379,15 +611,35 @@ export class ScrollWorldEngine {
     const rect = this.canvas.getBoundingClientRect()
     const mx = clientX - rect.left
     const my = clientY - rect.top
-    // Sort front-to-back by screen Y
     const sorted = [...this.nodes].sort((a, b) => b.wy - a.wy)
     for (const n of sorted) {
       const bob = this.mode === 'overworld' ? Math.sin(this.elapsed * 1.15 + n.wx * 0.02) * 7 : 0
-      const p = this.worldToScreen(n.wx, n.wy, n.depth, bob)
-      const r = (n.size * p.scale) * 0.43
+      const p = this.nodeScreenPos(n, bob)
+      const r = n.size * p.scale * 0.43
       if (Math.hypot(mx - p.x, my - p.y) <= r) return n
     }
     return null
+  }
+
+  private emitHoverInfo(node: ScrollNode | null) {
+    if (!node) {
+      this.callbacks.onHover(null)
+      return
+    }
+    const bob = this.mode === 'overworld' ? Math.sin(this.elapsed * 1.15 + node.wx * 0.02) * 7 : 0
+    const p = this.nodeScreenPos(node, bob)
+    this.callbacks.onHover({
+      id: node.id,
+      name: node.name,
+      subtitle: node.subtitle,
+      realmTag: this.nodeRealmTags[node.id],
+      x: p.x,
+      y: p.y + node.size * p.scale * 0.42,
+      accent: node.accent,
+      badgeCount: node.badgeCount,
+      traceCount: this.traceCounts[node.id] || 0,
+      status: node.status,
+    })
   }
 
   private onPointerDown = (e: PointerEvent) => {
@@ -409,6 +661,10 @@ export class ScrollWorldEngine {
       const s = Math.max(0.6, Math.min(1.35, Math.min(this.width / 1120, this.height / 700))) * this.zoom
       this.targetCamX = Math.max(-420, Math.min(420, this.targetCamX - dx / s))
       this.targetCamY = Math.max(-260, Math.min(260, this.targetCamY - dy / s))
+      if (this.hoveredId) {
+        this.hoveredId = null
+        this.callbacks.onHover(null)
+      }
       return
     }
 
@@ -418,7 +674,7 @@ export class ScrollWorldEngine {
     if (nextId !== this.hoveredId) {
       this.hoveredId = nextId
       this.canvas.style.cursor = nextId ? 'pointer' : 'grab'
-      this.callbacks.onHover(nextId)
+      this.emitHoverInfo(hit)
     }
   }
 
@@ -442,33 +698,32 @@ export class ScrollWorldEngine {
 
   private drawBackdrop() {
     const ctx = this.ctx
-    const key = this.mode === 'overworld' ? 'backdrop-overworld' : 'backdrop-continent'
-    const img = this.images.get(key)
+    const key = this.mode === 'overworld' ? this.overworldBackdrop : this.continentBackdrop
+    const img = this.ensureImage(key)
+    const prevImg = this.mode === 'overworld' && this.prevBackdrop && this.backdropFade > 0.01
+      ? this.ensureImage(this.prevBackdrop)
+      : null
 
-    // Base silk or ink fill
     ctx.fillStyle = this.astralMix > 0.5 ? '#060c17' : '#e6dcc5'
     ctx.fillRect(0, 0, this.width, this.height)
 
-    if (img && img.complete && img.naturalWidth > 0) {
-      const bleed = 1.12 * (0.94 + this.zoom * 0.06)
-      const imgAspect = img.naturalWidth / img.naturalHeight
-      const viewAspect = this.width / this.height
-      let dw = this.width * bleed
-      let dh = this.height * bleed
-      if (viewAspect > imgAspect) dh = dw / imgAspect
-      else dw = dh * imgAspect
+    const { ox, oy, dw, dh } = this.getBackdropRect()
+    const baseAlpha = 1 - this.astralMix * 0.84
 
-      const parallaxScale = this.mode === 'overworld' ? 0.22 : 0.72
-      const ox = (this.width - dw) * 0.5 - this.camX * parallaxScale + this.smoothMouseX * 10
-      const oy = (this.height - dh) * 0.5 - this.camY * parallaxScale + this.smoothMouseY * 7
-
+    if (prevImg && prevImg.complete && prevImg.naturalWidth > 0) {
       ctx.save()
-      ctx.globalAlpha = 1 - this.astralMix * 0.84
+      ctx.globalAlpha = baseAlpha
+      ctx.drawImage(prevImg, ox, oy, dw, dh)
+      ctx.restore()
+    }
+
+    if (img && img.complete && img.naturalWidth > 0) {
+      ctx.save()
+      ctx.globalAlpha = baseAlpha * (prevImg ? 1 - this.backdropFade : 1)
       ctx.drawImage(img, ox, oy, dw, dh)
       ctx.restore()
     }
 
-    // Astral Night Sky + Twinkling Starfield + 28-Mansion Compass
     if (this.astralMix > 0.01) {
       ctx.save()
       const nightGrad = ctx.createRadialGradient(
@@ -480,7 +735,6 @@ export class ScrollWorldEngine {
       ctx.fillStyle = nightGrad
       ctx.fillRect(0, 0, this.width, this.height)
 
-      // Stars
       for (const st of this.stars) {
         const twinkle = 0.45 + 0.55 * Math.sin(this.elapsed * 2.1 + st.phase)
         ctx.fillStyle = `rgba(253, 230, 138, ${this.astralMix * twinkle * 0.85})`
@@ -489,7 +743,6 @@ export class ScrollWorldEngine {
         ctx.fill()
       }
 
-      // Rotating 28-Mansion Ancient Chinese Astral Compass (二十八宿罗经星盘)
       const center = this.worldToScreen(0, 10, 0.5)
       const R = Math.min(this.width, this.height) * 0.42 * Math.sqrt(this.zoom)
       ctx.translate(center.x, center.y)
@@ -531,7 +784,7 @@ export class ScrollWorldEngine {
   private drawDriftingMist() {
     if (this.astralMix > 0.85) return
     const ctx = this.ctx
-    const alpha = (1 - this.astralMix) * (this.mode === 'overworld' ? 0.24 : 0.14)
+    const alpha = (1 - this.astralMix) * (this.mode === 'overworld' ? 0.22 : 0.12)
     ctx.save()
     for (let i = 0; i < 5; i++) {
       const mx = ((i * 340 + this.elapsed * (11 + i * 3)) % (this.width + 520)) - 260
@@ -543,6 +796,34 @@ export class ScrollWorldEngine {
       ctx.beginPath()
       ctx.ellipse(mx, my, 210, 58, 0, 0, Math.PI * 2)
       ctx.fill()
+    }
+    // Delicate ink-outlined white cranes gliding through primordial clouds
+    if (this.mode === 'overworld') {
+      const craneAlpha = (1 - this.astralMix) * 0.72
+      for (const c of this.cranes) {
+        const u = (this.elapsed * c.speed + c.offset) % 1.24
+        const cx = -120 + u * (this.width + 200)
+        const cy = this.height * c.yFrac + Math.sin(this.elapsed * 1.2 + c.wingPhase) * 9 + this.smoothMouseY * 5
+        const flap = Math.sin(this.elapsed * 3.6 + c.wingPhase) * 5.5 * c.scale
+        const s = c.scale
+        ctx.save()
+        ctx.translate(cx, cy)
+        ctx.globalAlpha = craneAlpha
+        ctx.strokeStyle = '#334640'
+        ctx.lineWidth = 1.4 * s
+        ctx.lineCap = 'round'
+        ctx.beginPath()
+        ctx.moveTo(-12 * s, -flap)
+        ctx.quadraticCurveTo(-4 * s, -4 * s, 0, 0)
+        ctx.quadraticCurveTo(5 * s, -5 * s, 11 * s, -flap * 0.85)
+        ctx.stroke()
+        // Tiny warm crimson crown accent
+        ctx.fillStyle = '#9e2a25'
+        ctx.beginPath()
+        ctx.arc(2.5 * s, -0.5 * s, 1.1 * s, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+      }
     }
     ctx.restore()
   }
@@ -557,11 +838,12 @@ export class ScrollWorldEngine {
 
       const mx = (p1.x + p2.x) * 0.5
       const my = (p1.y + p2.y) * 0.5 - (36 + (idx % 3) * 14) * p1.scale
+      const activity = link.activity || 0
       const baseAlpha = link.astralOnly
         ? this.astralMix * 0.72
         : link.highlighted
           ? 0.92
-          : 0.26 + this.astralMix * 0.58
+          : Math.min(0.88, 0.26 + this.astralMix * 0.58 + (activity > 0 ? 0.22 : 0))
 
       ctx.save()
       ctx.beginPath()
@@ -569,34 +851,34 @@ export class ScrollWorldEngine {
       ctx.quadraticCurveTo(mx, my, p2.x, p2.y)
       ctx.strokeStyle = link.color
       ctx.globalAlpha = baseAlpha
-      ctx.lineWidth = link.highlighted ? 2.8 : 1.3 + this.astralMix * 1.1
-      if (!link.highlighted && this.astralMix < 0.3) {
-        ctx.setLineDash([5, 5])
-      }
+      ctx.lineWidth = link.highlighted ? 2.8 : 1.3 + this.astralMix * 1.1 + Math.min(1.4, activity * 0.3)
+      if (!link.highlighted && activity === 0 && this.astralMix < 0.3) ctx.setLineDash([5, 5])
       ctx.shadowColor = link.color
-      ctx.shadowBlur = this.astralMix * 14 + (link.highlighted ? 12 : 0)
+      ctx.shadowBlur = this.astralMix * 14 + (link.highlighted || activity > 0 ? 12 : 0)
       ctx.stroke()
       ctx.setLineDash([])
 
-      // Travelling spirit-firefly / astral comet messenger
-      const speed = link.highlighted ? 0.32 : 0.14 + (idx % 3) * 0.04
-      const u = (this.elapsed * speed + idx * 0.23) % 1
-      const iu = 1 - u
-      const px = iu * iu * p1.x + 2 * iu * u * mx + u * u * p2.x
-      const py = iu * iu * p1.y + 2 * iu * u * my + u * u * p2.y
+      const speed = link.highlighted ? 0.32 : activity > 0 ? Math.min(0.42, 0.2 + activity * 0.04) : 0.14 + (idx % 3) * 0.04
+      const orbCount = activity >= 3 ? 2 : 1
+      for (let o = 0; o < orbCount; o++) {
+        const u = (this.elapsed * speed + idx * 0.23 + o * 0.5) % 1
+        const iu = 1 - u
+        const px = iu * iu * p1.x + 2 * iu * u * mx + u * u * p2.x
+        const py = iu * iu * p1.y + 2 * iu * u * my + u * u * p2.y
 
-      ctx.globalAlpha = link.astralOnly ? this.astralMix : 0.85 + this.astralMix * 0.15
-      ctx.beginPath()
-      ctx.arc(px, py, link.highlighted ? 5 : 3.2 + this.astralMix * 1.2, 0, Math.PI * 2)
-      ctx.fillStyle = link.color
-      ctx.shadowColor = link.color
-      ctx.shadowBlur = 14
-      ctx.fill()
+        ctx.globalAlpha = link.astralOnly ? this.astralMix : 0.85 + this.astralMix * 0.15
+        ctx.beginPath()
+        ctx.arc(px, py, link.highlighted ? 5 : 3.2 + (activity > 0 ? 1 : 0) + this.astralMix * 1.2, 0, Math.PI * 2)
+        ctx.fillStyle = link.color
+        ctx.shadowColor = link.color
+        ctx.shadowBlur = 14
+        ctx.fill()
 
-      ctx.beginPath()
-      ctx.arc(px, py, 1.6, 0, Math.PI * 2)
-      ctx.fillStyle = '#fffbeb'
-      ctx.fill()
+        ctx.beginPath()
+        ctx.arc(px, py, 1.6, 0, Math.PI * 2)
+        ctx.fillStyle = '#fffbeb'
+        ctx.fill()
+      }
       ctx.restore()
     })
   }
@@ -615,7 +897,6 @@ export class ScrollWorldEngine {
 
       ctx.save()
 
-      // Soft warm shadow / jade aura beneath island or pavilion
       const auraRadius = drawSize * 0.46
       const aura = ctx.createRadialGradient(p.x, p.y + drawSize * 0.08, 4, p.x, p.y + drawSize * 0.08, auraRadius)
       if (this.astralMix > 0.35 || n.highlighted) {
@@ -630,7 +911,6 @@ export class ScrollWorldEngine {
       ctx.ellipse(p.x, p.y + drawSize * 0.1, auraRadius, auraRadius * 0.55, 0, 0, Math.PI * 2)
       ctx.fill()
 
-      // Running index job -> spinning golden astral ring
       if (n.status === 'running') {
         ctx.save()
         ctx.translate(p.x, p.y)
@@ -646,7 +926,6 @@ export class ScrollWorldEngine {
         ctx.restore()
       }
 
-      // Draw the fine-art cutout Song-dynasty gongbi sprite!
       if (img && img.complete && img.naturalWidth > 0) {
         const aspect = img.naturalWidth / img.naturalHeight
         const dw = aspect >= 1 ? drawSize : drawSize * aspect
@@ -659,7 +938,6 @@ export class ScrollWorldEngine {
         ctx.drawImage(img, p.x - dw * 0.5, p.y - dh * 0.5, dw, dh)
       }
 
-      // Astral Star-Mansion Core glowing inside the translucent pavilion/island in 星宿经脉 mode!
       if (this.astralMix > 0.04) {
         ctx.globalAlpha = this.astralMix
         const starR = (n.id === 'personal' ? 9 : 6.5) * p.scale
@@ -709,29 +987,39 @@ export class ScrollWorldEngine {
 
     const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastTs) / 1000))
     this.lastTs = ts
-    this.elapsed += dt
 
-    // Smooth springs
-    const k = Math.min(1, dt * 8.5)
+    const k = this.reducedMotion ? 1 : Math.min(1, dt * 8.5)
+    const camMoved =
+      Math.abs(this.targetCamX - this.camX) > 0.1 ||
+      Math.abs(this.targetCamY - this.camY) > 0.1 ||
+      Math.abs(this.targetZoom - this.zoom) > 0.001 ||
+      Math.abs(this.astralTarget - this.astralMix) > 0.005 ||
+      this.backdropFade > 0.01 ||
+      this.sceneFade > 0.01
+
+    if (this.reducedMotion && !this.needsRender && !camMoved) return
+    this.needsRender = false
+
+    if (!this.reducedMotion) this.elapsed += dt
     this.camX += (this.targetCamX - this.camX) * k
     this.camY += (this.targetCamY - this.camY) * k
     this.zoom += (this.targetZoom - this.zoom) * k
-    this.smoothMouseX += (this.mouseNX - this.smoothMouseX) * Math.min(1, dt * 5)
-    this.smoothMouseY += (this.mouseNY - this.smoothMouseY) * Math.min(1, dt * 5)
-    this.astralMix += (this.astralTarget - this.astralMix) * Math.min(1, dt * 6.5)
+    this.smoothMouseX += (this.mouseNX - this.smoothMouseX) * (this.reducedMotion ? 1 : Math.min(1, dt * 5))
+    this.smoothMouseY += (this.mouseNY - this.smoothMouseY) * (this.reducedMotion ? 1 : Math.min(1, dt * 5))
+    this.astralMix += (this.astralTarget - this.astralMix) * (this.reducedMotion ? 1 : Math.min(1, dt * 6.5))
+    if (this.backdropFade > 0.008) this.backdropFade = Math.max(0, this.backdropFade - dt * 2.1)
+    else { this.backdropFade = 0; this.prevBackdrop = null }
     if (this.sceneFade > 0.005) this.sceneFade *= Math.pow(0.04, dt)
     else this.sceneFade = 0
 
-    // Compute screen positions for all nodes
     const posMap = new Map<string, { x: number; y: number; scale: number }>()
     for (const n of this.nodes) {
-      const bob = this.mode === 'overworld' ? Math.sin(this.elapsed * 1.15 + n.wx * 0.02) * 7 : 0
-      posMap.set(n.id, this.worldToScreen(n.wx, n.wy, n.depth, bob))
+      const bob = this.mode === 'overworld' && !this.reducedMotion ? Math.sin(this.elapsed * 1.15 + n.wx * 0.02) * 7 : 0
+      posMap.set(n.id, this.nodeScreenPos(n, bob))
     }
 
     this.drawBackdrop()
     if (this.astralMix > 0.45) {
-      // In Astral mode, draw nodes first then bright meridian beams on top so X-Ray connections shine through!
       const labels = this.drawNodesAndCollectLabels(posMap)
       this.drawMeridianLinks(posMap)
       this.callbacks.onLabels(labels)
@@ -742,7 +1030,6 @@ export class ScrollWorldEngine {
       this.callbacks.onLabels(labels)
     }
 
-    // Gentle silk cloud veil fade during Overworld <-> Continent transitions
     if (this.sceneFade > 0.01) {
       this.ctx.fillStyle = this.astralMix > 0.5
         ? `rgba(6, 12, 23, ${this.sceneFade * 0.65})`
@@ -754,6 +1041,8 @@ export class ScrollWorldEngine {
   dispose() {
     this.disposed = true
     cancelAnimationFrame(this.rafId)
+    if (this.idleWarmupTimer !== null) clearTimeout(this.idleWarmupTimer)
+    this.motionMedia?.removeEventListener('change', this.onMotionChange)
     this.resizeObserver.disconnect()
     this.canvas.removeEventListener('pointerdown', this.onPointerDown)
     window.removeEventListener('pointermove', this.onPointerMove)

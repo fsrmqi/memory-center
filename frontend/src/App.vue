@@ -4,6 +4,10 @@ import {confirmAction} from './confirmation'
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WorldDrawerTarget } from './world/biomes/types'
 import { astralMode, toggleAstralTheme } from './world/themeMode'
+import GlobalOmnibar from './components/GlobalOmnibar.vue'
+import InboxPopover from './world/InboxPopover.vue'
+import { pendingLetters, refreshWorldEcosystem, resetWorldEcosystem } from './world/data/worldStore'
+import { searchDestination, type SearchHit } from './unifiedSearch'
 const WorldShell = defineAsyncComponent(() => import('./world/WorldShell.vue'))
 import Confirmation from './components/Confirmation.vue'
 import SubmittedTask from './components/SubmittedTask.vue'
@@ -51,6 +55,8 @@ const sectionLabel = computed(() => section.value === 'personal'
   ? personalMenu.find(item => item.id === personalView.value)?.label
   : navigation.find(item => item.id === section.value)?.label || '管理中心')
 const activityOpen=ref(false)
+const omniOpen=ref(false)
+const inboxOpen=ref(false)
 const connectionState=ref<'checking'|'ready'|'failed'>('checking')
 const knowledgeTabs = [
   { id: 'wiki', label: 'Wiki' },
@@ -72,10 +78,15 @@ function selectAdvanced(id: string) {
 }
 function handleGlobalShortcut(event: KeyboardEvent) {
   if (!authenticated.value || section.value === 'world') return
+  if (event.isComposing || event.defaultPrevented || document.querySelector('dialog[open]')) return
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
-    navigate('document')
+    inboxOpen.value = false
+    omniOpen.value = !omniOpen.value
   }
+}
+function openOmniHit(hit: SearchHit) {
+  exitWorld(searchDestination(hit, selected.value))
 }
 async function runUndo() {
   const current = undoAction.value
@@ -118,6 +129,9 @@ async function logout(){
   if(readDraft(key)&&!await confirmAction('退出后本次连接的速记草稿将被清除。','清除草稿并退出',{title:'还有未保存的速记',cancel:'保留草稿',destructive:true}))return
   removeDraft(key)
   noteSession.value=''
+  omniOpen.value=false
+  inboxOpen.value=false
+  resetWorldEcosystem()
   clearFeedback()
   activities.value=[]
   token.value=pending.value=''
@@ -134,6 +148,7 @@ async function connect() {
     if (status.value.auth_mode==='local') {
       await refresh()
       authenticated.value=true
+      if (section.value !== 'world') void refreshWorldEcosystem(workspaces.value)
     }
     connectionState.value='ready'
   } catch {
@@ -161,6 +176,7 @@ details.nav-group button { width: 100%; }
 .theme-pill { border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 600; border: 1px solid var(--line-control); background: var(--surface); color: var(--ink-secondary); }
 .theme-pill.world-jump { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
 .shortcut-hint { margin-left: auto; font-size: 11px; opacity: 0.65; font-family: ui-monospace, SFMono-Regular, monospace; }
+.nav-badge { margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: #9e2a25; color: #fff8f0; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; }
 .group-current > summary { color: var(--accent); }
 .recent-activities { position: relative; margin: 0; }
 .recent-activities > summary { cursor: pointer; }
@@ -191,7 +207,7 @@ details.nav-group button { width: 100%; }
 <div v-else class="shell"><aside><div class="brand"><span class="logo">M</span>Memory Center</div><nav aria-label="主导航">
   <div class="nav-group" role="group" aria-label="常用空间">
     <button :class="{current:section==='personal'}" :aria-current="section==='personal'?'page':undefined" :disabled="!authenticated" @click="navigatePersonal(personalView)">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 15l2 2 5-5"/></svg>今天
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v14H4z M8 3v6 M16 3v6 M4 10h16 M8 15l2 2 5-5"/></svg>今天<span v-if="pendingLetters.length" class="nav-badge" :title="`${pendingLetters.length} 条待确认`">{{pendingLetters.length}}</span>
     </button>
     <button :class="{current:section==='document'}" :aria-current="section==='document'?'page':undefined" :disabled="!authenticated" @click="navigate('document')">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="icons.document"/></svg>查知识<span class="shortcut-hint">⌘K</span>
@@ -224,14 +240,15 @@ details.nav-group button { width: 100%; }
   <div><h1>无法连接 Memory Center</h1><p>请检查服务是否已启动。</p></div>
   <button class="primary" @click="connect">重新连接</button>
 </section>
-<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">山水书院</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><div class="header-controls"><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':'全局管理'}}</span><button type="button" class="theme-pill" @click="toggleAstralTheme">{{astralMode?'✦ 星宿宣墨':'⛰ 青绿宣纸'}}</button><button type="button" class="theme-pill world-jump" @click="enterWorld">返回 3D 山水</button>
+<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">山水书院</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><div class="header-controls"><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':'全局管理'}}</span><InboxPopover v-model:open="inboxOpen" :workspaces="workspaces" variant="header"/><button type="button" class="theme-pill" @click="toggleAstralTheme">{{astralMode?'✦ 星宿宣墨':'⛰ 青绿宣纸'}}</button><button type="button" class="theme-pill world-jump" @click="enterWorld">返回 3D 山水</button>
   <details class="recent-activities" v-if="activities.length" @toggle="activityOpen=($event.target as HTMLDetailsElement).open">
     <summary>后台活动 · {{activities.length}}</summary>
     <div v-if="activityOpen" class="activity-panel">
       <SubmittedTask v-for="item in activities" :key="item.type+item.task.id" :task="item.task" :type="item.type"
         dismissible @dismiss="activities=activities.filter(entry=>entry!==item)"/>
     </div>
-  </details></div></div><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div v-if="section==='personal'" class="sub-strip" role="tablist" aria-label="个人空间视图">
+  </details></div></div>
+<GlobalOmnibar v-model:open="omniOpen" :workspaces="workspaces" :selected="selected" :local-auth="status?.auth_mode==='local'" mode="modal" @select-hit="openOmniHit"/><div v-if="projectScoped" class="workspace-bar"><label>当前项目<select :value="selected" @change="chooseProject(($event.target as HTMLSelectElement).value)"><option v-for="workspace in workspaces" :key="workspace.workspace_id" :value="workspace.workspace_id">{{workspace.name}}{{workspace.status==='paused'?'（已暂停）':''}}</option><option v-if="!workspaces.length" value="">尚无项目</option></select></label><span>MCP <code>/mcp</code></span></div><div v-if="section==='personal'" class="sub-strip" role="tablist" aria-label="个人空间视图">
   <button v-for="item in personalMenu" :key="item.id" role="tab" :aria-selected="personalView===item.id" :class="{current:personalView===item.id}" @click="navigatePersonal(item.id)">{{item.label}}</button>
 </div>
 <div v-else-if="isKnowledgeHub" class="sub-strip" role="tablist" aria-label="知识库视图">

@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
-import {api} from '../api'
 
-import {unifiedSearch,type SearchHit as Hit,type SearchGroup as Group} from '../unifiedSearch'
+import {readSearchHit,unifiedSearch,type SearchHit as Hit,type SearchGroup as Group} from '../unifiedSearch'
 const cursor=ref('')
 const props=defineProps<{workspace:string}>()
 const query=ref('')
@@ -13,7 +12,6 @@ const opened=ref<{key:string;text:string}>()
 let sequence=0
 let openSequence=0
 const allEmpty=computed(()=>groups.value.length>0&&groups.value.every(group=>!group.hits.length&&!group.error))
-const governance=(parameters:Record<string,unknown>)=>api('/governance/assistant_knowledge','POST',{parameters})
 
 async function search(append=false) {
   const text=append?queryUsed.value:query.value.trim()
@@ -49,8 +47,8 @@ async function open(hit:Hit) {
   const ticket=++openSequence
   opened.value={key:hit.key,text:'正在读取…'}
   try {
-    const result=await governance({action:'read',path:hit.wikiPath})
-    if(ticket===openSequence)opened.value={key:hit.key,text:result.content||result.text||'此页面没有可显示的正文。'}
+    const text=await readSearchHit(hit)
+    if(ticket===openSequence)opened.value={key:hit.key,text}
   }catch(error){
     if(ticket===openSequence)opened.value={key:hit.key,text:error instanceof Error?error.message:'暂时无法读取此页面。'}
   }
