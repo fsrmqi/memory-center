@@ -30,7 +30,7 @@ def resolver_rows(units, symbols, coverage):
                surface, zlib.compress(data, 1))
 
 
-def resolver_context(db, changed, digests, rows, decode):
+def resolver_context(db, changed, digests, rows, decode, edited):
     """Provide declarations and imports, never replay calls from unchanged files."""
     summary = json.loads(db.execute("SELECT value FROM cg_meta WHERE key='coverage_summary'").fetchone()[0])
     if len(rows) != len(changed):
@@ -42,8 +42,6 @@ def resolver_context(db, changed, digests, rows, decode):
         raise InvalidBaseline
     # SQLite merges duplicate declaration IDs. Re-resolve from source when
     # that would hide ambiguity or when the old file was not fully parsed.
-    if sum(old['declarations'] for old in state.values()) != summary['symbol_count']:
-        raise InvalidBaseline
     if any(state[path]['surface'] != surface or state[path]['status'] != status
            for path, _, _, status, _, surface, _ in rows):
         raise InvalidBaseline
@@ -56,12 +54,47 @@ def resolver_context(db, changed, digests, rows, decode):
     if languages & web:
         languages.update(web)
     marks = ','.join('?' for _ in languages)
+    # Resolve Java calls without loading every class when the edited classes
+    # have no bases. Only qualified calls can then leave the edited files.
+    # A name with a receiver is normalized by the same rules as the resolver.
+    if languages == {'java'} and not any(unit.raw.get('inheritance') for unit in edited.values()):
+        names = set()
+        for unit in edited.values():
+            for call in unit.calls:
+                text, receiver = call.callee_text, call.receiver_text
+                if receiver:
+                    names.add(text.removeprefix(receiver + '.'))
+                elif '.' in text:
+                    names.add(text.rsplit('.', 1)[-1])
+        if len(names) <= 500:
+            if sum(row['declarations'] for row in state.values()) != summary['symbol_count']:
+                # A duplicate in another language family cannot affect Java.
+                count = db.execute("SELECT count(*) FROM cg_symbols WHERE language='java'").fetchone()[0]
+                if count != sum(row['declarations'] for row in state.values() if row['language'] == 'java'):
+                    raise InvalidBaseline
+            placeholders = ','.join('?' for _ in names)
+            symbols = [decode(row) for row in db.execute(
+                f"SELECT * FROM cg_symbols WHERE language='java' AND type='Function' AND name IN ({placeholders})",
+                tuple(names)) if row['path'] not in changed] if names else []
+            return {}, symbols, {path for path, row in state.items() if row['status'] != 'parsed'}
     units = {}
     for path, payload in db.execute(f'SELECT path,payload FROM cg_units WHERE language IN ({marks})', tuple(languages)):
         if path not in changed:
             units[path] = SimpleNamespace(**json.loads(zlib.decompress(payload)))
     symbols = [decode(row) for row in db.execute(f'SELECT * FROM cg_symbols WHERE language IN ({marks})',
                                                  tuple(languages)) if row['path'] not in changed]
+    # Only this resolver's language family participates in binding. A duplicate
+    # in another family cannot affect this edit. Check each file separately so
+    # missing and excess declarations in different files never cancel out.
+    from collections import Counter
+    counts = Counter(symbol['path'] for symbol in symbols)
+    for path, row in state.items():
+        if row['language'] in languages and path not in changed and row['declarations'] != counts[path]:
+            raise InvalidBaseline
+    for path in changed:
+        if state[path]['declarations'] != db.execute(
+                'SELECT count(*) FROM cg_symbols WHERE path=?', (path,)).fetchone()[0]:
+            raise InvalidBaseline
     return units, symbols, {path for path in units if state[path]['status'] != 'parsed'}
 
 

@@ -1,5 +1,13 @@
 # Changelog / 更新日志
 
+## 6.0.0b34 — 单文件增量更新与双轮扫描加速 / Single-file delta updates and faster source scanning
+
+- **跨语言重复声明隔离与 Java 按需加载**（`platform/code_delta.py`、`platform/code_graph.py`）：将重复声明检查限定在当前解析语言族内（按文件逐个计数核对，防止跨语言重复与不同文件抵消），Java 文件无继承且限定调用 ≤ 500 个时仅加载被引用的 `Function` 符号，消除无关 JS 重复声明触发 23,510 文件全量重算。
+- **服务图元数据直更与验证凭据复用**（`platform/incremental_index.py`、`platform/jobs.py`）：Java 事实未变时仅刷新 `file-index.json` 与 `File` 节点元数据；`seed_facts()` 通过 `verified-graph.json`（匹配 `dev/ino/size/mtime_ns/ctime_ns` 且无待决 WAL）安全复用已校验 reflink 快照，避免每次重复全库 `PRAGMA quick_check`。
+- **SQLite 单文件分块增量发布**（`platform/store.py`、`platform/retrieval.py`、`platform/knowledge_tasks.py`）：新增 `publish_code_changes()`，在关闭向量化且知识/配置未变时仅替换改动文件的 `chunks` 与 `chunk_fts`（按 `rowid` 删除），保持未改分块与 `chunk_generation` 不变并在同一事务原子切换对外代际。
+- **双轮源码扫描加速**（`platform/jobs.py`）：新增 `source_files_with_stats()` / `scan_source_files_with_stats()` 改用 `os.scandir()`，并将 `stat_result` 透传给 `_digest_with_stat_cache(prefetched_stats=...)`，完整保留发布前二次复查、符号链接跳过与 racy 窗口检测（80,612 文件真实目录扫描+哈希实测 `2,008.6 ms → 1,037.5 ms`，**1.94×**）。
+- **测试**：新增 `tests/service/test_file_delta.py`（跨语言重复隔离、元数据直更、发布前并发改动中止、并发取消交错、符号链接与 racy 等长改写检测、验证凭据失效保护）。
+
 ## 6.0.0b33 — 文件级代码图更新与整数关系存储 / File deltas and integer graph endpoints
 
 - 方法体等局部修改且声明与跨文件解析条件未变化时，只解析修改文件并替换对应的通用代码图记录。基线不完整、声明变化或范围过大时自动全量重算。Java 解析产物在任务内复用。

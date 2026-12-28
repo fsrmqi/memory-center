@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.platform.embeddings import Embedder
+from memory_center.platform.project_embedding import effective_embedding_mode, embedding_settings
 from memory_center.platform.reranking import Reranker
-from memory_center.platform.project_embedding import embedding_settings, effective_embedding_mode
 
 
 def sqlite_vector_limit():
@@ -197,7 +197,7 @@ class Retrieval:
             return True
 
         keyword_rows, vector_rows = [], []
-        generation = index['generation']
+        generation = index.get('chunk_generation', index['generation'])
         with self.store.db.connection() as connection:
             if mode != 'vector':
                 terms = sorted(set(tokens(query)))[:40]
@@ -280,6 +280,10 @@ class Retrieval:
                                 yield sum(a * b for a, b in zip(vector, other, strict=False)) / denom, row
 
                     vector_rows = [r for _, r in heapq.nsmallest(100, scored_rows(), key=lambda value: (-value[0], value[1]['id']))]
+        # A file delta can retain the physical chunk partition. Never attach
+        # old generation labels to hits fetched after a concurrent publication.
+        if not self.store.db.url and self.store.get('index', workspace_id)['generation'] != index['generation']:
+            return {'state': 'STALE', 'items': [], 'negative_claim_allowed': False}
         if mode == 'vector' and not vector_enabled:
             if project_settings['mode'] == 'off':
                 raise CatalogError('VECTOR_DISABLED', '该项目已关闭向量，请使用关键词、符号或调用图查询')
@@ -294,9 +298,9 @@ class Retrieval:
             row = rows[chunk_id]
             items.append({'chunk_id': chunk_id, 'content': row['content'][:6000],
                           'source': json.loads(row['metadata']), 'score': round(fused[chunk_id], 6),
-                          'generation': generation, 'workspace_id': workspace_id})
+                          'generation': index['generation'], 'workspace_id': workspace_id})
         rerank_settings = self.store.list('rerank_model', limit=1)
         items, reranking = Reranker(rerank_settings[0] if rerank_settings else {}).rank(query, items)
         return {'state': 'FOUND' if items else 'NOT_FOUND', 'items': items[:limit], 'reranking': reranking,
                 'vector_enabled': vector_enabled and not profile_stale, 'vector_reindex_required': profile_stale,
-                'embedding_mode': embedding_mode, 'generation': generation, 'negative_claim_allowed': False}
+                'embedding_mode': embedding_mode, 'generation': index['generation'], 'negative_claim_allowed': False}

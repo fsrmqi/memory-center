@@ -125,6 +125,64 @@ class PlatformStore:
         directory.mkdir(parents=True, exist_ok=True)
         return FileLock(str(directory / 'generation.lock'), timeout=120)
 
+    def publish_code_changes(self, baseline, job_id, chunks, workspace_file, paths):
+        """Replace only edited sources. Expose the new generation in the same transaction."""
+        from memory_center.platform.project_embedding import embedding_settings
+        from memory_center.platform.retrieval import prepare_fts_rows
+
+        wid = baseline['workspace_id']
+        storage = baseline.get('chunk_generation', baseline['generation'])
+        sources = ['code:' + path for path in paths]
+        if self.db.url or not sources or len(sources) > 100 or any(
+                c['source_id'] not in sources or c['metadata']['kind'] != 'code' for c in chunks):
+            raise ValueError('invalid code delta')
+        prepared = prepare_fts_rows(wid, storage, chunks)
+        marks = ','.join('?' for _ in sources)
+        with self.generation_lock(wid), self.db.connection(True) as conn:
+            def snapshot(kind, key):
+                row = conn.execute('SELECT payload FROM records WHERE kind=? AND id=?', (kind, key)).fetchone()
+                return json.loads(row[0]) if row else {}
+
+            job = snapshot('job', job_id)
+            if job.get('status') != 'running' or job.get('workspace_id') != wid:
+                raise CatalogError('JOB_CANCELLED', '任务已取消，未发布索引')
+            if (snapshot('index', wid) != baseline or job.get('embedding_mode') != 'off'
+                    or baseline.get('embedding_mode') != 'off'
+                    or embedding_settings(self, wid)['revision'] != baseline['embedding_settings_revision']
+                    or any(job.get(k) != baseline.get(k) for k in
+                           ('embedding_settings_revision', 'wiki_signature', 'knowledge_signature', 'config_version'))):
+                raise CatalogError('REVISION_CONFLICT', '索引、知识或配置已变化，未发布分块')
+            old = dict(conn.execute(f"""SELECT id,json_extract(metadata,'$.length') FROM chunks
+                       WHERE workspace_id=? AND generation=? AND source_id IN ({marks})""",
+                       (wid, storage, *sources)))
+            # FTS5's chunk_id is unindexed. Scan once, then delete by rowid.
+            count = 0
+            obsolete = []
+            for rowid, key in conn.execute('SELECT rowid,chunk_id FROM chunk_fts WHERE workspace_id=?', (wid,)):
+                count += 1
+                if key in old:
+                    obsolete.append((rowid,))
+            expected = baseline['chunk_count']
+            if (count != expected or len(obsolete) != len(old) or
+                    conn.execute('SELECT count(*) FROM chunks WHERE workspace_id=? AND generation=?',
+                                 (wid, storage)).fetchone()[0] != expected):
+                raise CatalogError('REVISION_CONFLICT', '分块基线已变化，未发布索引')
+            conn.executemany('DELETE FROM chunk_fts WHERE rowid=?', obsolete)
+            conn.executemany('DELETE FROM chunks WHERE id=? AND workspace_id=?', ((key, wid) for key in old))
+            conn.executemany('INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)', (
+                (c['id'], wid, storage, c['source_id'], c['content'], json.dumps(c['metadata'], ensure_ascii=False),
+                 '', '[]') for c in chunks))
+            conn.executemany('INSERT INTO chunk_fts(chunk_id,workspace_id,generation,content) VALUES(?,?,?,?)', prepared)
+            total = round(baseline['avg_length'] * expected) - sum(old.values())
+            total += sum(c['metadata']['length'] for c in chunks)
+            count = expected - len(old) + len(chunks)
+            index = dict(baseline, generation=job_id, chunk_generation=storage, workspace_file=workspace_file,
+                         code_coverage=job['code_coverage'], chunk_count=count, avg_length=total / max(1, count),
+                         updated_at=now(), revision=baseline['revision'] + 1)
+            self._put(conn, 'index', index)
+            job.update(status='succeeded', progress=100, finished_at=now(), revision=job['revision'] + 1)
+            self._put(conn, 'job', job)
+
     def publish(self, workspace_id, job_id, chunks, workspace_file, config_version):
         # 在进入 SQLite 写事务前完成分词和 JSON 序列化，避免长持全局写锁阻塞其它操作。
         # SQLite 模式下按确定性 chunk_id 做增量同步（未变分块零分词、零 FTS5/chunks 重写）；

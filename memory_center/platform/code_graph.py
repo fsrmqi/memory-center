@@ -174,7 +174,7 @@ def build_code_graph(root, files, progress=None, pool=None, cache=None, digests=
         if not all(row['status'] == 'parsed' for row in coverage.values()):
             raise InvalidBaseline
         db, manifest = baseline
-        other_units, other_symbols, incomplete = resolver_context(db, coverage, manifest, context, _symbol_row_to_dict)
+        other_units, other_symbols, incomplete = resolver_context(db, coverage, manifest, context, _symbol_row_to_dict, units)
         units.update(other_units)
         symbols.extend(other_symbols)
 

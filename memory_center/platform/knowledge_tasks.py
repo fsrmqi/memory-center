@@ -49,26 +49,27 @@ def replace_knowledge_rows(store, connection, workspace_id, current, chunks, sig
     else:
         connection.execute(f"DELETE FROM chunk_terms WHERE chunk_id IN (SELECT id FROM chunks WHERE workspace_id=? AND {field}!='code')", (workspace_id,))
     connection.execute(f"DELETE FROM chunks WHERE workspace_id=? AND {field}!='code'", (workspace_id,))
+    storage = current.get('chunk_generation', current['generation'])
     for c in chunks:
         toks = tokens(c["content"])
         c["metadata"]["length"] = len(toks)
         connection.execute('INSERT INTO chunks(id,workspace_id,generation,source_id,content,metadata,profile,embedding) VALUES(?,?,?,?,?,?,?,?)',
-            (c['id'], workspace_id, current['generation'], c['source_id'], c['content'],
+            (c['id'], workspace_id, storage, c['source_id'], c['content'],
              json.dumps(c['metadata'], ensure_ascii=False), c['profile'], json.dumps(c['embedding'])))
         if store.db.url and c['embedding']:
             connection.execute('UPDATE chunks SET vector_value=?::vector WHERE id=?', (str(c['embedding']), c['id']))
         if use_fts5:
             connection.execute(
                 'INSERT INTO chunk_fts(chunk_id, workspace_id, generation, content) VALUES(?,?,?,?)',
-                (c['id'], workspace_id, current['generation'], ' '.join(toks)),
+                (c['id'], workspace_id, storage, ' '.join(toks)),
             )
         else:
             connection.executemany('INSERT INTO chunk_terms VALUES(?,?,?,?,?)',
-                [(c['id'], workspace_id, current['generation'], term, n) for term, n in Counter(toks).items()])
+                [(c['id'], workspace_id, storage, term, n) for term, n in Counter(toks).items()])
     length_expr = "(metadata::jsonb->>'length')::integer" if store.db.url else "json_extract(metadata,'$.length')"
     stats = connection.execute(
         f"SELECT count(*),coalesce(sum({length_expr}),0) FROM chunks WHERE workspace_id=? AND generation=?",
-        (workspace_id, current['generation']),
+        (workspace_id, storage),
     ).fetchone()
     current.update(wiki_signature=signature,
         knowledge_signature=knowledge_signature,

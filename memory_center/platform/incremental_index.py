@@ -252,6 +252,31 @@ def _clone_snapshot(source, target):
         return False
 
 
+def _graph_identity(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _verified_graph(directory, path):
+    receipt = directory / 'verified-graph.json'
+    try:
+        if not receipt.is_symlink() and receipt.is_file():
+            identity = _graph_identity(path)
+            if json.loads(receipt.read_text()) == identity:
+                return identity
+    except (ValueError, OSError):
+        pass
+    return None
+
+
+def record_verified_graph(directory):
+    """Only after a checked snapshot and a successful metadata-only transaction."""
+    path = directory / 'graph' / 'graph.db'
+    wal = path.with_name('graph.db-wal')
+    if not wal.exists() or not wal.stat().st_size:
+        (directory / 'verified-graph.json').write_text(json.dumps(_graph_identity(path)))
+
+
 def seed_facts(previous_dir, directory):
     """复制可变事实库；仅 immutable 分片使用硬链接，绝不硬链接可变 graph.db。"""
     source_db = previous_dir / 'graph' / 'graph.db'
@@ -269,19 +294,25 @@ def seed_facts(previous_dir, directory):
             if path.is_dir():
                 dest.mkdir(parents=True, exist_ok=True)
             elif path.is_file() and not (path.name.endswith(('.lock', '-wal', '-shm')) or relative == Path('graph/graph.db')):
-                if relative.parts[:2] == ('index', 'generations'):
+                if relative.parts[:2] == ('index', 'generations') and not (
+                        len(relative.parts) == 4 and path.name in {'contracts.json', 'manifest.json', 'topology.json'}):
                     # 统一图模式下不再复制内层分片代际，避免 6+ GiB 历史分片跨代际堆叠。
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, dest)
     target_db = directory / 'graph' / 'graph.db'
     target_db.parent.mkdir(parents=True, exist_ok=True)
+    verified = _verified_graph(previous_dir, source_db)
     cloned = _clone_snapshot(source_db, target_db)
     with closing(sqlite3.connect(target_db)) as target:
         if not cloned:
             with closing(sqlite3.connect(source_db.resolve().as_uri() + '?mode=ro', uri=True)) as source:
                 source.backup(target)
-        if target.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+        # FICLONE is atomic. Only carry validation forward for the exact
+        # same source inode, with no pending WAL and a complete target.
+        trusted = (cloned and verified and verified == _graph_identity(source_db)
+                   and target_db.stat().st_size == verified[2])
+        if not trusted and target.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
             raise ValueError('事实库基线校验失败')
     return 'reflink' if cloned else 'backup'
 
@@ -318,3 +349,54 @@ def load_baseline(store, workspace_id, directory, current, services):
                 if (directory / name).exists():
                     shutil.rmtree(directory / name)
             return plan_incremental(None, current, services), None
+
+
+def refresh_file_metadata(workspace_file, changes, manifest):
+    """Reuse a service graph only after position-inclusive Java facts matched.
+
+    The outer staging generation is private. Keep its existing service graph
+    version, including unchanged diagnostics and contracts. Refresh every owner
+    in the file mirror and preserve the File node's original primary owner.
+    """
+    from memory_center.core.contracting.static import diff_contract_snapshots
+    from memory_center.core.storage.graph import GraphNode, node_id
+    from memory_center.core.storage.workspace import WorkspaceStore
+
+    workspace = WorkspaceStore(workspace_file)
+    graph = workspace.memory_backend()
+    try:
+        files = workspace.read_json_prefer_backend('file-index.json', None)
+        if not isinstance(files, list) or not files:
+            return False
+        changed = {str(Path(manifest['root']) / rel): rel for rel in changes}
+        owners = {path: set() for path in changed}
+        updates = {}
+        for item in files:
+            path = item.get('abs_path')
+            if path not in changed:
+                continue
+            owners[path].add(item['project'])
+            stat = Path(path).stat()
+            item.update(source_size=stat.st_size, source_mtime_ns=stat.st_mtime_ns)
+            key = node_id('File', item['path'])
+            if key not in updates:
+                row = graph.connect().execute("SELECT project FROM nodes WHERE id=? AND type='File'", (key,)).fetchone()
+                if not row:
+                    return False
+                updates[key] = (row[0], None)
+            if updates[key][0] == item['project']:
+                updates[key] = (item['project'], GraphNode(key, 'File', Path(path).name, item['project'],
+                                                           item['path'], metadata=item))
+        if not updates or any(owners[p] != set(manifest['files'][rel]['services']) for p, rel in changed.items()):
+            return False
+        nodes = [node for _, node in updates.values()]
+        if not all(nodes):
+            return False
+        graph.bulk_write(nodes, ())
+        graph._upsert_search_rows(nodes)
+        workspace.write_json('file-index.json', files)
+        snapshot = workspace.read_json_prefer_backend('contract-snapshot.json', {})
+        workspace.write_json('contract-diff.json', diff_contract_snapshots(snapshot, snapshot))
+        return True
+    finally:
+        graph.close()

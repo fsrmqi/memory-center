@@ -96,18 +96,13 @@ class IndexLimits:
                 f'{self.max_total_bytes // (1024 ** 2)} MiB')
 
 
-def scan_source_files(root, limits: IndexLimits, progress=None, *, on_directory=None):
-    """扫描已登记源码范围，超过软上限且未显式批准时失败。
-
-    ``source_files`` 本身保持无限制，便于被其它调用方直接复用；预算只在此处施加。
-    """
-    files, total, oversized = [], 0, ''
-    for path in source_files(root, on_directory=on_directory):
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
+def scan_source_files_with_stats(root, limits: IndexLimits, progress=None, *, on_directory=None):
+    """扫描已登记源码范围并复用 ``os.scandir`` 获得的 stat 结果，避免后续哈希阶段重复 stat。"""
+    files, file_stats, total, oversized = [], {}, 0, ''
+    for path, st in source_files_with_stats(root, on_directory=on_directory):
+        size = st.st_size
         files.append(path)
+        file_stats[str(path)] = st
         total += size
         if progress:
             progress('scanning', len(files), None, 'files')
@@ -125,6 +120,15 @@ def scan_source_files(root, limits: IndexLimits, progress=None, *, on_directory=
                 f'源码规模超过索引软上限（{detail}）。确认机器资源充足后设置 '
                 'MEMORY_CENTER_ALLOW_LARGE_INDEX=1 重新索引；未发布任何索引，上一代索引仍可读取。',
             )
+    return files, file_stats
+
+
+def scan_source_files(root, limits: IndexLimits, progress=None, *, on_directory=None):
+    """扫描已登记源码范围，超过软上限且未显式批准时失败。
+
+    ``source_files`` 本身保持无限制，便于被其它调用方直接复用；预算只在此处施加。
+    """
+    files, _stats = scan_source_files_with_stats(root, limits, progress, on_directory=on_directory)
     return files
 
 
@@ -155,19 +159,55 @@ def is_generated_artifact_name(name: str) -> bool:
     return lower.endswith(_GENERATED_ARTIFACT_SUFFIXES)
 
 
-def source_files(root, *, on_directory=None):
-    for parent, dirs, files in os.walk(root, followlinks=False):
+def source_files_with_stats(root, *, on_directory=None):
+    """使用 ``os.scandir`` 迭代源码文件及其 ``stat_result``，跳过符号链接且避免逐目录重复 resolve。"""
+    root_path = Path(root)
+    stack = [str(root_path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
         if on_directory is not None:
-            on_directory(parent)
-        dirs[:] = sorted(d for d in dirs if not is_ignored_dir_name(d) and not (Path(parent) / d).is_symlink())
-        for name in sorted(files):
-            path = Path(parent) / name
-            if name.startswith('.') or is_generated_artifact_name(name) or path.suffix.lower() not in _EXTENSIONS or path.is_symlink():
+            on_directory(current)
+        subdirs = []
+        file_entries = []
+        for entry in entries:
+            name = entry.name
+            if name.startswith('.'):
                 continue
-            resolved = path.resolve()
-            if not resolved.is_relative_to(root):
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if not is_ignored_dir_name(name):
+                        subdirs.append((name, entry.path))
+                    continue
+            except OSError:
                 continue
-            yield path
+            if is_generated_artifact_name(name):
+                continue
+            dot = name.rfind('.')
+            if dot == -1 or name[dot:].lower() not in _EXTENSIONS:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            file_entries.append((name, Path(entry.path), st))
+        subdirs.sort(key=lambda item: item[0], reverse=True)
+        for _name, sub_path in subdirs:
+            stack.append(sub_path)
+        file_entries.sort(key=lambda item: item[0])
+        for _name, path, st in file_entries:
+            yield path, st
+
+
+def source_files(root, *, on_directory=None):
+    for path, _st in source_files_with_stats(root, on_directory=on_directory):
+        yield path
 
 
 def split_text(text, metadata, workspace_id=''):
@@ -374,10 +414,12 @@ def _digest_with_stat_cache(
     *,
     now_ns: int | None = None,
     force_content: bool = False,
+    prefetched_stats: dict[str, os.stat_result] | None = None,
 ) -> tuple[dict[str, str], dict[str, StatFingerprint]]:
     """按 (dev, ino, mtime_ns, ctime_ns, size) 复用内容哈希；命中且不在 racy 窗口内时零文件读取。
 
     - ``st_ctime_ns`` 由内核维护，无法被普通 ``os.utime``/保留时间戳拷贝绕过，防止等长改写漏检。
+    - ``prefetched_stats`` 直接复用 ``os.scandir`` 采集的 stat，消除重复 ``stat()`` 系统调用。
     - 读取前后双次 ``stat()`` 核对，避免把旧内容缓存到新元数据下。
     - ``force_content=True`` 或设置 ``MEMORY_CENTER_FORCE_CONTENT_HASH=1`` 时跳过缓存全量哈希。
     """
@@ -387,10 +429,12 @@ def _digest_with_stat_cache(
     updated: dict[str, StatFingerprint] = {}
     for path in files:
         key = str(path)
-        try:
-            st_before = path.stat()
-        except OSError:
-            continue
+        st_before = prefetched_stats.get(key) if prefetched_stats is not None else None
+        if st_before is None:
+            try:
+                st_before = path.stat()
+            except OSError:
+                continue
         fp_before = _stat_tuple(st_before)
         cached = None if bypass else stat_cache.get(key)
         is_racy = (
@@ -450,7 +494,7 @@ def _active_index_healthy(active_index, workspace_id, data_dir: Path, database_u
             expected = int(active_index['chunk_count'])
             actual = conn.execute(
                 'SELECT count(*) FROM chunks WHERE workspace_id=? AND generation=?',
-                (workspace_id, generation),
+                (workspace_id, active_index.get('chunk_generation', generation)),
             ).fetchone()[0]
             if actual != expected:
                 return False
@@ -581,7 +625,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         _apply_memory_limit(limits.memory_limit_bytes)
         # 默认完整扫描；仅当超过软上限且未显式批准时才拒绝，且不发布任何索引。
         report('scanning')
-        files = scan_source_files(root, limits, report)
+        files, file_stats = scan_source_files_with_stats(root, limits, report)
         import json
 
         phases.mark('scan')
@@ -604,7 +648,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             if prev_file.is_file() and not prev_file.is_symlink():
                 try:
                     previous = json.loads(prev_file.read_text(encoding='utf-8'))
-                    fast_digests, fast_stat = _digest_with_stat_cache(files, stat_cache)
+                    fast_digests, fast_stat = _digest_with_stat_cache(files, stat_cache, prefetched_stats=file_stats)
                     curr_manifest = source_manifest(root, workspace, fast_digests, owned_by_service)
                     planned = plan_incremental(previous, curr_manifest, [s.name for s in services])
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -664,19 +708,38 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             if get_language_spec_for_extension(path.suffix) is None:
                 continue
             try:
-                parseable_bytes += path.stat().st_size
+                fingerprint = fast_stat.get(str(path)) if planned else None
+                parseable_bytes += fingerprint[4] if fingerprint else path.stat().st_size
             except OSError:
                 continue
         cache_budget = configured_budget_bytes(source_bytes=parseable_bytes)
         structural_cache = ParseCache(cache_root, STRUCTURAL_NAMESPACE) if cache_budget else None
         java_cache = JavaFacts(ParseCache(cache_root, JAVA_NAMESPACE) if cache_budget else None)
-        report('chunking', 0, len(files))
-        for number, path in enumerate(files, 1):
+        # Keep unchanged code and knowledge rows in their SQLite snapshot.
+        # Only an identical, healthy baseline with embeddings off is eligible.
+        delta_paths = ()
+        if (not database_url and planned and planned['mode'] == 'incremental'
+                and not planned['added_files'] and not planned['deleted_files']
+                and 0 < len(planned['changed_paths']) <= 100
+                and previous.get('config') == curr_manifest.get('config')
+                and active_index.get('embedding_mode') == 'off'
+                and active_index.get('embedding_settings_revision') == embedding_settings(store, wid)['revision']
+                and active_index.get('knowledge_signature')
+                and active_index['knowledge_signature'] == knowledge.signature(wid)
+                and active_index.get('wiki_signature') == WikiSources(store).signature(wid)):
+            delta_paths = planned['changed_paths']
+            source_digests = fast_digests.copy()
+            new_stat_cache = fast_stat.copy()
+        chunk_files = [root / rel for rel in delta_paths] if delta_paths else files
+        report('chunking', 0, len(chunk_files))
+        for number, path in enumerate(chunk_files, 1):
             try:
                 st_before = path.stat()
                 text = path.read_text(encoding='utf-8', errors='replace')
                 st_after = path.stat()
             except OSError:
+                if delta_paths:
+                    raise CatalogError('SOURCE_CHANGED', '源码文件已变化，未发布索引') from None
                 continue
             relative = path.relative_to(root).as_posix()
             # 内容 sha256 在这里算一次就够：解析阶段（通用结构 + Java 专用）直接复用，
@@ -688,7 +751,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             chunks.extend(split_text(text, {'kind': 'code', 'source_id': 'code:' + relative,
                                            'path': relative, 'hash': digest},
                                      workspace_id=workspace['workspace_id']))
-            report('chunking', number, len(files))
+            report('chunking', number, len(chunk_files))
         directory = data_dir / 'workspaces' / workspace['workspace_id'] / 'generations' / job_id
         directory.mkdir(parents=True, exist_ok=True)
         import json
@@ -696,11 +759,14 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         from memory_center.platform.code_graph import publish_code_graph
         svc_by_name = {s.name: s for s in services}
         java_targets: dict[str, tuple[str, str]] = {}
+        pending_java = {str(path) for path in chunk_files} if delta_paths else None
         for svc_name, svc_paths in owned_by_service.items():
             svc_obj = svc_by_name.get(svc_name)
             if svc_obj is None:
                 continue
             for p_str in svc_paths:
+                if pending_java is not None and p_str not in pending_java:
+                    continue
                 if p_str not in java_targets and p_str.lower().endswith('.java'):
                     java_targets[p_str] = (svc_name, config.service_logical_file_path(svc_obj, Path(p_str)))
         phases.mark('chunks_and_owners')
@@ -725,7 +791,9 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             compute_narrow_graph_paths,
             java_facts_equal,
             load_baseline,
+            record_verified_graph,
             reference_seeds,
+            refresh_file_metadata,
         )
         manifest = source_manifest(root, workspace, source_digests, owned_by_service)
         incremental, previous_manifest = load_baseline(store, workspace['workspace_id'], directory, manifest,
@@ -761,9 +829,13 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             inc_summary['narrow_affected_files'] = len(narrow_rel_paths)
         else:
             inc_summary['graph_mode'] = 'unchanged' if incremental['mode'] == 'unchanged' else 'full'
+        metadata_only = stable_facts and refresh_file_metadata(workspace_file, changes, manifest)
+        if metadata_only:
+            record_verified_graph(directory)
+        inc_summary.update(metadata_only=metadata_only, chunk_files=len(chunk_files), chunk_delta=bool(delta_paths))
         store.update('job', job_id, {'incremental': inc_summary})
         report('services', 0, None, 'services', f'复用 {len(incremental["reused_services"])} 个服务，分析 {len(affected)} 个服务')
-        if incremental['mode'] != 'unchanged':
+        if incremental['mode'] != 'unchanged' and not metadata_only:
             if narrow_rel_paths is not None:
                 # 真增量：只重解析并局部重建变更文件 + 反向依赖调用方，同时保留所有重叠父子服务归属。
                 narrow_owners = set(affected_set)
@@ -831,7 +903,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         knowledge_signature = knowledge.signature(workspace['workspace_id'])
         store.update('job', job_id, {'wiki_signature': wiki_signature,
                                      'knowledge_signature': knowledge_signature})
-        chunks.extend(_knowledge_chunks(knowledge, workspace['workspace_id']))
+        if not delta_paths:
+            chunks.extend(_knowledge_chunks(knowledge, workspace['workspace_id']))
         settings = store.list('model', limit=1)
         embedder = Embedder(settings[0] if settings else {})
         project_settings = embedding_settings(store, workspace['workspace_id'])
@@ -872,8 +945,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             embedding_cache.flush()
         for chunk, vector in zip(selected, vectors, strict=True):
             chunk.update(profile=embedder.profile, embedding=vector)
-        fresh_files = scan_source_files(root, limits)
-        fresh_digests, fresh_stat = _digest_with_stat_cache(fresh_files, new_stat_cache)
+        fresh_files, fresh_file_stats = scan_source_files_with_stats(root, limits)
+        fresh_digests, fresh_stat = _digest_with_stat_cache(fresh_files, new_stat_cache, prefetched_stats=fresh_file_stats)
         if fresh_digests != source_digests:
             raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
         current = catalog.get(workspace['workspace_id'])
@@ -887,7 +960,10 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         report('publishing', 0, None, 'chunks')
         post_publish_ms = {}
         t_pub = time.monotonic()
-        store.publish(workspace['workspace_id'], job_id, chunks, str(workspace_file), workspace['config_version'])
+        if delta_paths:
+            store.publish_code_changes(active_index, job_id, chunks, str(workspace_file), delta_paths)
+        else:
+            store.publish(workspace['workspace_id'], job_id, chunks, str(workspace_file), workspace['config_version'])
         post_publish_ms['publish'] = round((time.monotonic() - t_pub) * 1000, 1)
         t_stat = time.monotonic()
         _save_stat_cache(stat_cache_file, fresh_stat)
