@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 6.0.0b36 — 索引发布复查与搜索直达 / Index validation and search details
+
+- 无变化和增量任务在最终枚举结束后独立复查文件状态。发现源码变化时保留当前索引。Both paths recheck file metadata after enumeration and keep the active index on a source change.
+- 在桌面与山水视图中按 ⌘K 或 Ctrl+K 搜索。上下键选择，回车查看命中正文与位置，Esc 返回。搜索时可继续输入。In both views, use Cmd/Ctrl+K, select with the arrow keys, press Enter for the matching text and location, and Esc to return. Typing remains available during requests.
+- 打开山水抽屉会隐藏搜索栏并保留草稿。Opening a drawer hides the search bar without losing drafts.
+
 ## 6.0.0b35 — 快照 WAL 安全校验与扫描边界修复 / Pending-WAL snapshot guard and scan edge fixes
 
 - **快照验证凭据 WAL 保护**（`platform/incremental_index.py`）：`seed_facts()` 在信任 `verified-graph.json` 或走 `FICLONE` 前核查 `graph.db-wal` 不存在或为空，避免未 checkpoint 的 WAL 写入导致静默丢数据并跳过 `PRAGMA quick_check`；`record_verified_graph()` 改用临时文件 + `replace()` 原子写入。
