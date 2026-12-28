@@ -109,7 +109,9 @@ test('寻脉在两种视图共用来源定位，保留同名项目结果的文�
   const { unifiedSearch, readSearchHit, searchDestination } = await server.ssrLoadModule('/src/unifiedSearch.ts')
   const content = 'a'.repeat(350) + ' end'
   const requests = []
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async (url, options) => {
     const body = JSON.parse(options.body)
     requests.push({url, body})
     if (url.endsWith('/assistant_knowledge')) return Response.json({content:'Wiki 正文'})
@@ -118,7 +120,7 @@ test('寻脉在两种视图共用来源定位，保留同名项目结果的文�
       {source_kind:'project',id:'chunk2',workspace_id:'ws_demo',title:'Demo.java',line:42,excerpt:content},
       {source_kind:'wiki',id:'guide.md',title:'指南',excerpt:'摘要'},
     ]})
-  })
+  }
   const {groups} = await unifiedSearch('demo','ws_demo','',true)
   const [,second] = groups[0].hits
   assert.equal(requests[0].body.full_text,true)

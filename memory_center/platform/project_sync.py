@@ -25,6 +25,7 @@ class ProjectSync:
         self.due = {}
         self.baseline_signatures = {}
         self.watchers = {}
+        self.burst_start = {}
 
     def settings(self, workspace_id):
         self.catalog.get(workspace_id)
@@ -44,6 +45,7 @@ class ProjectSync:
             result = (self.store.update('source_sync_settings', record_id, value, revision) if revision else
                       self.store.create('source_sync_settings', {'id': record_id, 'workspace_id': workspace_id, **value}))
             self.due.pop(workspace_id, None)
+            self.burst_start.pop(workspace_id, None)
             self._unwatch(workspace_id)
             self.store.audit('admin', 'source_sync.configure', workspace_id)
             return result
@@ -73,7 +75,7 @@ class ProjectSync:
             for start in range(0, len(jobs), 500):
                 batch = jobs[start:start + 500]
                 marks = ','.join('?' for _ in batch)
-                fields = ("payload::jsonb->>'status',payload::jsonb->>'finished_at'" if self.store.db.url
+                fields = ("payload::jsonb->>'status' AS status,payload::jsonb->>'finished_at' AS finished_at" if self.store.db.url
                           else "json_extract(payload,'$.status'),json_extract(payload,'$.finished_at')")
                 rows = db.execute(f"SELECT id,{fields} FROM records WHERE kind='job' AND id IN ({marks})",
                                   batch).fetchall()
@@ -231,8 +233,16 @@ class ProjectSync:
                 active.add(wid)
                 with self.lock:
                     watcher = self.watchers.get(wid)
-                    if stamp < self.due.get(wid, 0) and not (watcher and watcher.changed()):
-                        continue
+                    # Collapse editor save bursts before walking a large tree. Never
+                    # postpone a periodic check or starve continuous changes.
+                    due = self.due.get(wid, 0)
+                    if stamp < due:
+                        if watcher and watcher.changed():
+                            first = self.burst_start.setdefault(wid, stamp)
+                            self.due[wid] = min(due, first + min(2, settings['debounce_seconds']))
+                        if stamp < self.due[wid]:
+                            continue
+                    self.burst_start.pop(wid, None)
                     self._unwatch(wid)
                 try:
                     workspace = self.catalog.get(wid)
@@ -247,6 +257,7 @@ class ProjectSync:
                 with self.lock:
                     for wid in self.watchers.keys() - active:
                         self._unwatch(wid)
+                        self.burst_start.pop(wid, None)
                 return
             page += 1
 

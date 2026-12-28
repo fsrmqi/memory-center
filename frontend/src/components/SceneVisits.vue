@@ -2,6 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
 import {
+  buildSessionTimelineSteps,
+  diagnoseTransportErrors,
   formatDurationShort,
   formatRelativeTime,
   friendlyClientName,
@@ -9,6 +11,7 @@ import {
   matchTraceToScene,
   summarizeAgentVisits,
   type SceneFilterTarget,
+  type SessionRecord,
   type TraceRecord,
 } from '../world/data/sceneVisits'
 
@@ -27,9 +30,9 @@ interface JobBrief {
 const props = withDefaults(defineProps<{
   target: SceneFilterTarget
   label?: string
-  /** 'strip' sits compactly inside WorldDrawer; 'popover' opens from an island breadcrumb. */
+  /** 'strip' sits compactly inside WorldDrawer / 2D pages; 'popover' opens from an island HUD. */
   variant?: 'strip' | 'popover'
-  /** Allow switching to the scene's recent job timeline tab. */
+  /** Show delivery sessions (mc_start / mc_resume / mc_close) and index jobs tabs. */
   showJobsTab?: boolean
 }>(), {
   label: '当前场景',
@@ -43,19 +46,24 @@ const emit = defineEmits<{
 }>()
 
 const expanded = ref(props.variant === 'popover')
-const tab = ref<'visits' | 'jobs'>('visits')
+const tab = ref<'visits' | 'sessions' | 'jobs'>('visits')
 const loading = ref(false)
 const error = ref('')
 const traces = ref<TraceRecord[]>([])
+const sessions = ref<SessionRecord[]>([])
+const sessionIdx = ref(0)
 const jobs = ref<JobBrief[]>([])
 const jobIdx = ref(0)
 const now = ref(Date.now())
+const copiedMcp = ref(false)
 
 let loadSeq = 0
+let copyTimer: ReturnType<typeof setTimeout> | undefined
 const clockTimer = setInterval(() => { now.value = Date.now() }, 30000)
 onUnmounted(() => {
   loadSeq++
   clearInterval(clockTimer)
+  clearTimeout(copyTimer)
 })
 
 const PHASE_LABELS: Record<string, string> = {
@@ -81,8 +89,24 @@ const STATUS_LABELS: Record<string, string> = {
   rejected: '已拒绝',
 }
 
+const mcpEndpoint = computed(() => `${window.location.origin}/mcp`)
 const agents = computed(() => summarizeAgentVisits(traces.value))
+const transportHint = computed(() => diagnoseTransportErrors(traces.value))
+const activeSession = computed(() => sessions.value[sessionIdx.value] || null)
+const activeSessionTimeline = computed(() => activeSession.value ? buildSessionTimelineSteps(activeSession.value) : null)
 const activeJob = computed(() => jobs.value[jobIdx.value] || null)
+const showTabs = computed(() => props.showJobsTab || sessions.value.length > 0)
+
+async function copyMcpEndpoint() {
+  try {
+    await navigator.clipboard.writeText(mcpEndpoint.value)
+    copiedMcp.value = true
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => { copiedMcp.value = false }, 2200)
+  } catch {
+    copiedMcp.value = false
+  }
+}
 
 function jobElapsed(job: JobBrief): string {
   if (!job.started_at) return '未开始'
@@ -92,6 +116,17 @@ function jobElapsed(job: JobBrief): string {
   const s = Math.max(0, Math.floor((end - start) / 1000))
   if (s < 60) return `${s} 秒`
   return `${Math.floor(s / 60)} 分 ${s % 60} 秒`
+}
+
+function sessionElapsed(session: SessionRecord): string {
+  if (!session.created_at) return '—'
+  const start = Date.parse(session.created_at)
+  const end = session.closed_at ? Date.parse(session.closed_at) : now.value
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return '—'
+  const s = Math.max(0, Math.floor((end - start) / 1000))
+  if (s < 60) return '<1 分钟'
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟`
+  return `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`
 }
 
 function jobPercent(job: JobBrief): number {
@@ -111,20 +146,29 @@ async function fetchData() {
     } else if (props.target.section === 'projects' && props.target.workspace) {
       query.set('workspace_id', props.target.workspace)
     }
+    const wantSessions = props.showJobsTab || props.target.islandKind === 'project' || props.target.section === 'projects' || props.target.islandKind === 'system'
+    const sessionQuery = new URLSearchParams({ page: '1', page_size: '15' })
+    if (props.target.workspace) sessionQuery.set('workspace_id', props.target.workspace)
+    const sessionsPromise = wantSessions
+      ? api(`/sessions?${sessionQuery}`).catch(() => ({ items: [] }))
+      : Promise.resolve({ items: [] })
     const jobsPromise = props.showJobsTab
       ? api('/jobs?' + new URLSearchParams({
           page: '1',
           page_size: '10',
-          ...(props.target.workspace ? { q: props.target.workspace } : {}),
+          ...(props.target.workspace ? { workspace_id: props.target.workspace } : {}),
         })).catch(() => ({ items: [] }))
       : Promise.resolve({ items: [] })
-    const [traceResp, jobResp] = await Promise.all([
+    const [traceResp, sessionResp, jobResp] = await Promise.all([
       api(`/call-traces?${query}`),
+      sessionsPromise,
       jobsPromise,
     ])
     if (seq !== loadSeq) return
     const rows: TraceRecord[] = Array.isArray(traceResp?.items) ? traceResp.items : []
     traces.value = rows.filter(row => matchTraceToScene(row, props.target))
+    sessions.value = Array.isArray(sessionResp?.items) ? sessionResp.items : []
+    sessionIdx.value = 0
     const jobItems: JobBrief[] = Array.isArray(jobResp?.items) ? jobResp.items : []
     jobs.value = props.target.workspace
       ? jobItems.filter(j => j.workspace_id === props.target.workspace)
@@ -158,9 +202,9 @@ function agentDotClass(status: string) {
     <div v-if="variant === 'strip'" class="sv-strip-head" @click="expanded = !expanded">
       <div class="sv-strip-summary">
         <span class="sv-title">近期来访</span>
-        <span v-if="loading && !agents.length" class="sv-muted">读取中…</span>
+        <span v-if="loading && !agents.length && !sessions.length" class="sv-muted">读取中…</span>
         <span v-else-if="error" class="sv-err">{{ error }}</span>
-        <span v-else-if="!agents.length" class="sv-muted">暂无 Agent 访问过这里</span>
+        <span v-else-if="!agents.length && !sessions.length" class="sv-muted">暂无 Agent 访问过这里</span>
         <div v-else class="sv-chips">
           <span v-for="ag in agents.slice(0, 3)" :key="ag.key" class="sv-chip" :title="`${ag.client} · ${ag.count} 次 · ${formatRelativeTime(ag.lastAt, now)}`">
             <i :class="['sv-dot', agentDotClass(ag.lastStatus)]"></i>
@@ -168,6 +212,7 @@ function agentDotClass(status: string) {
             <small>{{ ag.count }}次 · {{ formatRelativeTime(ag.lastAt, now) }}</small>
           </span>
           <span v-if="agents.length > 3" class="sv-more-count">+{{ agents.length - 3 }}</span>
+          <span v-if="sessions.length" class="sv-session-pill">{{ sessions.length }} 个交付会话</span>
         </div>
       </div>
       <button type="button" class="sv-toggle" :aria-expanded="expanded" @click.stop="expanded = !expanded">
@@ -176,12 +221,23 @@ function agentDotClass(status: string) {
     </div>
 
     <div v-if="expanded" class="sv-panel">
-      <div v-if="showJobsTab" class="sv-tabs" role="tablist">
+      <div v-if="transportHint" class="sv-self-heal" role="status">
+        <p>{{ transportHint.message }}</p>
+        <div class="sv-heal-actions">
+          <code>{{ mcpEndpoint }}</code>
+          <button type="button" @click="copyMcpEndpoint">{{ copiedMcp ? '已复制' : '复制 /mcp 地址' }}</button>
+        </div>
+      </div>
+
+      <div v-if="showTabs" class="sv-tabs" role="tablist">
         <button type="button" role="tab" :aria-selected="tab === 'visits'" :class="{ active: tab === 'visits' }" @click="tab = 'visits'">
           来访 Agent <span class="sv-count">{{ traces.length }}</span>
         </button>
-        <button type="button" role="tab" :aria-selected="tab === 'jobs'" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
-          任务进度 <span class="sv-count">{{ jobs.length }}</span>
+        <button type="button" role="tab" :aria-selected="tab === 'sessions'" :class="{ active: tab === 'sessions' }" @click="tab = 'sessions'">
+          交付会话 <span class="sv-count">{{ sessions.length }}</span>
+        </button>
+        <button v-if="showJobsTab" type="button" role="tab" :aria-selected="tab === 'jobs'" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
+          索引进度 <span class="sv-count">{{ jobs.length }}</span>
         </button>
         <button type="button" class="sv-refresh" :disabled="loading" @click="fetchData" aria-label="刷新来访与进度">刷新</button>
       </div>
@@ -193,7 +249,7 @@ function agentDotClass(status: string) {
         </div>
       </div>
 
-      <template v-if="tab === 'visits' || !showJobsTab">
+      <template v-if="tab === 'visits' || !showTabs">
         <p v-if="error" class="sv-err">{{ error }}</p>
         <p v-else-if="loading && !traces.length" class="sv-empty">正在读取近期来访记录…</p>
         <p v-else-if="!traces.length" class="sv-empty">最近暂无 Agent 访问过「{{ label }}」。连接 Agent 后调用记录会自动出现在这里。</p>
@@ -226,10 +282,49 @@ function agentDotClass(status: string) {
               </li>
             </ul>
           </details>
-          <div v-if="showJobsTab" class="sv-footer">
+          <div v-if="showTabs" class="sv-footer">
             <button type="button" class="sv-link" @click="emit('openTraces')">在调用监控中查看完整链路 →</button>
           </div>
         </template>
+      </template>
+
+      <template v-else-if="tab === 'sessions'">
+        <p v-if="!sessions.length" class="sv-empty">暂无 Agent 交付会话。Agent 调用 <code>mc_start</code> / <code>mc_resume</code> / <code>mc_close</code> 后会在此生成任务树。</p>
+        <div v-else-if="activeSession && activeSessionTimeline" class="sv-job-card">
+          <div class="sv-job-switcher">
+            <button type="button" :disabled="sessionIdx <= 0" aria-label="上一条会话" @click="sessionIdx--">‹</button>
+            <span class="sv-session-head-title" :title="activeSession.intent">{{ activeSession.topic || activeSession.intent.slice(0, 22) || '交付会话' }} · {{ sessionIdx + 1 }} / {{ sessions.length }}</span>
+            <button type="button" :disabled="sessionIdx >= sessions.length - 1" aria-label="下一条会话" @click="sessionIdx++">›</button>
+          </div>
+          <div class="sv-job-head">
+            <span class="sv-muted">进度<template v-if="activeSession.branch"> · <code>{{ activeSession.branch }}</code></template></span>
+            <span :class="['sv-state-pill', activeSession.status === 'closed' ? 'succeeded' : 'running']">
+              {{ activeSession.status === 'closed' ? '已结项' : '进行中' }}
+            </span>
+          </div>
+          <div class="sv-progress-row">
+            <div class="sv-track">
+              <div :class="['sv-fill', activeSession.status === 'closed' ? 'succeeded' : 'running']" :style="{ width: activeSessionTimeline.percent + '%' }"></div>
+            </div>
+            <strong>{{ activeSessionTimeline.completedCount }}/{{ activeSessionTimeline.steps.length }}</strong>
+          </div>
+          <div class="sv-job-foot">
+            <span>{{ formatRelativeTime(activeSession.updated_at || activeSession.created_at || '', now) }}更新</span>
+            <span>历时 {{ sessionElapsed(activeSession) }}</span>
+          </div>
+          <ul class="sv-session-steps">
+            <li v-for="step in activeSessionTimeline.steps" :key="step.key" class="sv-session-step">
+              <span :class="['sv-step-mark', step.state]" aria-hidden="true">{{ step.state === 'done' ? '✓' : '•' }}</span>
+              <div class="sv-step-content">
+                <div class="sv-step-row">
+                  <strong>{{ step.title }}</strong>
+                  <span :class="['sv-mini-pill', step.state]">{{ step.state === 'done' ? '已完成' : '进行中' }}</span>
+                </div>
+                <p>{{ step.summary }}</p>
+              </div>
+            </li>
+          </ul>
+        </div>
       </template>
 
       <template v-else>
@@ -271,7 +366,7 @@ function agentDotClass(status: string) {
 }
 
 .scene-visits.popover {
-  width: min(360px, calc(100vw - 32px));
+  width: min(390px, calc(100vw - 32px));
   border: 1px solid var(--line-accent);
   border-radius: 14px;
   background: var(--surface);
@@ -329,6 +424,15 @@ function agentDotClass(status: string) {
   font-size: 10px;
 }
 
+.sv-session-pill {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--positive-surface);
+  color: var(--positive);
+  font-weight: 600;
+}
+
 .sv-more-count {
   font-size: 11px;
   color: var(--muted);
@@ -355,13 +459,55 @@ function agentDotClass(status: string) {
   padding: 12px 14px 14px;
 }
 
+.sv-self-heal {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-accent);
+  background: var(--caution-surface);
+  color: var(--caution);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.sv-self-heal p {
+  margin: 0 0 6px;
+}
+
+.sv-heal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv-heal-actions code {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.sv-heal-actions button {
+  padding: 3px 9px;
+  font-size: 11px;
+  border-radius: 6px;
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: #fff;
+  font-weight: 600;
+}
+
 .sv-tabs {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   border-bottom: 1px solid var(--line);
   padding-bottom: 8px;
   margin-bottom: 10px;
+  flex-wrap: wrap;
 }
 
 .sv-tabs button[role="tab"] {
@@ -369,12 +515,12 @@ function agentDotClass(status: string) {
   border-bottom: 2px solid transparent;
   border-radius: 0;
   background: transparent;
-  padding: 4px 8px;
+  padding: 4px 7px;
   font-size: 12px;
   color: var(--muted);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .sv-tabs button[role="tab"].active {
@@ -450,7 +596,7 @@ function agentDotClass(status: string) {
 .sv-dot.run { background: var(--caution); }
 .sv-dot.fail { background: var(--negative); }
 
-.sv-agent-list, .sv-call-list {
+.sv-agent-list, .sv-call-list, .sv-session-steps {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -579,10 +725,20 @@ function agentDotClass(status: string) {
 .sv-job-switcher {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 14px;
+  justify-content: space-between;
+  gap: 10px;
   font-size: 12px;
   color: var(--muted);
+}
+
+.sv-session-head-title {
+  flex: 1;
+  text-align: center;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sv-job-switcher button {
@@ -599,7 +755,7 @@ function agentDotClass(status: string) {
   color: var(--muted);
 }
 
-.sv-state-pill {
+.sv-state-pill, .sv-mini-pill {
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
@@ -608,8 +764,13 @@ function agentDotClass(status: string) {
   color: var(--ink-secondary);
 }
 
-.sv-state-pill.succeeded { background: var(--positive-surface); color: var(--positive); }
-.sv-state-pill.running, .sv-state-pill.queued { background: var(--caution-surface); color: var(--caution); }
+.sv-mini-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.sv-state-pill.succeeded, .sv-mini-pill.done { background: var(--positive-surface); color: var(--positive); }
+.sv-state-pill.running, .sv-state-pill.queued, .sv-mini-pill.running { background: var(--caution-surface); color: var(--caution); }
 .sv-state-pill.failed, .sv-state-pill.interrupted { background: var(--negative-surface); color: var(--negative); }
 
 .sv-progress-row {
@@ -636,4 +797,50 @@ function agentDotClass(status: string) {
 .sv-fill.succeeded { background: var(--positive); }
 .sv-fill.failed, .sv-fill.interrupted { background: var(--negative); }
 .sv-fill.running { background: var(--caution); }
+
+.sv-session-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+}
+
+.sv-step-mark {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.sv-step-mark.done { background: var(--positive-surface); color: var(--positive); }
+.sv-step-mark.running { background: var(--caution-surface); color: var(--caution); }
+
+.sv-step-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.sv-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.sv-step-content p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 </style>

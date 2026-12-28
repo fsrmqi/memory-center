@@ -43,6 +43,7 @@ export interface HoverCardInfo {
   accent: string
   badgeCount?: number
   traceCount?: number
+  recentVisitor?: string
   status?: string
 }
 
@@ -164,6 +165,7 @@ export class ScrollWorldEngine {
   private nodes: ScrollNode[] = []
   private links: ScrollLink[] = []
   private traceCounts: Record<string, number> = {}
+  private recentVisitors: Record<string, string> = {}
   private nodeRealmTags: Record<string, string> = {}
 
   private width = 1280
@@ -305,6 +307,17 @@ export class ScrollWorldEngine {
     this.needsRender = true
   }
 
+  setExternalHover(nodeId: string | null) {
+    if (this.dragging) return
+    const found = nodeId ? this.nodes.find(n => n.id === nodeId) || null : null
+    const nextId = found?.id ?? null
+    if (nextId !== this.hoveredId) {
+      this.hoveredId = nextId
+      this.needsRender = true
+    }
+    this.emitHoverInfo(found)
+  }
+
   focusNode(nodeId: string, zoomLevel = 1.18) {
     const target = this.nodes.find(n => n.id === nodeId)
     if (!target) return
@@ -320,6 +333,7 @@ export class ScrollWorldEngine {
     realm?: 'honghuang' | 'celadon'
     highlightedIslandId?: string
     traceCounts?: Record<string, number>
+    recentVisitors?: Record<string, string>
     onEnterIsland: (island: IslandSpec) => void
   }, keepCamera = false) {
     const switchingMode = this.mode !== 'overworld'
@@ -334,6 +348,7 @@ export class ScrollWorldEngine {
     }
     this.ensureImage(this.overworldBackdrop)
     this.traceCounts = opts.traceCounts || {}
+    this.recentVisitors = opts.recentVisitors || {}
     this.nodeRealmTags = {}
     this.astralTarget = opts.astralMode ? 1 : 0
     if (this.reducedMotion) this.astralMix = this.astralTarget
@@ -638,6 +653,7 @@ export class ScrollWorldEngine {
       accent: node.accent,
       badgeCount: node.badgeCount,
       traceCount: this.traceCounts[node.id] || 0,
+      recentVisitor: this.recentVisitors[node.id] || undefined,
       status: node.status,
     })
   }

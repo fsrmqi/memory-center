@@ -11,11 +11,13 @@ import type { IslandSpec, ProjectedLabel, WorldDrawerTarget } from './biomes/typ
 import { buildContinentBuildings, buildOverworldIslands, projectIslandId } from './data/worldLayout'
 import {
   activeTraceTargets,
+  recentVisitorByTarget,
   refreshWorldEcosystem,
   resetWorldEcosystem,
   runningWorkspaceIds,
   vitalityByWorkspace,
 } from './data/worldStore'
+import { formatRelativeTime, friendlyClientName } from './data/sceneVisits'
 import { ScrollWorldEngine, type HoverCardInfo } from './engine/ScrollWorldEngine'
 import { astralMode, realmScroll, toggleAstralTheme, toggleRealmScroll } from './themeMode'
 
@@ -51,6 +53,9 @@ const sceneVisitsOpen = ref(false)
 const highlightedIslandId = ref('')
 
 let engine: ScrollWorldEngine | null = null
+function hoverSceneLabel(id: string | null) {
+  engine?.setExternalHover(id)
+}
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const islands = computed<IslandSpec[]>(() =>
@@ -64,6 +69,17 @@ const traceCounts = computed<Record<string, number>>(() => {
     counts[id] = (counts[id] || 0) + 1
   }
   return counts
+})
+
+const recentVisitors = computed<Record<string, string>>(() => {
+  const out: Record<string, string> = {}
+  const now = Date.now()
+  for (const [id, info] of Object.entries(recentVisitorByTarget.value)) {
+    const client = friendlyClientName(info.client)
+    const rel = info.startedAt ? formatRelativeTime(info.startedAt, now) : ''
+    out[id] = rel ? `${client} · ${rel}` : client
+  }
+  return out
 })
 
 const activeIsland = computed<IslandSpec | null>(() => {
@@ -97,6 +113,7 @@ function syncScene(keepCamera = false) {
         realm: realmScroll.value,
         highlightedIslandId: highlightedIslandId.value,
         traceCounts: traceCounts.value,
+        recentVisitors: recentVisitors.value,
         onEnterIsland: island => enterIsland(island.id),
       },
       keepCamera
@@ -192,7 +209,8 @@ function handleKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     if (drawerTarget.value) return
     e.preventDefault()
-    omniRef.value?.focus()
+    inboxOpen.value = directoryOpen.value = sceneVisitsOpen.value = false
+    omniRef.value?.focus(e.shiftKey ? 'note' : 'search')
     return
   }
   if (
@@ -259,7 +277,7 @@ onUnmounted(() => {
 })
 
 watch(activeIslandId, () => syncScene(false))
-watch([islands, traceCounts], () => syncScene(true))
+watch([islands, traceCounts, recentVisitors], () => syncScene(true))
 watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.workspaces) })
 </script>
 
@@ -277,6 +295,10 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
         class="world-label"
         :class="[astralMode ? 'dark' : 'light', { hovered: lbl.hovered, highlighted: highlightedIslandId === lbl.id }]"
         :style="{ left: `${lbl.x}px`, top: `${lbl.y}px`, '--lbl-accent': lbl.accent }"
+        @mouseenter="hoverSceneLabel(lbl.id)"
+        @mouseleave="hoverSceneLabel(null)"
+        @focus="hoverSceneLabel(lbl.id)"
+        @blur="hoverSceneLabel(null)"
         @click="handleLabelClick(lbl.id)"
       >
         <span class="world-label-dot" />
@@ -299,8 +321,9 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
         <span v-if="hoverInfo.status === 'running'" class="hover-running">同步中</span>
       </div>
       <p>{{ hoverInfo.subtitle }}</p>
-      <div v-if="hoverInfo.badgeCount || hoverInfo.traceCount" class="hover-meta">
+      <div v-if="hoverInfo.badgeCount || hoverInfo.traceCount || hoverInfo.recentVisitor" class="hover-meta">
         <small v-if="hoverInfo.badgeCount">{{ hoverInfo.badgeCount }} 项待你确认</small>
+        <small v-if="hoverInfo.recentVisitor" class="visitor-meta">最近来访：{{ hoverInfo.recentVisitor }}</small>
         <small v-if="hoverInfo.traceCount" class="trace-meta">近期调用 {{ hoverInfo.traceCount }} 次</small>
       </div>
     </div>
@@ -514,7 +537,7 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
   position: absolute;
   transform: translate(-50%, 6px);
   pointer-events: none;
-  max-width: 240px;
+  max-width: 268px;
   padding: 8px 12px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--surface) 95%, transparent);
@@ -567,7 +590,8 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
   margin-top: 4px;
 }
 
-.hover-card .trace-meta {
+.hover-card .trace-meta,
+.hover-card .visitor-meta {
   color: var(--accent);
 }
 

@@ -13,7 +13,6 @@ async function loadTsModule(relPath) {
 }
 
 const navigation = await loadTsModule('../src/navigation.ts')
-const registry = await loadTsModule('../src/world/biomes/registry.ts')
 const layout = await loadTsModule('../src/world/data/worldLayout.ts')
 const visits = await loadTsModule('../src/world/data/sceneVisits.ts')
 
@@ -35,22 +34,47 @@ test('world 路由支持云海总览与子岛大陆深链', () => {
   assert.equal(continent.params.get('workspace'), 'ws_demo')
 })
 
-test('Biome 主题注册表完整且支持按岛屿持久化自定义风格', () => {
-  assert.equal(registry.BIOME_LIST.length, 5)
-  assert.equal(registry.resolveIslandBiome('project:ws_1', 'cyber-metropolis'), 'cyber-metropolis')
+test('交付会话时间线与 MCP 握手异常自愈提示准确生成', () => {
+  const active = visits.buildSessionTimelineSteps({
+    id: 'session_1',
+    status: 'active',
+    topic: 'auth-v2',
+    intent: '统一登录鉴权链路',
+    progress: '已完成 token 解析',
+    next_step: '补充网关单测',
+  })
+  assert.equal(active.completedCount, 2)
+  assert.equal(active.percent, 67)
+  assert.equal(active.steps[0].title, '领受任务 · auth-v2')
+  assert.equal(active.steps[2].state, 'running')
+  assert.match(active.steps[2].summary, /补充网关单测/)
 
-  assert.equal(registry.saveCustomBiome('project:ws_1', 'qingming-scroll'), true)
-  assert.equal(registry.resolveIslandBiome('project:ws_1', 'cyber-metropolis'), 'qingming-scroll')
+  const closed = visits.buildSessionTimelineSteps({
+    id: 'session_2',
+    status: 'closed',
+    intent: '修复缓存雪崩',
+    outcome: '全量压测通过',
+    follow_up: '观察线上命中率',
+  })
+  assert.equal(closed.completedCount, 3)
+  assert.equal(closed.percent, 100)
+  assert.match(closed.steps[2].summary, /全量压测通过/)
+  assert.match(closed.steps[2].summary, /观察线上命中率/)
 
-  store.set(registry.BIOME_STORAGE_KEY, '{"project:ws_1":"not-a-biome"}')
-  assert.equal(registry.resolveIslandBiome('project:ws_1', 'cyber-metropolis'), 'cyber-metropolis')
+  assert.equal(visits.diagnoseTransportErrors([{ id: '1', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', started_at: '' }]), null)
+  const hint = visits.diagnoseTransportErrors([
+    { id: '1', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', error_code: 'MCP_HTTP_ERROR', started_at: '' },
+    { id: '2', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', error_code: 'MCP_HTTP_ERROR', started_at: '' },
+  ])
+  assert.ok(hint)
+  assert.equal(hint.count, 2)
+  assert.match(hint.message, /\/mcp/)
 })
 
 test('浮空群岛布局在无项目与多项目场景下均生成有效坐标与运行态', () => {
   const empty = layout.buildOverworldIslands([])
   assert.equal(empty.length, 5)
   assert.equal(empty[0].id, 'personal')
-  assert.equal(empty[1].defaultBiome, 'qingming-scroll')
   assert.equal(empty[4].id, 'project:__empty__')
 
   const workspaces = [

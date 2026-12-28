@@ -4,8 +4,9 @@ import hashlib
 import io
 import json
 import math
+import re
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -83,6 +84,8 @@ class Knowledge:
             if item['workspace_id'] in sources:
                 item.update(workspace_id=workspace_id, source_name=sources[item['workspace_id']])
             items.append(item)
+        if kind == 'memory':
+            self._review(workspace_id, items)
         return {'items': items, 'total': total, 'page': page, 'page_size': page_size, 'pages': pages}
 
     def document(self, workspace_id, filename, content, encoding='text'):
@@ -133,9 +136,57 @@ class Knowledge:
             previous = self.store.get('memory', replaces)
             if previous['workspace_id'] != workspace_id or previous['owner'] != actor:
                 raise CatalogError('FORBIDDEN', '被替代记忆不属于当前主体')
-        return self.store.create('memory', {'workspace_id': workspace_id, 'owner': actor, 'title': content[:80],
-                          'content': content, 'status': 'confirmed' if confirmed else 'pending',
-                          'replaces': replaces, 'expires_at': expires_at})
+        from memory_center.platform.store import identity, now
+        state = 'confirmed' if confirmed else 'pending'
+        paths = list(dict.fromkeys(re.findall(r"`([^\n`]{1,240})`", content)))[:12]
+        with self.store.db.connection(True) as db:
+            # Serialize read + insert with the platform write lock. Captures, edits,
+            # other owners and distinct expiry/replacement policies stay independent.
+            content_field = "payload::jsonb->>'content'" if self.store.db.url else "json_extract(payload,'$.content')"
+            replaced_field = "payload::jsonb->>'replaces'" if self.store.db.url else "json_extract(payload,'$.replaces')"
+            rows = db.execute(f"""SELECT payload FROM records WHERE kind='memory' AND workspace_id=? AND owner=?
+                                AND ({content_field}=? OR COALESCE({replaced_field},'')<>'')""", (workspace_id, actor, content))
+            candidates = [json.loads(row[0]) for row in rows]
+            evidence = self._code_hashes(db, workspace_id, paths)
+            retired = {i.get('replaces') for i in candidates if i.get('status') == 'confirmed'}
+            for old in candidates:
+                if (old['id'] not in retired and not old.get('source_kind') and not old.get('requires_review')
+                        and old.get('code_evidence', {}) == evidence
+                        and old.get('status') == state and old.get('content') == content
+                        and old.get('replaces', '') == replaces and old.get('expires_at', '') == expires_at):
+                    return old
+            item = dict(id=identity('memory'), revision=1, created_at=now(), updated_at=now(),
+                        workspace_id=workspace_id, owner=actor, title=content[:80], content=content,
+                        status=state, replaces=replaces, expires_at=expires_at)
+            if evidence:
+                item['code_evidence'] = evidence
+            self.store._put(db, 'memory', item)
+            return item
+
+    @staticmethod
+    def _code_hashes(db, workspace_id, paths):
+        if not paths:
+            return {}
+        sources = ['code:' + path for path in paths]
+        marks = ','.join('?' for _ in sources)
+        rows = db.execute(f"""SELECT source_id,metadata FROM chunks
+            WHERE workspace_id=? AND source_id IN ({marks})""", (workspace_id, *sources))
+        return {row[0][5:]: json.loads(row[1]).get('hash') for row in rows}
+
+    def _review(self, workspace_id, items):
+        paths = {path for item in items for path in item.get('code_evidence', {})}
+        current = {}
+        ordered = sorted(paths)
+        if ordered:
+            with self.store.db.connection() as db:
+                for offset in range(0, len(ordered), 400):
+                    current.update(self._code_hashes(db, workspace_id, ordered[offset:offset + 400]))
+        for item in items:
+            evidence = item.get('code_evidence', {})
+            if evidence and any(current.get(path) != digest for path, digest in evidence.items()):
+                item['review_reason'] = 'source_changed'
+            if item.get('expires_at') and datetime.fromisoformat(item['expires_at']) <= datetime.now(timezone.utc):
+                item['review_reason'] = 'expired'
 
     def active(self, workspace_id):
         from memory_center.platform.wiki_sources import WikiSources
@@ -153,6 +204,7 @@ class Knowledge:
     def signature(self, workspace_id):
         """统一知识内容版本标识：覆盖 Wiki 来源、受管文档、受管 Wiki 与已确认记忆。"""
         import hashlib
+
         from memory_center.platform.wiki_sources import WikiSources
 
         items = []

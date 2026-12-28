@@ -114,10 +114,10 @@ def register_tools(mcp):
         return await anyio.to_thread.run_sync(lambda: service().analyze(actor, workspace_id, target))
 
     @mcp.tool()
-    async def mc_start(workspace_id: str, intent: str, topic: str = '') -> dict[str, Any]:
-        """创建项目会话，附带当前身份在同项目同主题的最近进度和经验。接续时沿用原 topic。"""
+    async def mc_start(intent: str, workspace_id: str = '', topic: str = '', cwd: str = '') -> dict[str, Any]:
+        """创建项目会话，附带当前身份在同项目同主题的最近进度和经验。接续时沿用原 topic。仅一个可写项目或 cwd 唯一匹配授权目录时可省略 workspace_id。"""
         from memory_center.platform.continuity import start_session
-        return await anyio.to_thread.run_sync(start_session, service(), mcp.actor(), workspace_id, intent, topic)
+        return await anyio.to_thread.run_sync(start_session, service(), mcp.actor(), workspace_id, intent, topic, cwd)
 
     @mcp.tool()
     async def mc_resume(session_id: str, progress: str = '', next_step: str = '', revision: int = 0) -> dict[str, Any]:
@@ -129,9 +129,9 @@ def register_tools(mcp):
         return await anyio.to_thread.run_sync(service().resume, actor, session_id)
 
     @mcp.tool()
-    def mc_close(session_id: str, outcome: str) -> dict[str, Any]:
-        """关闭当前凭据拥有的任务会话并记录结果。"""
-        return service().access.close(mcp.actor(), session_id, outcome)
+    def mc_close(session_id: str, outcome: str, next_step: str = '') -> dict[str, Any]:
+        """关闭当前凭据拥有的任务会话并记录结果。仍有未完成事项时用 next_step 留给下一次会话。"""
+        return service().access.close(mcp.actor(), session_id, outcome, next_step)
 
     @mcp.tool()
     def mc_ref(ref_id: str) -> dict[str, Any]:

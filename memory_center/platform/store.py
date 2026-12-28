@@ -158,12 +158,14 @@ class PlatformStore:
             # FTS5's chunk_id is unindexed. Scan once, then delete by rowid.
             count = 0
             obsolete = []
+            remaining = set(old)
             for rowid, key in conn.execute('SELECT rowid,chunk_id FROM chunk_fts WHERE workspace_id=?', (wid,)):
                 count += 1
                 if key in old:
+                    remaining.discard(key)
                     obsolete.append((rowid,))
             expected = baseline['chunk_count']
-            if (count != expected or len(obsolete) != len(old) or
+            if (remaining or count != expected or len(obsolete) != len(old) or
                     conn.execute('SELECT count(*) FROM chunks WHERE workspace_id=? AND generation=?',
                                  (wid, storage)).fetchone()[0] != expected):
                 raise CatalogError('REVISION_CONFLICT', '分块基线已变化，未发布索引')

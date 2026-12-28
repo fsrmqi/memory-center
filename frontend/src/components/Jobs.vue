@@ -216,6 +216,9 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
       </div>
     </div>
 
+    <p v-if="detail.measurements?.over_budget" role="status">本次索引阶段合计 {{ (detail.measurements.measured_ms / 1000).toFixed(2) }} 秒，超过 {{ detail.measurements.target_ms / 1000 }} 秒目标。</p>
+    <p v-if="detail.retention?.removed">已自动清理 {{ detail.retention.removed }} 个历史索引。</p>
+    <p v-if="detail.retention?.error" role="status">{{ detail.retention.error }}</p>
     <div v-if="detail.budget_warnings?.length" class="budget-warnings" role="status">
       <strong>性能与存储健康提示</strong>
       <ul><li v-for="(w,idx) in detail.budget_warnings" :key="w.code||idx">{{w.message}}</li></ul>

@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from filelock import FileLock
 
@@ -23,14 +24,14 @@ class StorageMaintenance:
         except CatalogError:
             return {'workspace_id': workspace_id, 'keep_history': 2, 'revision': 0}
 
-    def configure(self, workspace_id, keep_history, revision):
+    def configure(self, workspace_id, keep_history, revision, automatic=False):
         if not isinstance(keep_history, int) or isinstance(keep_history, bool) or not 0 <= keep_history <= 100:
             raise CatalogError('STORAGE_POLICY_INVALID', '历史成功代际保留数量需介于 0–100')
-        with self.jobs.lifecycle_lock, self.store.db.connection(True) as connection:
+        with self.jobs.lifecycle_lock, self.store.generation_lock(workspace_id), self.store.db.connection(True) as connection:
             current = self.settings(workspace_id)
             if current['revision'] != revision:
                 raise CatalogError('REVISION_CONFLICT', '保留策略已改变，请刷新后重试')
-            value = dict(current, id='storage_policy_' + workspace_id, keep_history=keep_history,
+            value = dict(current, id='storage_policy_' + workspace_id, keep_history=keep_history, automatic=automatic,
                          revision=revision + 1, updated_at=now())
             self.store._put(connection, 'storage_policy', value)
         self.store.audit('admin', 'storage.configure', workspace_id)
@@ -165,3 +166,45 @@ class StorageMaintenance:
             self.store.update('storage_cleanup_preview', preview_id, result)
             self.store.audit('admin', 'storage.cleanup', workspace_id, preview_id)
             return result
+
+
+def retire_history(store, workspace_id, generation):
+    """Opt-in retention for proven successful builds only. Called by the publishing worker."""
+    from memory_center.platform.jobs import Jobs
+
+    base = store.db.data_dir / 'workspaces'
+    root = base / workspace_id
+    directory = root / 'generations'
+    with store.generation_lock(workspace_id):
+        policies = store.list('storage_policy', workspace_id=workspace_id, limit=1)
+        if not policies or policies[0].get('automatic') is not True:
+            return None
+        keep = policies[0]['keep_history']
+        index = store.get('index', workspace_id)
+        if (index['generation'] != generation or not isinstance(keep, int) or keep < 0
+                or any(path.is_symlink() for path in (base, root, directory))
+                or not directory.is_dir()):
+            return None
+        active = directory / generation
+        if not active.is_dir() or active.is_symlink() or Path(index['workspace_file']).parent != active:
+            return None
+        with store.db.connection() as db:
+            rows = db.execute("SELECT id,payload FROM records WHERE kind='job' AND workspace_id=?",
+                              (workspace_id,)).fetchall()
+        finished = {}
+        for row in rows:
+            job = json.loads(row['payload'])
+            if job.get('status') == 'succeeded' and job.get('finished_at'):
+                finished[row['id']] = job['finished_at']
+        history = sorted((entry.name for entry in directory.iterdir()
+                          if entry.name != generation and entry.name in finished
+                          and not entry.is_symlink() and entry.is_dir()),
+                         key=lambda name: (finished[name], name), reverse=True)
+        removed = freed = 0
+        for name in history[keep:]:
+            size, deleted = Jobs.drop_generation(directory, name)
+            if deleted:
+                removed += 1
+                freed += size
+                store.audit('system', 'storage.auto_retire', workspace_id, name)
+        return {'removed': removed, 'freed_bytes': freed}

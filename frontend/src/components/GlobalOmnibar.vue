@@ -14,6 +14,7 @@ const props = withDefaults(defineProps<{
   /** 'dock' renders bottom floating bar (3D); 'modal' renders centered palette (2D ⌘K). */
   mode?: 'dock' | 'modal'
   open?: boolean
+  initialMode?: 'search' | 'note'
 }>(), {
   mode: 'dock',
   open: true,
@@ -40,6 +41,16 @@ const body = ref('')
 const readError = ref('')
 let previousFocus: HTMLElement | null = null
 const hits = ref<SearchHit[] | null>(null)
+const sourceFilter = ref('')
+const sources = computed(() => [...new Map(hits.value?.map(h => [h.source, h.group]))])
+const visibleHits = computed(() => sourceFilter.value
+  ? hits.value?.filter(hit => hit.source === sourceFilter.value) : hits.value)
+function filterSource(source: string) {
+  sourceFilter.value = source
+  activeIdx.value = visibleHits.value?.length ? 0 : -1
+  inputEl.value?.focus()
+  scrollActiveOption(activeIdx.value)
+}
 const statusText = ref('')
 const nextPage = ref('')
 const activeIdx = ref(-1)
@@ -66,7 +77,7 @@ watch(() => props.open, isOpen => {
   if (props.mode !== 'modal') return
   if (isOpen) {
     previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    focus()
+    focus(props.initialMode)
   } else {
     clearResults()
     previousFocus?.focus({ preventScroll: true })
@@ -92,8 +103,8 @@ onUnmounted(() => {
   window.removeEventListener('beforeunload', warnUnload)
 })
 
-function focus() {
-  omniMode.value = 'search'
+function focus(mode: 'search' | 'note' = 'search') {
+  omniMode.value = mode
   void nextTick(() => inputEl.value?.focus())
 }
 
@@ -102,6 +113,7 @@ function clearResults() {
   searchVersion++
   searching.value = false
   detail.value = undefined
+  sourceFilter.value = ''
   hits.value = null
   activeIdx.value = -1
   nextPage.value = ''
@@ -143,7 +155,8 @@ async function submit(append = false) {
     statusText.value = append ? statusText.value : 'Wiki 与项目仅展示最相关结果。'
     if (unavailable.length && !append) statusText.value += unavailable.join('、') + '暂时无法查询。'
     hits.value = nextHits
-    activeIdx.value = nextHits.length ? 0 : -1
+    if (!append) sourceFilter.value = ''
+    activeIdx.value = visibleHits.value?.length ? 0 : -1
     const wsHit = nextHits.find(h => h.workspaceId)
     if (wsHit?.workspaceId) emit('highlightTarget', { workspaceId: wsHit.workspaceId, source: 'project' })
     else if (nextHits.some(h => h.source === 'wiki')) emit('highlightTarget', { source: 'wiki' })
@@ -210,7 +223,7 @@ function onInputKeydown(e: KeyboardEvent) {
     e.stopPropagation()
     if (detail.value) {
       backToResults()
-    } else if (hits.value || searching.value) {
+    } else if (visibleHits.value || searching.value) {
       clearResults()
     } else if (props.mode === 'modal') {
       closeModal()
@@ -223,18 +236,18 @@ function onInputKeydown(e: KeyboardEvent) {
     e.preventDefault()
     return
   }
-  if (detail.value || omniMode.value !== 'search' || !hits.value?.length) return
+  if (detail.value || omniMode.value !== 'search' || !visibleHits.value?.length) return
   if (e.key === 'ArrowDown') {
     e.preventDefault()
-    activeIdx.value = (activeIdx.value + 1) % hits.value.length
+    activeIdx.value = (activeIdx.value + 1) % visibleHits.value.length
     scrollActiveOption(activeIdx.value)
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
-    activeIdx.value = (activeIdx.value - 1 + hits.value.length) % hits.value.length
+    activeIdx.value = (activeIdx.value - 1 + visibleHits.value.length) % visibleHits.value.length
     scrollActiveOption(activeIdx.value)
-  } else if (e.key === 'Enter' && activeIdx.value >= 0 && hits.value[activeIdx.value] && !e.isComposing) {
+  } else if (e.key === 'Enter' && activeIdx.value >= 0 && visibleHits.value[activeIdx.value] && !e.isComposing) {
     e.preventDefault()
-    pickHit(hits.value[activeIdx.value])
+    pickHit(visibleHits.value[activeIdx.value])
   }
 }
 
@@ -279,9 +292,9 @@ defineExpose({ focus, clearResults })
             ref="inputEl"
             v-model="text"
             :role="omniMode === 'search' ? 'combobox' : undefined"
-            :aria-expanded="omniMode === 'search' ? !!hits?.length && !detail : undefined"
-            :aria-controls="hits?.length && !detail ? `omni-list-${mode}` : undefined"
-            :aria-activedescendant="!detail && hits && activeIdx >= 0 ? `omni-opt-${mode}-${activeIdx}` : undefined"
+            :aria-expanded="omniMode === 'search' ? !!visibleHits?.length && !detail : undefined"
+            :aria-controls="visibleHits?.length && !detail ? `omni-list-${mode}` : undefined"
+            :aria-activedescendant="!detail && visibleHits && activeIdx >= 0 ? `omni-opt-${mode}-${activeIdx}` : undefined"
             :maxlength="omniMode === 'search' ? 200 : 500"
             :placeholder="omniMode === 'search' ? '搜问题、记忆或代码符号（↑↓ 选结果，回车直达）…' : '记下一个想法或发现，回车即存…'"
             aria-label="寻脉与随手记输入框"
@@ -303,16 +316,21 @@ defineExpose({ focus, clearResults })
           <p v-if="readError" role="alert">{{ readError }} <button type="button" @click="pickHit(detail)">重试</button></p>
           <pre v-else class="omni-body" aria-live="polite">{{ body }}</pre>
         </section>
-        <div v-else-if="hits" class="omni-results" :class="{ 'modal-results': mode === 'modal' }">
+        <div v-else-if="visibleHits" class="omni-results" :class="{ 'modal-results': mode === 'modal' }">
           <div class="omni-results-head">
-            <span>寻脉结果 · {{ hits.length }} 条</span>
+            <span>寻脉结果 · {{ visibleHits.length }} 条</span>
             <button type="button" @click="clearResults(); inputEl?.focus()">收起 Esc</button>
           </div>
+          <div v-if="sources.length > 1" class="omni-filters" role="group" aria-label="筛选当前结果">
+            <button type="button" :aria-pressed="!sourceFilter" @click="filterSource('')">全部</button>
+            <button v-for="[source,label] in sources" :key="source" type="button"
+                    :aria-pressed="sourceFilter === source" @click="filterSource(source)">{{ label }}</button>
+          </div>
           <p v-if="statusText" class="omni-status" role="status">{{ statusText }}</p>
-          <p v-if="!hits.length" class="omni-empty">本次查询未返回结果。</p>
+          <p v-if="!visibleHits.length" class="omni-empty">本次查询未返回结果。</p>
           <div v-else :id="`omni-list-${mode}`" class="omni-hit-list" role="listbox" aria-label="寻脉结果">
             <button
-              v-for="(hit, idx) in hits"
+              v-for="(hit, idx) in visibleHits"
               :id="`omni-opt-${mode}-${idx}`"
               :key="hit.id"
               type="button"
@@ -478,6 +496,10 @@ defineExpose({ focus, clearResults })
   font-size: 12px;
   padding: 2px 6px;
 }
+
+.omni-filters { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.omni-filters button { font-size: 12px; padding: 3px 9px; border-radius: 12px; }
+.omni-filters [aria-pressed=true] { background: var(--accent-fill); color: white; }
 
 .omni-status,
 .omni-empty {

@@ -2,7 +2,7 @@
 
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
-> **当前实现：6.0.0b36（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
+> **当前实现：6.0.0b37（开发测试版）。** 服务化架构为单进程 FastAPI/Uvicorn，同时承载管理 API、统一 MCP（Streamable HTTP，挂载于 `/mcp`）与 Vue 管理页；空间控制面独立存储，索引由有界子进程执行，发布走原子 generation。分层方向为 `service/`（生命周期、路由、MCP 边界）→ `platform/`（控制面、授权、任务、知识、检索）→ `application/` + `core/`（被复用的引擎）。
 >
 > **6.0 索引、检索与存储演进**：
 > - **解析与调度**：重叠父子服务 Java 文件单次解析并按归属投影；范围过滤预归类；热解析缓存优先本进程命中；调度器按活跃/待启动项目数动态分配 worker 并受统一 CPU 预算和容器内存压力上限保护。
@@ -1280,3 +1280,9 @@ Full service graph builds use integer endpoints, retain custom identifiers and v
 独立生成 2 万个长方法名和 10 万条关系，在空库用同一批输入分别构建两种格式。SQLite 文件从 90,243,072 字节降至 23,703,552 字节，三轮写入中位数从 700 ms 增至 721 ms。完整查询结果摘要一致。长标识符重复率影响压缩收益，这组数字不能外推至实际项目或整个数据卷。
 
 In three local trials on a temporary copy of 351 Python files, changing one call took a median 87.3 ms for the generic graph delta versus 252.3 ms for a cached full pass. Six sets of records matched. This excludes chunking, service graphs and publication. For 100,000 synthetic edges over 20,000 long method identifiers, database size fell from 90,243,072 to 23,703,552 bytes. Median build time rose from 700 to 721 ms. Real savings depend on identifier length and reuse.
+
+### 索引循环验证 / Index lifecycle verification
+
+运行 `python -m scripts.bench_index_lifecycle --files 1000 --rounds 10`。临时目录中的独立 SQLite 服务依次检查冷构建、无变化、1/10/50 文件修改、新增、移动和删除。每轮比较分块与 FTS 标识集合，验证保留策略、无向量配置和删除后的检索。输出为同步执行耗时，不含排队。任务 measurements.measured_ms 是各阶段计时之和，不含发布后的缓存维护和历史清理。2/5/10/30 秒为性能目标。
+
+This isolated SQLite exercise checks publication, FTS consistency, removal and retention without touching registered projects. Measurements exclude queueing. Stage budgets are targets, not guarantees for arbitrary repositories.

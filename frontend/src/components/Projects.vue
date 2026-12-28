@@ -4,8 +4,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { action, api, states, type Workspace } from '../api'
 import { confirmAction } from '../confirmation'
 import { showActivity } from '../activity'
-import { routeHash } from '../navigation'
+import { navigateTo, routeHash } from '../navigation'
 import Pagination from './Pagination.vue'
+import SceneVisits from './SceneVisits.vue'
 import StorageUsage from './StorageUsage.vue'
 import ProjectSync from './ProjectSync.vue'
 import { usePagination } from '../pagination'
@@ -200,6 +201,15 @@ async function index(item:Workspace) {
 <template>
 
   <div class="page-title"><div><h1>项目管理</h1><p>管理接入的项目、服务划分与源码索引。</p></div><button class="primary" @click="open()">添加项目</button></div>
+  <SceneVisits
+    v-if="selected && workspaces.some(w => w.workspace_id === selected)"
+    :target="{ section: 'projects', workspace: selected }"
+    :label="workspaces.find(w => w.workspace_id === selected)?.name || '当前项目'"
+    variant="strip"
+    show-jobs-tab
+    @open-traces="navigateTo('traces', { workspace: selected })"
+    @open-jobs="navigateTo('jobs', { workspace: selected })"
+  />
   <div v-if="workspaces.length" class="toolbar"><input v-model="filter" aria-label="搜索项目" placeholder="搜索项目名称或目录"><select v-model="status" aria-label="项目状态"><option value="">全部状态</option><option value="active">已接入</option><option value="paused">已暂停</option></select></div>
   <div v-if="pausedProject" class="toolbar" role="status">
     <span>已暂停「{{pausedProject.name}}」</span><button @click="toggle(pausedProject)">撤销</button>

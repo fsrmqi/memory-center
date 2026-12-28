@@ -1,6 +1,7 @@
 """Compact admin-only world summary. Never load full project lists or trace bodies."""
 
 import json
+import math
 from collections import defaultdict
 
 from memory_center.platform.wiki_sources import WikiSources
@@ -23,9 +24,12 @@ def overview_data(service, workspace_ids):
     with store.db.connection() as db:
         if store.db.url:
             db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-        traces = [dict(tool=row[0], workspace_id=row[1]) for row in db.execute(
-            'SELECT tool,workspace_id FROM mcp_calls ORDER BY started_at DESC,id DESC LIMIT 15'
-        ).fetchall()]
+        traces = [
+            dict(tool=row[0], workspace_id=row[1], client=row[2], status=row[3], started_at=row[4])
+            for row in db.execute(
+                'SELECT tool,workspace_id,client,status,started_at FROM mcp_calls ORDER BY started_at DESC,id DESC LIMIT 15'
+            ).fetchall()
+        ]
         ids = list(projects.keys() | links.keys())
         for start in range(0, len(ids), 500):
             batch = ids[start:start + 500]
@@ -61,3 +65,50 @@ def overview_data(service, workspace_ids):
                 key, item = row[0], json.loads(row[1])
                 projects[key]['letters'].append({k: item.get(k) for k in ('id', 'title', 'content', 'revision')})
     return dict(projects=projects, jobs=sorted(set(jobs)), traces=traces)
+
+
+def list_sessions(service, *, workspace_id='', status='', page=1, page_size=20):
+    """Read-only admin view of MCP delivery sessions (mc_start / mc_resume / mc_close)."""
+    store = service.store
+    status_expr = "(payload::jsonb->>'status')" if store.db.url else "json_extract(payload,'$.status')"
+    where = "kind='session'"
+    args = []
+    if workspace_id:
+        where += ' AND workspace_id=?'
+        args.append(workspace_id)
+    if status:
+        where += f' AND {status_expr}=?'
+        args.append(status)
+    with store.db.connection() as db:
+        if store.db.url:
+            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        total = db.execute(f'SELECT COUNT(*) FROM records WHERE {where}', args).fetchone()[0]
+        pages = max(1, math.ceil(total / page_size))
+        page = min(max(1, page), pages)
+        rows = db.execute(
+            f'SELECT payload FROM records WHERE {where} ORDER BY updated_at DESC,id DESC LIMIT ? OFFSET ?',
+            (*args, page_size, (page - 1) * page_size),
+        ).fetchall()
+    items = []
+    for row in rows:
+        s = json.loads(row[0])
+        state_snap = s.get('final_state') or s.get('initial_state') or {}
+        items.append(dict(
+            id=s.get('id', ''),
+            workspace_id=s.get('workspace_id', ''),
+            owner=s.get('owner', ''),
+            status=s.get('status', 'active'),
+            revision=s.get('revision', 1),
+            topic=(s.get('topic') or '')[:80],
+            intent=(s.get('intent') or '')[:400],
+            progress=(s.get('progress') or '')[:800],
+            next_step=(s.get('next_step') or '')[:500],
+            outcome=(s.get('outcome') or '')[:1000],
+            follow_up=(s.get('follow_up') or '')[:500],
+            branch=(state_snap.get('branch') or '')[:120] if isinstance(state_snap, dict) else '',
+            observed_changes=s.get('observed_changes') if isinstance(s.get('observed_changes'), dict) else {},
+            created_at=s.get('created_at', ''),
+            updated_at=s.get('updated_at', ''),
+            closed_at=s.get('closed_at', ''),
+        ))
+    return dict(items=items, page=page, page_size=page_size, pages=pages, total=total)

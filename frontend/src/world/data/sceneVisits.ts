@@ -99,12 +99,13 @@ export function matchTraceToScene(trace: TraceRecord, target: SceneFilterTarget)
   const ws = trace.workspace_id || ''
 
   // Specific project workspace filter takes precedence inside project continents / project-scoped views
-  if (target.islandKind === 'project' && target.workspace) {
-    return ws === target.workspace
+  if (target.islandKind === 'project') {
+    return Boolean(target.workspace) && ws === target.workspace
   }
 
-  if (target.section === 'projects' && target.workspace) {
-    return ws === target.workspace
+  if (target.section === 'projects') {
+    if (target.workspace) return ws === target.workspace
+    return tool === 'mc_workspaces' || tool === 'mc_index'
   }
 
   if (target.section === 'document' || target.section === 'wiki' || target.section === 'memory') {
@@ -183,4 +184,89 @@ export function summarizeAgentVisits(traces: TraceRecord[]): AgentVisitSummary[]
     }
   }
   return [...map.values()].sort((a, b) => (b.lastAt || '').localeCompare(a.lastAt || ''))
+}
+
+export interface TransportDiagnosis {
+  count: number
+  code: string
+  message: string
+}
+
+export function diagnoseTransportErrors(traces: TraceRecord[]): TransportDiagnosis | null {
+  const bad = traces.filter(
+    t => t.tool === 'mcp.transport' && (t.status === 'rejected' || t.status === 'failed')
+  )
+  if (bad.length < 2) return null
+  const code = bad[0].error_code || 'MCP_HTTP_ERROR'
+  if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
+    return {
+      count: bad.length,
+      code,
+      message: `检测到 ${bad.length} 次 MCP 鉴权被拒（${code}）：请检查客户端 Bearer 令牌或凭据范围。`,
+    }
+  }
+  return {
+    count: bad.length,
+    code,
+    message: `检测到 ${bad.length} 次 MCP 握手异常（${code}）：通常是客户端填错了入口路径，请确认地址以 /mcp 结尾。`,
+  }
+}
+
+export interface SessionRecord {
+  id: string
+  workspace_id?: string
+  owner?: string
+  status: 'active' | 'closed' | string
+  revision?: number
+  topic?: string
+  intent: string
+  progress?: string
+  next_step?: string
+  outcome?: string
+  follow_up?: string
+  branch?: string
+  created_at?: string
+  updated_at?: string
+  closed_at?: string
+}
+
+export interface SessionTimelineStep {
+  key: string
+  title: string
+  state: 'done' | 'running'
+  summary: string
+}
+
+export function buildSessionTimelineSteps(session: SessionRecord): {
+  percent: number
+  completedCount: number
+  steps: SessionTimelineStep[]
+} {
+  const closed = session.status === 'closed'
+  const hasProgress = Boolean(session.progress?.trim())
+  const steps: SessionTimelineStep[] = [
+    {
+      key: 'intent',
+      title: session.topic ? `领受任务 · ${session.topic}` : '领受任务意图',
+      state: 'done',
+      summary: session.intent || '未填写任务意图',
+    },
+    {
+      key: 'progress',
+      title: '阶段推进与验证',
+      state: closed || hasProgress ? 'done' : 'running',
+      summary: session.progress?.trim() || (closed ? '直接完成交付，未记录中间检查点' : '正在检索上下文或推进代码修改…'),
+    },
+    {
+      key: 'outcome',
+      title: closed ? '结项结论' : '待办下一步',
+      state: closed ? 'done' : 'running',
+      summary: closed
+        ? [session.outcome?.trim() || '已完成结项', session.follow_up?.trim() ? `后续：${session.follow_up.trim()}` : ''].filter(Boolean).join(' · ')
+        : (session.next_step?.trim() || '进行中，待调用 mc_close 记录交付结论'),
+    },
+  ]
+  const completedCount = steps.filter(s => s.state === 'done').length
+  const percent = Math.round((completedCount / steps.length) * 100)
+  return { percent, completedCount, steps }
 }

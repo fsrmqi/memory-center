@@ -95,18 +95,27 @@ class Access:
         return record
 
     def start(self, actor, workspace_id, intent, topic=''):
-        self.scope(actor, workspace_id, True)
-        return self.store.create('session', {'workspace_id': workspace_id, 'owner': actor.id,
+        from memory_center.platform.work_context import snapshot
+        workspace = self.scope(actor, workspace_id, True)
+        return self.store.create('session', {'initial_state': snapshot(self.store, workspace),
+                                             'workspace_id': workspace_id, 'owner': actor.id,
                                              'intent': intent[:2000], 'status': 'active', 'events': [],
                                              **({'topic': topic} if topic else {})})
 
-    def close(self, actor, session_id, outcome):
+    def close(self, actor, session_id, outcome, next_step=''):
         session = self.owned(actor, 'session', session_id)
         self.scope(actor, session['workspace_id'], True)
         if session['status'] != 'active':
             raise CatalogError('SESSION_CLOSED', '会话已结束')
-        return self.store.update('session', session_id, {'status': 'closed', 'outcome': outcome[:4000], 'closed_at': now()},
-                                 session['revision'])
+        from memory_center.platform.work_context import changes, snapshot
+        if len(next_step) > 500:
+            raise CatalogError('PERSONAL_INVALID', '下一步最多 500 字')
+        end = snapshot(self.store, self.catalog.get(session['workspace_id']))
+        return self.store.update('session', session_id, {
+            'status': 'closed', 'outcome': outcome[:4000], 'closed_at': now(),
+            'final_state': end, 'follow_up': next_step.strip(),
+            'observed_changes': changes(self.store, session.get('initial_state', end), end),
+        }, session['revision'])
 
     def reference(self, actor, workspace_id, result):
         return self.store.create('ref', {'id': identity('ref'), 'workspace_id': workspace_id,

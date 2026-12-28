@@ -1,32 +1,10 @@
-export type BiomeId =
-  | 'study-courtyard'
-  | 'qingming-scroll'
-  | 'cyber-metropolis'
-  | 'artisan-forge'
-  | 'observatory'
-
 export type IslandKind = 'personal' | 'wiki' | 'project' | 'skills' | 'system'
-
-export interface BiomePalette {
-  skyTop: string
-  skyBottom: string
-  fogColor: string
-  fogDensity: number
-  ambientColor: string
-  sunColor: string
-  groundTop: string
-  groundSide: string
-  accent: string
-  accentSecondary: string
-  labelTheme: 'light' | 'dark'
-}
 
 export interface IslandSpec {
   id: string
   kind: IslandKind
   name: string
   subtitle: string
-  defaultBiome: BiomeId
   workspaceId?: string
   position: [number, number, number]
   radius: number

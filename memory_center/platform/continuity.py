@@ -5,6 +5,7 @@ import json
 from memory_center.core.foundation.catalog import CatalogError
 from memory_center.core.foundation.continuation import content_boundary
 from memory_center.platform.personal import SPACE, require_personal
+from memory_center.platform.work_context import active_work, select_workspace, snapshot
 
 
 def _related(platform, actor, source_ids):
@@ -83,11 +84,11 @@ def personal_context(platform, actor, tag, workspace_id=""):
     )
 
 
-def project_context(platform, actor, workspace_id, topic, exclude=""):
+def project_context(platform, actor, workspace_id, topic, exclude="", intent=""):
     """Only explicit progress or outcomes from the same owner. Never transfer ownership."""
     if "mc_resume" not in actor.tools:
         return None
-    platform.access.scope(actor, workspace_id)
+    workspace = platform.access.scope(actor, workspace_id)
     database = platform.store.db
 
     def field(key):
@@ -98,7 +99,7 @@ def project_context(platform, actor, workspace_id, topic, exclude=""):
             f"""SELECT payload FROM records
             WHERE kind='session' AND workspace_id=? AND owner=? AND id<>?
               AND COALESCE({field("topic")},'')=?
-              AND (NULLIF({field("progress")},'') IS NOT NULL OR NULLIF({field("outcome")},'') IS NOT NULL)
+              AND (NULLIF({field("progress")},'') IS NOT NULL OR NULLIF({field("outcome")},'') IS NOT NULL OR NULLIF({field("follow_up")},'') IS NOT NULL)
             ORDER BY updated_at DESC,id DESC LIMIT 4""",
             (workspace_id, actor.id, exclude, topic),
         ).fetchall()
@@ -112,21 +113,35 @@ def project_context(platform, actor, workspace_id, topic, exclude=""):
                 status=s["status"],
                 intent=s["intent"][:240],
                 summary=(s.get("outcome") or s.get("progress", ""))[:800],
-                next_step=s.get("next_step", "") if s["status"] == "active" else "",
+                next_step=s.get("next_step", "") if s["status"] == "active" else s.get("follow_up", ""),
+                observed_changes=s.get("observed_changes", {}),
+                branch=(s.get("final_state") or s.get("initial_state") or {}).get("branch", ""),
                 updated_at=s["updated_at"],
             )
         )
     closed = [s["session_id"] for s in recent if s["status"] == "closed"]
     knowledge, extra = _related(platform, actor, [exclude, *closed] if exclude else closed)
-    return dict(topic=topic, sessions=recent, knowledge=knowledge, truncated=len(rows) > 3 or extra)
+    state = snapshot(platform.store, workspace)
+    return dict(topic=topic, sessions=recent, knowledge=knowledge, truncated=len(rows) > 3 or extra,
+                current_state=state, next_steps=[s["next_step"] for s in recent if s["next_step"]],
+                **active_work(database, actor, workspace_id, exclude, topic, intent))
 
 
-def start_session(platform, actor, workspace_id, intent, topic):
+def start_session(platform, actor, workspace_id, intent, topic, cwd=""):
+    workspace_id = select_workspace(platform, actor, workspace_id, cwd)
     topic = topic.strip()
+    if not topic and "mc_resume" in actor.tools and intent.strip().lower() in {
+        "继续", "继续上次的工作", "继续未完成的任务", "continue", "resume"
+    }:
+        # Choose only an actual handoff, not a newer blank session.
+        for prior in platform.store.list("session", workspace_id, actor.id, limit=20):
+            if prior.get("outcome") or prior.get("progress") or prior.get("follow_up"):
+                topic = prior.get("topic", "")
+                break
     if len(topic) > 80:
         raise CatalogError("PERSONAL_INVALID", "主题最多 80 字")
     platform.access.scope(actor, workspace_id, True)
-    context = project_context(platform, actor, workspace_id, topic)
+    context = project_context(platform, actor, workspace_id, topic, intent=intent)
     result = platform.access.start(actor, workspace_id, intent, topic)
     if context is not None:
         result["context"] = context

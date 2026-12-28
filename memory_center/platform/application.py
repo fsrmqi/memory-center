@@ -116,7 +116,7 @@ class Platform:
                 elif source.get('wiki_source_id'):
                     item['freshness'] = 'CURRENT' if self.wiki_sources.fresh(source) else 'STALE'
                 else:
-                    item['freshness'] = 'CURRENT'
+                    item.setdefault('freshness', 'CURRENT')
         result['content_boundary'] = content_boundary(
             data=['items', 'symbols', 'chain'],
             metadata=['generation', 'coverage', 'state', 'freshness', 'ref_id'],
@@ -147,7 +147,8 @@ class Platform:
             reason = 'session_closed' if context_ready else 'session_closed_index_' + index_state
             strategy = REBUILD_FROM_PACKET
             next_action = (
-                {'tool': 'mc_start', 'argument': {'workspace_id': workspace_id, 'intent': intent},
+                {'tool': 'mc_start', 'argument': {'workspace_id': workspace_id, 'intent': intent,
+                                                  **({'topic': session['topic']} if session.get('topic') else {})},
                  'why': '原会话已关闭；按上次 intent 与 outcome 开新会话接手，不重做已完成部分。'}
                 if context_ready else
                 {'tool': 'mc_index', 'argument': {'workspace_id': workspace_id},
@@ -168,7 +169,7 @@ class Platform:
             metadata=['session.id', 'session.status', 'continuation'],
         )
         from memory_center.platform.continuity import project_context
-        context = project_context(self, actor, workspace_id, session.get('topic', ''), session_id)
+        context = project_context(self, actor, workspace_id, session.get('topic', ''), session_id, session.get('intent', ''))
         return {**session, 'continuation': continuation, 'content_boundary': boundary, 'context': context}
 
     def index_state(self, workspace_id):

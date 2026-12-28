@@ -58,8 +58,9 @@ def test_metadata_delta_preserves_unedited_rows_and_latest_search(service, monke
             return [tuple(row) for row in db.execute(
                 "SELECT rowid,* FROM chunks WHERE workspace_id=? AND source_id!='code:Entry.java' ORDER BY id", (wid,))]
 
-    old_rows = other_rows()
-    assert old_rows
+    if not platform.store.db.url:
+        old_rows = other_rows()
+        assert old_rows
     text = path.read_text()
     path.write_text(text + ' // newlyindexedmarker')
     job, current = build(platform, space)
@@ -90,9 +91,21 @@ def test_metadata_delta_preserves_unedited_rows_and_latest_search(service, monke
     assert not search('newlyindexedmarker')['items']
     assert search('updatedknowledgeitem')['state'] == 'FOUND'
     assert build(platform, space)[0]['incremental']['fast_path']
-    path.with_name('Another.java').write_text('class Another {}')
-    assert not build(platform, space)[0]['incremental']['chunk_delta']
-    assert 'chunk_generation' not in platform.store.get('index', wid)
+    added = path.with_name('Another.java')
+    added.write_text('class Another {} // topologymarker')
+    job, _ = build(platform, space)
+    assert job['incremental']['chunk_delta'] and job['incremental']['chunk_files'] == 1
+    assert search('topologymarker')['items'][0]['source']['path'] == 'Another.java'
+    moved = added.rename(path.with_name('Moved.java'))
+    job, _ = build(platform, space)
+    assert job['incremental']['moved_candidates'] == 1 and job['incremental']['replaced_sources'] == 2
+    assert [h['source']['path'] for h in search('topologymarker')['items']] == ['Moved.java']
+    moved.unlink()
+    job, _ = build(platform, space)
+    assert job['incremental']['chunk_delta'] and job['incremental']['chunk_files'] == 0
+    assert job['measurements']['target_ms'] == 5000
+    assert not search('topologymarker')['items']
+    assert build(platform, space)[0]['measurements']['target_ms'] == 2000
     assert search('updatedknowledgeitem')['state'] == 'FOUND'
 
 
@@ -347,3 +360,21 @@ def test_save_during_final_scan_rejects_publication(service, monkeypatch, modifi
     assert len(saves) == 2
     assert failed['status'] == 'failed' and failed['error'] == 'SOURCE_CHANGED'
     assert Path(platform.store.get('index', wid)['workspace_file']).parent == original
+
+
+def test_failed_directory_scan_does_not_publish_deletions(tmp_path, monkeypatch):
+    import os
+    from memory_center.platform.jobs import source_files_with_stats
+    child = tmp_path / 'unavailable'
+    child.mkdir()
+    (child / 'Valid.java').write_text('class Valid {}')
+    scan = os.scandir
+
+    def read(path):
+        if path == str(child):
+            raise PermissionError('test')
+        return scan(path)
+
+    monkeypatch.setattr(os, 'scandir', read)
+    with pytest.raises(CatalogError, match='完整扫描'):
+        list(source_files_with_stats(tmp_path))

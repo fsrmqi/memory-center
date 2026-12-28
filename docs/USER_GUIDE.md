@@ -2,9 +2,9 @@
 
 > 默认使用 full 模式。只需个人记录、待办、回顾、搜索和知识库时，设置 `MEMORY_CENTER_SERVICE_PROFILE=personal`。详见[切换与回退 / Switch and roll back](MCP_GUIDE.md#personal-profile)。Full mode remains the default. [本机接续与知识沉淀 / Continuity and knowledge](MCP_GUIDE.md#continuity)
 
-> **适用版本 / Version**：6.0.0b36。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
+> **适用版本 / Version**：6.0.0b37。5.0 以独立常驻服务为唯一入口：管理页 `/admin/`、统一 MCP `/mcp` 与 `/api/v1/*` 管理 API 共用同一应用层（`memory-center` 命令只用于启动服务，没有子命令）。当前入口与合同见 [5.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。下方较早的版本记录保留作决策演进背景，不代表当前入口。
 >
-> **Version**: 6.0.0b36. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
+> **Version**: 6.0.0b37. The resident service is the single entry point of 5.0: the `/admin/` UI, the unified `/mcp` endpoint and the `/api/v1/*` management API share one application layer (the `memory-center` command only launches the service and has no subcommands). See the [platform guide](V5_PLATFORM_GUIDE.md) for current contracts and the [CHANGELOG](CHANGELOG.md) for user-visible changes; older sections below are historical background only.
 
 本机多个 Agent 各自连接同一服务即可。用标签归集同一件事的记录和回复，用待办跟进，按需查询进展。见[本机共享示例](MCP_GUIDE.md#handoff)。
 
@@ -15,6 +15,14 @@ Connect each local agent to the same service. Append replies with a shared tag a
 In Personal Space, choose This Week under Reviews. Open a source record and draft a candidate. Edit the suggested title and conclusion, add the scope of applicability, and submit for review. Each candidate retains its source record revision.
 
 打开管理页进入「今天」，添加待办或查看已到期的事项。在「个人记录」打开一条已保存记录，选择「转为待办」可保留原始记录来源。新项目通过目录识别后会在后台准备查询，失败时可在项目列表重试。占用明细和自动同步设置位于项目详情。
+
+按 ⌘⇧K 或 Ctrl+Shift+K 直接速记。返回结果后可按来源筛选已加载的命中。信笺匣有待处理事项时才显示。
+
+项目记忆可以用反引号标明已索引文件的项目相对路径，如 `src/Main.java`。每条最多关联 12 个路径。索引发布后，引用变化或删除会提示复核，原文保留。未绑定的旧记忆不会自动推断来源。
+
+在项目的存储治理中，自动清理默认关闭。开启并保存后，每次成功发布新代际都会永久删除超过保留数量的历史成功索引。设为 0 时只保留当前代际。缓存、未知目录和任务记录仍需单独管理。源码自动同步沿用各项目原设置。
+
+Use Cmd/Ctrl+Shift+K for notes. Filter loaded hits by source. Enclose up to 12 indexed relative paths in backticks to track code changes in new project memories. Automatic cleanup is disabled by default. When enabled it permanently removes surplus successful generations after publication. Zero keeps only the active generation among successful builds. It leaves caches and unknown directories alone.
 
 在桌面或山水视图按 ⌘K 或 Ctrl+K 打开「寻脉」。输入关键词后按回车搜索，用方向键选择结果，再按回车查看正文。项目命中会显示文件位置和索引片段。按 Esc 返回结果。「寻脉」和「随手记」各自保留输入。速记草稿暂存在当前标签页，最多保留 24 小时。令牌登录时只在当前登录期间恢复。保存后可点「撤销速记」归档，再从个人记录的「已归档」中恢复。两处搜索都包括记录、待办、回顾、可复用知识、Wiki 和选中的可用项目。项目或 Wiki 只显示有限结果。
 

@@ -30,6 +30,45 @@ def test_overview_and_sync_preserve_scope(service):
     assert sync == {a: platform.jobs.source_sync.state(a), b: None}
 
 
+def test_overview_trace_metadata_and_sessions_endpoint(service):
+    client, admin, platform, spaces = service
+    ws_id = spaces[0]['workspace_id']
+    actor = platform.administrator()
+
+    # Record a trace and verify overview carries client, status, started_at
+    trace = platform.call_traces.begin('mc_lookup', {'workspace_id': ws_id}, {'actor': 'admin', 'client': 'Codex'})
+    platform.call_traces.finish(trace, 'succeeded', 0.012)
+    overview = client.post('/api/v1/overview', headers=admin, json={'workspace_ids': [ws_id]}).json()
+    assert overview['traces'][0]['tool'] == 'mc_lookup'
+    assert overview['traces'][0]['workspace_id'] == ws_id
+    assert overview['traces'][0]['client'] == 'Codex'
+    assert overview['traces'][0]['status'] == 'succeeded'
+    assert overview['traces'][0]['started_at']
+
+    # Unauthenticated requests to /sessions must be rejected
+    assert client.get('/api/v1/sessions').status_code in (401, 403)
+
+    # Create, checkpoint, and close a delivery session; verify /sessions pagination & filters
+    from memory_center.platform.continuity import checkpoint, start_session
+    started = start_session(platform, actor, ws_id, '重构支付回调幂等校验', 'payment-v2')
+    updated = checkpoint(platform, actor, started['id'], '已完成幂等键落库与单测', '补充网关集成回归', started['revision'])
+    active_list = client.get(f'/api/v1/sessions?workspace_id={ws_id}&status=active', headers=admin).json()
+    assert active_list['total'] == 1
+    assert active_list['items'][0]['id'] == started['id']
+    assert active_list['items'][0]['progress'] == '已完成幂等键落库与单测'
+    assert active_list['items'][0]['next_step'] == '补充网关集成回归'
+    assert active_list['items'][0]['topic'] == 'payment-v2'
+
+    platform.access.close(actor, started['id'], '网关与回调回归全部通过', '上线后观察告警指标')
+    closed_list = client.get(f'/api/v1/sessions?workspace_id={ws_id}&status=closed', headers=admin).json()
+    assert closed_list['total'] == 1
+    item = closed_list['items'][0]
+    assert item['status'] == 'closed'
+    assert item['outcome'] == '网关与回调回归全部通过'
+    assert item['follow_up'] == '上线后观察告警指标'
+    assert item['revision'] == updated['revision'] + 1
+
+
 def test_desktop_search_and_capture_retry(service):
     client, admin, platform, spaces = service
 

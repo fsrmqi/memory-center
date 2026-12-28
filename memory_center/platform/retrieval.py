@@ -299,6 +299,15 @@ class Retrieval:
             items.append({'chunk_id': chunk_id, 'content': row['content'][:6000],
                           'source': json.loads(row['metadata']), 'score': round(fused[chunk_id], 6),
                           'generation': index['generation'], 'workspace_id': workspace_id})
+        # Recheck evidence only for visible, bounded results from this principal.
+        evidence = {i['source']['source_id']: live[i['source']['source_id']] for i in items
+                    if live and i['source'].get('kind') == 'memory' and i['source'].get('source_id') in live}
+        if evidence:
+            self.knowledge._review(workspace_id, evidence.values())
+            for item in items:
+                note = evidence.get(item['source'].get('source_id'))
+                if note and note.get('review_reason'):
+                    item.update(freshness='STALE', review_reason=note['review_reason'])
         rerank_settings = self.store.list('rerank_model', limit=1)
         items, reranking = Reranker(rerank_settings[0] if rerank_settings else {}).rank(query, items)
         return {'state': 'FOUND' if items else 'NOT_FOUND', 'items': items[:limit], 'reranking': reranking,

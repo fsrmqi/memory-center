@@ -19,16 +19,24 @@ export interface WorkspaceVitality {
   recentTraceCount: number
 }
 
+export interface RecentTargetVisitor {
+  client: string
+  status: string
+  startedAt: string
+}
+
 export const runningWorkspaceIds = ref<Set<string>>(new Set())
 export const pendingLetters = ref<PendingLetter[]>([])
 export const vitalityByWorkspace = ref<Record<string, WorkspaceVitality>>({})
 export const activeTraceTargets = ref<string[]>([])
+export const recentVisitorByTarget = ref<Record<string, RecentTargetVisitor>>({})
 
 let refreshSequence = 0
 export function resetWorldEcosystem() {
   refreshSequence++
   runningWorkspaceIds.value = new Set()
   activeTraceTargets.value = []
+  recentVisitorByTarget.value = {}
   vitalityByWorkspace.value = {}
   pendingLetters.value = []
 }
@@ -40,17 +48,23 @@ export async function refreshWorldEcosystem(workspaces: Workspace[]) {
   const vitality: Record<string, WorkspaceVitality> = {}
   const running = new Set<string>()
   const targets: string[] = []
+  const visitors: Record<string, RecentTargetVisitor> = {}
   try {
     for (let start = 0; start < Math.max(1, active.length); start += 500) {
       const batch = active.slice(start, start + 500)
       const page = await api('/overview', 'POST', { workspace_ids: batch.map(w => w.workspace_id) })
       if (seq !== refreshSequence) return
       for (const key of page.jobs) running.add(key)
-      if (!start) for (const {workspace_id,tool} of page.traces) {
-        targets.push(workspace_id ? 'project:'+workspace_id :
+      if (!start) for (const row of page.traces) {
+        const { workspace_id, tool, client, status, started_at } = row
+        const targetId = workspace_id ? 'project:' + workspace_id :
           /knowledge|wiki/.test(tool) ? 'wiki' :
           tool.includes('skill') ? 'skills' :
-          /transport|admin|service_status|job/.test(tool) ? 'system' : 'personal')
+          /transport|admin|service_status|job/.test(tool) ? 'system' : 'personal'
+        targets.push(targetId)
+        if (!visitors[targetId] && (client || started_at)) {
+          visitors[targetId] = { client: client || 'unknown', status: status || 'succeeded', startedAt: started_at || '' }
+        }
       }
       for (const {workspace_id:id,name} of batch) {
         const item = page.projects[id]
@@ -66,6 +80,7 @@ export async function refreshWorldEcosystem(workspaces: Workspace[]) {
   } catch { return } // Keep the previous successful snapshot when temporarily offline.
   runningWorkspaceIds.value = running
   activeTraceTargets.value = targets
+  recentVisitorByTarget.value = visitors
   vitalityByWorkspace.value = vitality
   pendingLetters.value = letters
 }

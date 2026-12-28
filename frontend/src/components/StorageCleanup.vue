@@ -8,8 +8,9 @@ import { usePagination } from '../pagination'
 const props = defineProps<{ workspaceId: string }>()
 const emit = defineEmits<{ cleaned: [] }>()
 const keepHistory = ref(2), revision = ref(0), busy = ref(false), policyReady = ref(false)
+const automatic = ref(false), savedAutomatic = ref(false)
 const savedKeepHistory = ref(2)
-const policyDirty = computed(() => keepHistory.value !== savedKeepHistory.value)
+const policyDirty = computed(() => keepHistory.value !== savedKeepHistory.value || automatic.value !== savedAutomatic.value)
 const parseCache = ref(false), embeddingCache = ref(false), preview = ref<any>(null)
 const error = ref(''), message = ref('')
 const pager = usePagination<{ path: string; files: number; bytes: number }>(() => preview.value?.candidates || [])
@@ -25,7 +26,7 @@ async function load() {
   parseCache.value = false; embeddingCache.value = false; busy.value = true
   try {
     const data = await api(`/workspaces/${props.workspaceId}/storage-policy`)
-    if (seq === sequence) { keepHistory.value = data.keep_history; savedKeepHistory.value = data.keep_history; revision.value = data.revision; policyReady.value = true }
+    if (seq === sequence) { keepHistory.value = data.keep_history; savedKeepHistory.value = data.keep_history; automatic.value = savedAutomatic.value = !!data.automatic; revision.value = data.revision; policyReady.value = true }
   } catch (cause) { if (seq === sequence) error.value = cause instanceof Error ? cause.message : '加载保留策略失败' }
   finally { if (seq === sequence) busy.value = false }
 }
@@ -34,11 +35,11 @@ async function run(kind: 'save' | 'preview' | 'apply') {
   error.value = ''; message.value = ''; busy.value = true
   try {
     let data
-    if (kind === 'save') data = await api(`/workspaces/${workspace}/storage-policy`, 'PUT', { keep_history: keepHistory.value, revision: revision.value })
+    if (kind === 'save') data = await api(`/workspaces/${workspace}/storage-policy`, 'PUT', { keep_history: keepHistory.value, automatic: automatic.value, revision: revision.value })
     else if (kind === 'preview') data = await api(`/workspaces/${workspace}/storage-cleanup/preview`, 'POST', { clear_parse_cache: parseCache.value, clear_embedding_cache: embeddingCache.value })
     else data = await api(`/workspaces/${workspace}/storage-cleanup/apply`, 'POST', { preview_id: preview.value.id, revision: preview.value.revision, confirm: true })
     if (seq !== sequence) return
-    if (kind === 'save') { revision.value = data.revision; savedKeepHistory.value = data.keep_history; preview.value = null; message.value = '保留策略已保存；只在确认清理时执行。' }
+    if (kind === 'save') { revision.value = data.revision; savedKeepHistory.value = data.keep_history; automatic.value = savedAutomatic.value = !!data.automatic; preview.value = null; message.value = automatic.value ? '下次发布新索引后自动清理超额历史。' : '保留策略已保存；只在确认清理时执行。' }
     else if (kind === 'preview') { preview.value = data; pager.reset() }
     else { preview.value = null; message.value = `已清理 ${data.removed.length} 个目录，文件逻辑大小 ${size(data.freed_bytes)}。${data.status === 'partial' ? data.message : ''}`; emit('cleaned') }
   } catch (cause) {
@@ -62,8 +63,9 @@ async function confirmCleanup() {
     <summary>存储治理 · 保留策略与清理预览</summary>
     <div class="cleanup-body">
       <p class="muted">始终保护当前索引与在途任务；历史成功代际按完成时间保留。失败／未发布代际可清理。清理不删除项目、源码、Wiki、记忆或任务记录。</p>
+      <label><input v-model="automatic" type="checkbox" :disabled="busy || !policyReady">每次发布新索引后永久清理超出保留数量的成功历史索引</label>
       <div class="cleanup-toolbar"><label>额外保留历史成功代际<input v-model.number="keepHistory" type="number" min="0" max="100" :disabled="busy || !policyReady"></label><button :disabled="busy || !policyReady" @click="run('save')">保存保留策略</button><button v-if="!policyReady && !busy" @click="load">重试加载策略</button></div>
-      <p class="muted">默认保留当前索引之外的 2 个历史成功代际；保存策略不会自动删除数据，改变数量后请先保存，再预览。</p>
+      <p class="muted">默认保留当前索引之外的 2 个历史成功代际；默认仅手动清理。自动清理不会删除缓存和未识别的目录。</p>
       <div class="cleanup-options"><label><input v-model="parseCache" type="checkbox" :disabled="busy || !policyReady">同时清理解析缓存</label><label><input v-model="embeddingCache" type="checkbox" :disabled="busy || !policyReady">同时清理向量缓存</label></div>
       <p class="muted">缓存清理会增加下次索引的解析／模型开销；项目有在途任务时禁止清理缓存。</p>
       <button :disabled="busy || !policyReady || policyDirty" @click="run('preview')">{{ busy ? '处理中…' : '预览清理' }}</button>

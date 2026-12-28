@@ -166,13 +166,15 @@ def source_files_with_stats(root, *, on_directory=None):
     stack = [str(root_path)]
     while stack:
         current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                entries = list(it)
-        except OSError:
-            continue
         if on_directory is not None:
             on_directory(current)
+        try:
+            if not stat.S_ISDIR(os.lstat(current).st_mode):
+                raise CatalogError('SOURCE_CHANGED', '源码目录在扫描期间发生变化')
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise CatalogError('SOURCE_CHANGED', '无法完整扫描源码目录，保留当前索引') from exc
         subdirs = []
         file_entries = []
         for entry in entries:
@@ -186,8 +188,8 @@ def source_files_with_stats(root, *, on_directory=None):
                     if not is_ignored_dir_name(name):
                         subdirs.append((name, entry.path))
                     continue
-            except OSError:
-                continue
+            except OSError as exc:
+                raise CatalogError('SOURCE_CHANGED', '文件状态不可用，保留当前索引') from exc
             if is_generated_artifact_name(name):
                 continue
             dot = name.rfind('.')
@@ -195,8 +197,8 @@ def source_files_with_stats(root, *, on_directory=None):
                 continue
             try:
                 st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise CatalogError('SOURCE_CHANGED', '文件状态不可用，保留当前索引') from exc
             if not stat.S_ISREG(st.st_mode):
                 continue
             file_entries.append((name, Path(entry.path), st))
@@ -466,8 +468,9 @@ def _digest_with_stat_cache(
 def _recheck_source(root, limits, cache, expected):
     # Entries visited early in the walk may have changed before it finishes.
     # Re-stat after enumeration, retaining cached hashes for stable files.
-    digests, updated = _digest_with_stat_cache(scan_source_files(root, limits), cache)
-    if digests != expected:
+    files = scan_source_files(root, limits)
+    digests, updated = _digest_with_stat_cache(files, cache)
+    if len(files) != len(digests) or digests != expected:
         raise CatalogError('SOURCE_CHANGED', '源码在索引期间发生变化，未发布索引；请手动重试')
     return updated
 
@@ -598,6 +601,16 @@ class JavaFacts:
         return self.backing.put(*key, value=value) if self.backing else key in self.local
 
 
+def _timing_budget(measurements, plan):
+    changes = sum(plan.get(key, 0) for key in ('added_files', 'modified_files', 'deleted_files'))
+    elapsed = round(sum(measurements['phase_ms'].values()), 2)
+    measurements['measured_ms'] = elapsed
+    if plan.get('fast_path') or plan['mode'] == 'incremental':
+        target = 2000 if plan.get('fast_path') else 5000 if changes <= 1 else 10000 if changes <= 10 else 30000
+        measurements.update(target_ms=target, over_budget=elapsed > target)
+    return measurements
+
+
 def run_index(data_dir, database_url, workspace, job_id, limits=None, file_workers=0):
     """子进程内装配旧事实引擎；派生 YAML 位于新服务 generation，绝不读源码旧配置。
 
@@ -704,7 +717,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                                embedding_settings_revision=settings['revision'], embedding_profile=profile,
                                detail='已更新知识，复用代码索引' if refresh else '源码、知识与配置均无变化，已零拷贝复用当前生效索引')
                 phases.mark('knowledge' if refresh else 'recheck')
-                summary['measurements'] = phases.result()
+                summary['measurements'] = _timing_budget(phases.result(), incremental)
                 if refresh:
                     _publish_knowledge_change(store, workspace, job_id, active_index, chunks, wiki_sig,
                                               knowledge_sig, mode, profile, settings, summary)
@@ -730,7 +743,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         # Only an identical, healthy baseline with embeddings off is eligible.
         delta_paths = ()
         if (not database_url and planned and planned['mode'] == 'incremental'
-                and not planned['added_files'] and not planned['deleted_files']
+                and len(fast_digests) == len(files)
                 and 0 < len(planned['changed_paths']) <= 100
                 and previous.get('config') == curr_manifest.get('config')
                 and active_index.get('embedding_mode') == 'off'
@@ -741,7 +754,8 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             delta_paths = planned['changed_paths']
             source_digests = fast_digests.copy()
             new_stat_cache = fast_stat.copy()
-        chunk_files = [root / rel for rel in delta_paths] if delta_paths else files
+        # Deleted sources still participate in the publishing transaction, never in reads.
+        chunk_files = [root / rel for rel in delta_paths if rel in curr_manifest['files']] if delta_paths else files
         report('chunking', 0, len(chunk_files))
         for number, path in enumerate(chunk_files, 1):
             try:
@@ -749,9 +763,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
                 text = path.read_text(encoding='utf-8', errors='replace')
                 st_after = path.stat()
             except OSError:
-                if delta_paths:
-                    raise CatalogError('SOURCE_CHANGED', '源码文件已变化，未发布索引') from None
-                continue
+                raise CatalogError('SOURCE_CHANGED', '源码文件已变化或不可读，未发布索引') from None
             relative = path.relative_to(root).as_posix()
             # 内容 sha256 在这里算一次就够：解析阶段（通用结构 + Java 专用）直接复用，
             # 同一份源码不再被「切块」与「解析」各读一遍、各算一次哈希。
@@ -770,7 +782,9 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         from memory_center.platform.code_graph import publish_code_graph
         svc_by_name = {s.name: s for s in services}
         java_targets: dict[str, tuple[str, str]] = {}
-        pending_java = {str(path) for path in chunk_files} if delta_paths else None
+        # A topology change needs global resolution, including previously unresolved references.
+        topology = bool(delta_paths and (planned['added_files'] or planned['deleted_files']))
+        pending_java = {str(path) for path in chunk_files} if delta_paths and not topology else None
         for svc_name, svc_paths in owned_by_service.items():
             svc_obj = svc_by_name.get(svc_name)
             if svc_obj is None:
@@ -844,6 +858,15 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         if metadata_only:
             record_verified_graph(directory)
         inc_summary.update(metadata_only=metadata_only, chunk_files=len(chunk_files), chunk_delta=bool(delta_paths))
+        if incremental['mode'] == 'incremental':
+            inc_summary['sample_paths'] = incremental['changed_paths'][:12]
+        if delta_paths:
+            from collections import Counter
+            old, new = previous['files'], curr_manifest['files']
+            removed = Counter(old[k]['hash'] for k in delta_paths if k not in new)
+            added = Counter(new[k]['hash'] for k in delta_paths if k not in old)
+            inc_summary.update(moved_candidates=sum((added & removed).values()),
+                               replaced_sources=len(delta_paths), global_resolution=topology)
         store.update('job', job_id, {'incremental': inc_summary})
         report('services', 0, None, 'services', f'复用 {len(incremental["reused_services"])} 个服务，分析 {len(affected)} 个服务')
         if incremental['mode'] != 'unchanged' and not metadata_only:
@@ -990,7 +1013,7 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
         post_publish_ms['health_budget'] = round((time.monotonic() - t_budget) * 1000, 1)
         # 只在发布成功后维护缓存：失败或取消的索引不应改动跨代际的缓存目录。
         phases.mark('publish')
-        tail_updates = {'post_publish_ms': post_publish_ms, 'measurements': phases.result()}
+        tail_updates = {'post_publish_ms': post_publish_ms, 'measurements': _timing_budget(phases.result(), inc_summary)}
         if budget_warnings:
             tail_updates['budget_warnings'] = budget_warnings
         if cache_budget:
@@ -1002,6 +1025,14 @@ def run_index(data_dir, database_url, workspace, job_id, limits=None, file_worke
             tail_updates['embedding_cache'] = {'budget_bytes': embedding_budget, **enforce_budget(embedding_cache_root, embedding_budget)}
             post_publish_ms['embedding_cache_enforce'] = round((time.monotonic() - t_ec) * 1000, 1)
         post_publish_ms['total'] = round((time.monotonic() - t_pub) * 1000, 1)
+        from memory_center.platform.storage_maintenance import retire_history
+        try:
+            retirement = retire_history(store, wid, job_id)
+            if retirement is not None:
+                tail_updates['retention'] = retirement
+        except Exception:
+            # A maintenance failure must never roll back a published generation.
+            tail_updates['retention'] = {'error': '历史索引清理未完成，请检查存储治理'}
         store.update('job', job_id, tail_updates)
     except Exception as exc:
         current = store.get('job', job_id)

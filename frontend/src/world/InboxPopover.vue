@@ -45,7 +45,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="wrapEl" class="inbox-wrap">
+  <div v-if="open || pendingLetters.length" ref="wrapEl" class="inbox-wrap">
     <button
       type="button"
       class="inbox-trigger"

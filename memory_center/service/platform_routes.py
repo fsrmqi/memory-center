@@ -25,6 +25,7 @@ class OverviewInput(Input):
 
 
 class StoragePolicyInput(Input):
+    automatic: bool = Field(default=False, strict=True)
     keep_history: int = Field(ge=0, le=100, strict=True)
     revision: int = Field(ge=0)
 
@@ -253,7 +254,7 @@ def platform_router(*, personal=False):
 
     @router.put('/workspaces/{workspace_id}/storage-policy')
     def configure_storage(workspace_id: WorkspaceID, body: StoragePolicyInput, request: Request):
-        return StorageMaintenance(scoped(request, workspace_id, True)).configure(workspace_id, body.keep_history, body.revision)
+        return StorageMaintenance(scoped(request, workspace_id, True)).configure(workspace_id, body.keep_history, body.revision, body.automatic)
 
     @router.post('/workspaces/{workspace_id}/storage-cleanup/preview')
     def preview_storage(workspace_id: WorkspaceID, body: StoragePreviewInput, request: Request):
@@ -603,6 +604,12 @@ def platform_router(*, personal=False):
         result = service.store.update(kind, record_id, {'status': body.status}, body.revision)
         service.store.audit('admin', kind + '.state', workspace_id, record_id)
         return result
+
+    @router.get('/sessions')
+    def sessions(request: Request, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=50),
+                 workspace_id: str = Query('', max_length=100), status: Literal['', 'active', 'closed'] = ''):
+        from memory_center.platform.overview import list_sessions
+        return list_sessions(platform(request), workspace_id=workspace_id, status=status, page=page, page_size=page_size)
 
     @router.get('/call-traces')
     def call_traces(request: Request, page: int = Query(1,ge=1), page_size: int = Query(20,ge=1,le=50),

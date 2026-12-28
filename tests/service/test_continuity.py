@@ -191,3 +191,28 @@ def test_no_implicit_context_grants(tmp_path):
         ctx = success(invoke(c, agent, "assistant_record", "context", tag="case"))
         assert ctx["records"] and not ctx["todos"] and not ctx["knowledge"]
         assert invoke(c, agent, "assistant_knowledge", "list")["isError"]
+
+
+def test_automatic_context_scoped_directory_and_handoff(tmp_path):
+    with TestClient(create_service_app(ServiceConfig(tmp_path / 'data')), base_url='http://localhost') as c:
+        wid = workspace(c, tmp_path, 'first')
+        a, b = mcp_connect(c), mcp_connect(c)
+        root = tmp_path / 'first'
+        (root / '.git').mkdir()
+        head = root / '.git' / 'HEAD'
+        head.write_text('ref: refs/heads/main\n')
+        task = dict(intent='检查订单', topic='order')
+        first = success(call(c, a, 'mc_start', task))
+        assert first['workspace_id'] == wid and first['initial_state']['branch'] == 'main'
+        workspace(c, tmp_path, 'second')
+        assert call(c, a, 'mc_start', task)['isError']
+        args = dict(task, cwd=str(root))
+        other = success(call(c, b, 'mc_start', args))
+        assert other['context']['possible_overlap'][0]['session_id'] == first['id']
+        head.write_text('ref: refs/heads/next\n')
+        closed = success(call(c, a, 'mc_close', dict(session_id=first['id'], outcome='checked', next_step='验证调用方')))
+        assert closed['observed_changes']['branch_changed']
+        ctx = success(call(c, b, 'mc_start', args))['context']
+        assert ctx['next_steps'] == ['验证调用方'] and ctx['current_state']['branch'] == 'next'
+        inherited = success(call(c, b, 'mc_start', dict(workspace_id=wid, intent='继续上次的工作')))
+        assert inherited['topic'] == 'order' and inherited['context']['next_steps'] == ['验证调用方']

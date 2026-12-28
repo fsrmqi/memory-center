@@ -170,3 +170,29 @@ def test_details_check_reuses_result_and_never_enqueues(service):
     result = platform.jobs.source_sync.check(wid, manual=True, inspect_only=True, stamp=time.time()+600)
     assert result['checked_at'] == checked['checked_at']
     assert not platform.jobs.pending()
+
+
+def test_burst_delays_only_one_scan_and_keeps_poll_deadline(service, monkeypatch):
+    from memory_center.platform import project_sync
+    _, _, platform, spaces = service
+    sync, wid = platform.jobs.source_sync, spaces[0]['workspace_id']
+    enable(platform, wid)
+    platform.jobs.stopping = False
+    seen = []
+    monkeypatch.setattr(sync, 'check', lambda wid, **kw: seen.append(wid) or {'state':'current'})
+    class Hint:
+        def changed(self):
+            return True
+        def close(self):
+            pass
+    sync.watchers[wid] = Hint()
+    sync.due[wid] = 110
+    clock = [100]
+    monkeypatch.setattr(project_sync.time, 'time', lambda: clock[0])
+    sync.tick()
+    clock[0] += 1
+    sync.tick()
+    assert not seen
+    clock[0] += 1
+    sync.tick()
+    assert seen == [wid]

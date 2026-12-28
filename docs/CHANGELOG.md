@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## 6.0.0b37 — 增量维护、工作接续与记忆复核 / Incremental maintenance and continuity
+
+- SQLite 关闭向量且基线可复用时，最多 100 条变化路径可按来源替换分块，覆盖新增、删除、移动。新增或删除文件时仍全局解析关系。SQLite with embeddings off can replace chunks for up to 100 changed paths on a compatible baseline. File additions and removals still trigger global resolution.
+- 会话增加可选目录选择、工作重叠提示、索引变化摘要和未完成事项。Sessions support optional directory selection, possible overlap, index changes and follow-ups.
+- 项目记忆按主体及来源证据去重，代码变化时提示复核。重复写入可能返回已有记录及原修订号。Repeated writes can return the original record and revision. Linked code changes prompt verification.
+- 两种视图都可按来源筛选结果。存储策略增加默认关闭的历史索引自动清理。Both views filter results by source. Automatic history retention is opt-in.
+
 ## 6.0.0b36 — 索引发布复查与搜索直达 / Index validation and search details
 
 - 无变化和增量任务在最终枚举结束后独立复查文件状态。发现源码变化时保留当前索引。Both paths recheck file metadata after enumeration and keep the active index on a source change.
