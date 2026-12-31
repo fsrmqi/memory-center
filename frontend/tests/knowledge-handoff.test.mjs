@@ -134,3 +134,62 @@ test('寻脉在两种视图共用来源定位，保留同名项目结果的文�
     assert.equal(searchDestination({source},'').personalView,view)
   }
 })
+
+test('主题模式默认跟随系统并实时响应 prefers-color-scheme 变化', async t => {
+  const listeners = new Set()
+  const mq = {
+    matches: true,
+    addEventListener: (_type, cb) => listeners.add(cb),
+    removeEventListener: (_type, cb) => listeners.delete(cb),
+  }
+  const store = new Map()
+  const attrs = new Map()
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: k => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+      removeItem: k => store.delete(k),
+    },
+  })
+  globalThis.window = { matchMedia: () => mq }
+  globalThis.document = {
+    documentElement: { dataset: {}, style: {} },
+    head: { appendChild() {} },
+    querySelectorAll: () => [{ setAttribute: (k, v) => attrs.set(k, v), removeAttribute: k => attrs.delete(k) }],
+    createElement: () => ({ setAttribute() {}, name: '', content: '' }),
+  }
+  t.after(() => {
+    globalThis.window = prevWindow
+    globalThis.document = prevDocument
+    if (prevStorage) Object.defineProperty(globalThis, 'localStorage', prevStorage)
+    else delete globalThis.localStorage
+  })
+
+  const theme = await server.ssrLoadModule('/src/world/themeMode.ts')
+  assert.equal(theme.themePreference.value, 'system')
+  assert.equal(theme.astralMode.value, true)
+  assert.equal(globalThis.document.documentElement.dataset.mcTheme, 'astral')
+  assert.equal(globalThis.document.documentElement.dataset.mcThemeMode, 'system')
+  assert.equal(attrs.get('content'), '#08101b')
+
+  mq.matches = false
+  for (const cb of listeners) cb({ matches: false })
+  await Promise.resolve()
+  assert.equal(theme.astralMode.value, false)
+  assert.equal(globalThis.document.documentElement.dataset.mcTheme, 'celadon')
+  assert.equal(attrs.get('content'), '#efe8d5')
+
+  theme.setThemePreference('dark')
+  await Promise.resolve()
+  assert.equal(theme.astralMode.value, true)
+  assert.equal(store.get('mc.theme.preference.v1'), 'dark')
+  assert.equal(globalThis.document.documentElement.dataset.mcThemeMode, 'dark')
+
+  theme.cycleThemePreference()
+  assert.equal(theme.themePreference.value, 'system')
+  assert.equal(theme.astralMode.value, false)
+})

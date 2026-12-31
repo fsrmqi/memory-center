@@ -6,6 +6,7 @@ import { api, action } from '../api'
 import Pagination from './Pagination.vue'
 import { usePagination } from '../pagination'
 import MarkdownView from './MarkdownView.vue'
+import DetailDialog from './DetailDialog.vue'
 const sources=ref<any[]>([]),suggested=ref<string[]>([]),items=ref<any[]>([]),page=ref(1),pageSize=ref(10),pages=ref(1),total=ref(0),filter=ref(''),applied=ref(''),status=ref(''),sourceId=ref(''),busy=ref(false),scanResult=ref<any>(null),viewed=ref<any>(null)
 const sourcePager=usePagination(()=>sources.value)
 const form=ref(false),dialog=ref<HTMLDialogElement|null>(null),editing=ref<any>(null),name=ref(''),root=ref(''),enabled=ref(false),depth=ref(4)
@@ -32,8 +33,14 @@ onMounted(()=>run(async()=>{await loadSources();await load()}))
    <div v-if="items.length" class="table-wrap"><table><thead><tr><th>Skill</th><th>来源</th><th>本服务状态</th><th>操作</th></tr></thead><tbody><tr v-for="item in items" :key="item.id"><td><h3>{{item.name}}</h3><p class="muted skill-description">{{item.description}}</p></td><td><span>{{item.source_name}}</span><p class="mono">{{item.relative_path}}</p></td><td><span class="badge">{{!item.source_enabled?'目录已暂停':item.status==='enabled'?'已启用':item.status==='missing'?'源文件缺失':'已停用'}}</span></td><td class="actions"><button @click="read(item)" :disabled="busy||!item.source_enabled||item.status==='missing'">查看</button><button @click="toggle(item)" :disabled="busy||(!item.source_enabled&&item.status!=='enabled')||item.status==='missing'">{{item.status==='enabled'?'停用':'启用'}}</button></td></tr></tbody></table></div>
    <p v-else-if="sources.length" class="empty">{{applied||sourceId||status?'没有匹配的 Skill，请调整筛选条件。':'还没有发现 Skill。可以扫描已启用的目录。'}}</p>
    <Pagination v-if="total" :page="page" :page-size="pageSize" :total="total" :pages="pages" label="发现 Skill" :busy="busy" @change="run(()=>load($event))" @size="pageSize=$event;run(()=>load(1))"/>
-   <div v-if="viewed" class="discovered-reader"><div class="panel-heading"><div><h2>{{viewed.name}}</h2><p class="muted">{{viewed.source_name}} · {{viewed.relative_path}}</p></div><button @click="viewed=null">关闭</button></div><p class="muted" v-if="viewed.footprint">正文 {{viewed.footprint.characters}} 字符 · 约 {{viewed.footprint.estimated_tokens}} Token（按字符数估算，非宿主实际用量）</p><MarkdownView :content="viewed.body"/></div>
   </div>
  </section>
+ <DetailDialog :open="Boolean(viewed)" :title="viewed?.name||'Skill 详情'" :subtitle="viewed?`${viewed.source_name} · ${viewed.relative_path}`:''" size="lg" @close="viewed=null">
+  <div v-if="viewed" class="discovered-dialog-body">
+   <p class="muted" v-if="viewed.footprint">正文 {{viewed.footprint.characters}} 字符 · 约 {{viewed.footprint.estimated_tokens}} Token（按字符数估算，非宿主实际用量）</p>
+   <MarkdownView :content="viewed.body"/>
+  </div>
+ </DetailDialog>
  <dialog v-if="form" ref="dialog" @cancel.prevent="closeForm"><form @submit.prevent="save"><h2>{{editing?'配置扫描目录':'添加扫描目录'}}</h2><label>目录名称<input v-model="name" required maxlength="120" placeholder="例如：共享 Skill"></label><label>目录绝对路径<input v-model="root" required :readonly="!!editing" placeholder="/skills/shared"></label><p class="muted">容器运行时填写挂载后的路径；支持按设定深度查找 SKILL.md，不跟随符号链接。{{suggested.length?'可用发布目录：'+suggested.join('、'):''}}</p><label>扫描深度<input type="number" v-model.number="depth" min="0" max="8" required></label><label class="check"><input type="checkbox" v-model="enabled">启用此目录的手动扫描与 Skill 提供</label><p class="muted">新发现内容默认停用；内容变化后重新扫描会停用该 Skill，需要重新审阅启用。</p><div class="dialog-actions"><button type="button" @click="closeForm">取消</button><button class="primary" :disabled="busy">保存扫描目录</button></div></form></dialog>
 </template>
+<style scoped>.discovered-dialog-body :deep(.markdown-body){padding:4px 0 0}.discovered-dialog-body>p{margin:0 0 10px}</style>

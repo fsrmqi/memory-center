@@ -6,6 +6,24 @@ from collections import defaultdict
 
 from memory_center.platform.wiki_sources import WikiSources
 
+_CONFLICT_CUES = ('冲突', '矛盾', '过期', '失效', '替换', '变更', 'conflict', 'stale', 'deprecated', 'breaking')
+_HIGH_SIGNAL_CUES = ('决策', '规范', '规则', '根因', '故障', '踩坑', '注意', '必须', '禁止', 'decision', 'rule', 'root cause', 'incident')
+
+
+def letter_priority(item: dict) -> int:
+    """Rank pending memory letters so conflicts and high-signal decisions surface first."""
+    text = f"{item.get('title') or ''} {item.get('content') or ''}".lower()
+    score = 0
+    if item.get('review_reason'):
+        score += 40
+    if any(cue in text for cue in _CONFLICT_CUES):
+        score += 30
+    if any(cue in text for cue in _HIGH_SIGNAL_CUES):
+        score += 20
+    if item.get('refs') or item.get('evidence'):
+        score += 10
+    return score
+
 
 def overview_data(service, workspace_ids):
     allowed = service.catalog.workspace_versions(active_only=True)
@@ -61,9 +79,15 @@ def overview_data(service, workspace_ids):
                     ) AS pos FROM records WHERE kind='memory' AND {status}='pending'
                     AND workspace_id IN ({params})
                 ) ranked ON r.id=ranked.id WHERE ranked.pos<=5 ORDER BY ranked.pos""", pending).fetchall()
+            scored = []
             for row in rows:
                 key, item = row[0], json.loads(row[1])
-                projects[key]['letters'].append({k: item.get(k) for k in ('id', 'title', 'content', 'revision')})
+                entry = {k: item.get(k) for k in ('id', 'title', 'content', 'revision')}
+                scored.append((key, letter_priority(item), entry))
+            for key in pending:
+                items_for_key = [item for item in scored if item[0] == key]
+                items_for_key.sort(key=lambda pair: -pair[1])
+                projects[key]['letters'].extend(pair[2] for pair in items_for_key)
     return dict(projects=projects, jobs=sorted(set(jobs)), traces=traces)
 
 

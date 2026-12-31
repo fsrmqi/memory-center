@@ -3,7 +3,12 @@ import {readDraft,removeDraft} from './drafts'
 import {confirmAction} from './confirmation'
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { WorldDrawerTarget } from './world/biomes/types'
-import { astralMode, toggleAstralTheme } from './world/themeMode'
+import { astralMode, setThemePreference, themePreference, type ThemePreference } from './world/themeMode'
+const themeOptions: { id: ThemePreference; label: string; title: string }[] = [
+  { id: 'system', label: '自动', title: '跟随系统浅色／深色外观' },
+  { id: 'light', label: '浅色', title: '青绿宣纸（浅色）' },
+  { id: 'dark', label: '深色', title: '星宿宣墨（深色）' },
+]
 import GlobalOmnibar from './components/GlobalOmnibar.vue'
 import InboxPopover from './world/InboxPopover.vue'
 import { refreshWorldEcosystem, resetWorldEcosystem } from './world/data/worldStore'
@@ -22,6 +27,7 @@ import Knowledge from './components/Knowledge.vue'
 import WikiSources from './components/WikiSources.vue'
 import Settings from './components/Settings.vue'
 import { personalOnly, clearFeedback, noteSession, token, api, action, failure, notice, undoAction, type Workspace } from './api'
+import { startEventStream, stopEventStream } from './events'
 import './theme.css'
 import './style.css'
 import './motion.css'
@@ -124,8 +130,8 @@ function exitWorld(target?: WorldDrawerTarget) {
 watch(selected,id=>{rememberRoute({workspace:id});acceptedHash=window.location.hash})
 function rememberAccepted(){acceptedHash=window.location.hash}
 onMounted(()=>{window.addEventListener('hashchange',restoreRoute);window.addEventListener('mc:route-state',rememberAccepted);window.addEventListener('keydown',handleGlobalShortcut)})
-onUnmounted(()=>{window.removeEventListener('hashchange',restoreRoute);window.removeEventListener('mc:route-state',rememberAccepted);window.removeEventListener('keydown',handleGlobalShortcut)})
-async function login(){busy.value=true;token.value=pending.value;noteSession.value=crypto.randomUUID();await action(async()=>{await refresh();authenticated.value=true;pending.value=''},'已连接管理服务');if(!authenticated.value)token.value='';busy.value=false}
+onUnmounted(()=>{window.removeEventListener('hashchange',restoreRoute);window.removeEventListener('mc:route-state',rememberAccepted);window.removeEventListener('keydown',handleGlobalShortcut);stopEventStream()})
+async function login(){busy.value=true;token.value=pending.value;noteSession.value=crypto.randomUUID();await action(async()=>{await refresh();authenticated.value=true;pending.value='';startEventStream()},'已连接管理服务');if(!authenticated.value)token.value='';busy.value=false}
 async function logout(){
   if(!await canLeave())return
   const key='mc:world:note:'+noteSession.value
@@ -134,6 +140,7 @@ async function logout(){
   noteSession.value=''
   omniOpen.value=false
   inboxOpen.value=false
+  stopEventStream()
   resetWorldEcosystem()
   clearFeedback()
   activities.value=[]
@@ -151,6 +158,7 @@ async function connect() {
     if (status.value.auth_mode==='local') {
       await refresh()
       authenticated.value=true
+      startEventStream()
       if (section.value !== 'world') void refreshWorldEcosystem(workspaces.value)
     }
     connectionState.value='ready'
@@ -176,6 +184,10 @@ details.nav-group button { width: 100%; }
 .sub-strip button { padding: 6px 13px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-secondary); font-size: 13px; cursor: pointer; }
 .sub-strip button.current { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; font-weight: 600; }
 .header-controls { display: flex; align-items: center; gap: 8px; }
+.theme-switch { display: inline-flex; align-items: center; padding: 2px; border-radius: 999px; border: 1px solid var(--line-control); background: var(--surface-alt); gap: 1px; }
+.theme-switch button { border: 0; border-radius: 999px; padding: 3px 9px; font-size: 11.5px; font-weight: 500; background: transparent; color: var(--muted); line-height: 1.4; }
+.theme-switch button:hover:not(.active) { color: var(--ink); background: transparent; }
+.theme-switch button.active, .theme-switch button.active:hover { background: var(--surface-raised); color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px color-mix(in srgb, var(--overlay-shadow) 45%, transparent); }
 .theme-pill { border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 600; border: 1px solid var(--line-control); background: var(--surface); color: var(--ink-secondary); }
 .theme-pill.world-jump { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
 .shortcut-hint { margin-left: auto; font-size: 11px; opacity: 0.65; font-family: ui-monospace, SFMono-Regular, monospace; }
@@ -189,7 +201,7 @@ details.nav-group button { width: 100%; }
 }
 .message { pointer-events: none; z-index: 60; }
 .message button { pointer-events: auto; }
-.world-connecting { position: fixed; inset: 0; display: grid; place-items: center; background: #e6dcc5; color: #263e36; font-size: 14px; letter-spacing: 0.04em; }
+.world-connecting { position: fixed; inset: 0; display: grid; place-items: center; background: var(--surface-alt); color: var(--ink); font-size: 14px; letter-spacing: 0.04em; }
 @media (max-width: 700px) {
   aside { position: relative; z-index: 9; }
   aside > nav { flex-wrap: wrap; overflow: visible; }
@@ -245,7 +257,7 @@ details.nav-group button { width: 100%; }
   <div><h1>无法连接 Memory Center</h1><p>请检查服务是否已启动。</p></div>
   <button class="primary" @click="connect">重新连接</button>
 </section>
-<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">山水书院</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><div class="header-controls"><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':section==='document'?'个人与全局检索':'全局管理'}}</span><InboxPopover v-model:open="inboxOpen" :workspaces="workspaces" variant="header"/><button type="button" class="theme-pill" @click="toggleAstralTheme">{{astralMode?'✦ 星宿宣墨':'⛰ 青绿宣纸'}}</button><button type="button" class="theme-pill world-jump" @click="enterWorld">返回 3D 山水</button>
+<template v-else-if="!authenticated"><div class="page-title"><div><h1>连接管理服务</h1><p>输入本机服务的管理员令牌，管理项目与知识空间。</p></div></div><form class="form-panel login" @submit.prevent="login"><label>管理员令牌<input type="password" v-model="pending" autocomplete="off" required aria-label="管理员令牌"></label><p class="muted">令牌位于服务数据目录的 admin-token 文件。仅保存在当前页面内存中，刷新后需重新输入。</p><button class="primary" :disabled="busy">{{busy?'正在连接…':'连接'}}</button></form></template><template v-else><div class="app-header"><div><span class="header-brand">山水书院</span><span class="header-divider">/</span><span>{{sectionLabel}}</span></div><div class="header-controls"><span class="scope-pill">{{projectScoped?'项目空间':section==='personal'?'个人空间':section==='document'?'个人与全局检索':'全局管理'}}</span><InboxPopover v-model:open="inboxOpen" :workspaces="workspaces" variant="header"/><div class="theme-switch" role="radiogroup" aria-label="界面外观"><button v-for="opt in themeOptions" :key="opt.id" type="button" role="radio" :aria-checked="themePreference===opt.id" :class="{active:themePreference===opt.id}" :title="opt.id==='system'?`${opt.title}（当前：${astralMode?'深色':'浅色'}）`:opt.title" @click="setThemePreference(opt.id)">{{opt.label}}</button></div><button type="button" class="theme-pill world-jump" @click="enterWorld">返回 3D 山水</button>
   <details class="recent-activities" v-if="activities.length" @toggle="activityOpen=($event.target as HTMLDetailsElement).open">
     <summary>后台活动 · {{activities.length}}</summary>
     <div v-if="activityOpen" class="activity-panel">

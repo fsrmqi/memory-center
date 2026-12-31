@@ -41,3 +41,35 @@ test('后台任务适配 6.0.0b30 的调度阶段、零拷贝复用、解析性�
   assert.match(jobs, /budget_warnings/)
   assert.match(jobs, /service_metrics/)
 })
+
+test('调用监控、后台任务与 Skill 详情统一使用弹窗而非表格下方展开', () => {
+  const traces = readFileSync(new URL('../src/components/CallTraces.vue', import.meta.url), 'utf8')
+  const skills = readFileSync(new URL('../src/components/Skills.vue', import.meta.url), 'utf8')
+  const discovery = readFileSync(new URL('../src/components/SkillDiscovery.vue', import.meta.url), 'utf8')
+  const dialog = readFileSync(new URL('../src/components/DetailDialog.vue', import.meta.url), 'utf8')
+
+  for (const source of [traces, jobs, skills, discovery]) {
+    assert.match(source, /import DetailDialog from '\.\/DetailDialog\.vue'/)
+    assert.match(source, /<DetailDialog\b/)
+  }
+  assert.doesNotMatch(traces, /scrollIntoView/)
+  assert.doesNotMatch(traces, /<section v-if="detail" class="trace-detail">/)
+  assert.doesNotMatch(jobs, /scrollIntoView/)
+  assert.doesNotMatch(jobs, /<section v-if="detail" ref="detailPanel"/)
+  assert.doesNotMatch(skills, /<section v-if="viewed" class="form-panel skill-panel">/)
+  assert.doesNotMatch(skills, /<section v-if="result" class="form-panel skill-panel">/)
+  assert.doesNotMatch(discovery, /class="discovered-reader"/)
+  assert.match(dialog, /showModal\(\)/)
+  assert.match(dialog, /@cancel\.prevent="requestClose"/)
+})
+
+test('主题配置与样式默认支持跟随系统浅色／深色外观', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('../src/theme.css', import.meta.url), 'utf8')
+  const app = readFileSync(new URL('../src/App.vue', import.meta.url), 'utf8')
+  assert.match(html, /prefers-color-scheme: dark/)
+  assert.match(html, /name="theme-color"/)
+  assert.match(css, /@media \(prefers-color-scheme: dark\)/)
+  assert.match(app, /role="radiogroup" aria-label="界面外观"/)
+  assert.doesNotMatch(app, /background: #e6dcc5/)
+})

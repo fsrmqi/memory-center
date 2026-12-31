@@ -9,6 +9,7 @@ export interface TraceRecord {
   finished_at?: string
   duration_ms?: number
   error_code?: string
+  http_status?: number
   caller?: {
     client_version?: string
     identity_assurance?: string
@@ -197,18 +198,56 @@ export function diagnoseTransportErrors(traces: TraceRecord[]): TransportDiagnos
     t => t.tool === 'mcp.transport' && (t.status === 'rejected' || t.status === 'failed')
   )
   if (bad.length < 2) return null
-  const code = bad[0].error_code || 'MCP_HTTP_ERROR'
-  if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
+  const first = bad[0]
+  const code = first.error_code || 'MCP_HTTP_ERROR'
+  const status = first.http_status
+  const statusTag = status ? `HTTP ${status} / ${code}` : code
+  if (status === 401 || code === 'UNAUTHORIZED' || code === 'FORBIDDEN') {
     return {
       count: bad.length,
       code,
-      message: `检测到 ${bad.length} 次 MCP 鉴权被拒（${code}）：请检查客户端 Bearer 令牌或凭据范围。`,
+      message: `检测到 ${bad.length} 次 MCP 鉴权被拒（${statusTag}）：请检查客户端 Bearer 令牌或凭据范围。`,
+    }
+  }
+  if (status === 403 || code === 'REQUEST_REJECTED') {
+    return {
+      count: bad.length,
+      code,
+      message: `检测到 ${bad.length} 次 MCP 请求被拒绝（${statusTag}）：通常是 Host / Origin 校验未通过或访问权限受限。`,
+    }
+  }
+  if (status === 404 || code === 'SESSION_OR_PATH_NOT_FOUND') {
+    return {
+      count: bad.length,
+      code,
+      message: `检测到 ${bad.length} 次 MCP 路径或会话不存在（${statusTag}）：常见于服务重启后客户端复用旧 mcp-session-id，或入口地址未以 /mcp 结尾。`,
+    }
+  }
+  if (status === 400 || code === 'BAD_REQUEST') {
+    return {
+      count: bad.length,
+      code,
+      message: `检测到 ${bad.length} 次 MCP 请求格式异常（${statusTag}）：请检查客户端协议头或请求体。`,
+    }
+  }
+  if (status === 406 || code === 'UNSUPPORTED_ACCEPT') {
+    return {
+      count: bad.length,
+      code,
+      message: `检测到 ${bad.length} 次 MCP 协商头缺失（${statusTag}）：请确保请求包含 Accept: application/json, text/event-stream。`,
+    }
+  }
+  if (typeof status === 'number' && status >= 500) {
+    return {
+      count: bad.length,
+      code,
+      message: `检测到 ${bad.length} 次 MCP 服务端异常（${statusTag}）：请查看服务日志排查具体报错。`,
     }
   }
   return {
     count: bad.length,
     code,
-    message: `检测到 ${bad.length} 次 MCP 握手异常（${code}）：通常是客户端填错了入口路径，请确认地址以 /mcp 结尾。`,
+    message: `检测到 ${bad.length} 次 MCP 传输异常（${statusTag}）：请核对入口地址（/mcp），或让客户端重新建立会话。`,
   }
 }
 

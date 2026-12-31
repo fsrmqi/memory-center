@@ -3,10 +3,12 @@ import contextvars
 import hashlib
 import json
 import math
+import os
 import re
+import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from memory_center.core.foundation.catalog import CatalogError
@@ -50,10 +52,32 @@ def span(name):
         row['finished_at']=now()
 
 
+def _env_nonneg_int(name, default):
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+DEFAULT_RETENTION_DAYS = 30
+DEFAULT_MAX_RECORDS = 10000
+_PRUNE_INTERVAL_WRITES = 100
+_PRUNE_INTERVAL_SECONDS = 3600
+
+
 class CallTraces:
-    def __init__(self, store):
+    def __init__(self, store, *, retention_days=None, max_records=None):
         self.store,self.db=store,store.db
         self.dropped=0
+        self.on_event=None
+        self.retention_days = _env_nonneg_int('MEMORY_CENTER_TRACE_RETENTION_DAYS', DEFAULT_RETENTION_DAYS) if retention_days is None else max(0, int(retention_days))
+        self.max_records = _env_nonneg_int('MEMORY_CENTER_TRACE_MAX_RECORDS', DEFAULT_MAX_RECORDS) if max_records is None else max(0, int(max_records))
+        self._prune_lock = threading.Lock()
+        self._writes_since_prune = 0
+        self._last_prune_at = 0.0
         with self.db.connection(True) as db:
             db.execute('''CREATE TABLE IF NOT EXISTS mcp_calls (
                 id TEXT PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT,
@@ -67,6 +91,54 @@ class CallTraces:
                 value=json.loads(row[0]);value.update(status='interrupted',finished_at=now(),error_code='SERVICE_RESTARTED')
                 value['duration_ms']=max(0,(datetime.now(timezone.utc)-datetime.fromisoformat(value['started_at'])).total_seconds()*1000)
                 self._put(db,value)
+            self._prune_locked(db)
+        self._last_prune_at = time.monotonic()
+
+    def _prune_locked(self, db):
+        removed = 0
+        if self.retention_days > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=self.retention_days)).isoformat()
+            cur = db.execute("DELETE FROM mcp_calls WHERE status!='running' AND started_at<?", (cutoff,))
+            removed += max(0, cur.rowcount or 0)
+        if self.max_records > 0:
+            row = db.execute(
+                'SELECT started_at,id FROM mcp_calls ORDER BY started_at DESC,id DESC LIMIT 1 OFFSET ?',
+                (self.max_records - 1,),
+            ).fetchone()
+            if row:
+                cur = db.execute(
+                    "DELETE FROM mcp_calls WHERE status!='running' AND (started_at<? OR (started_at=? AND id<?))",
+                    (row[0], row[0], row[1]),
+                )
+                removed += max(0, cur.rowcount or 0)
+        return removed
+
+    def prune(self):
+        with self._prune_lock:
+            with self.db.connection(True) as db:
+                removed = self._prune_locked(db)
+            self._writes_since_prune = 0
+            self._last_prune_at = time.monotonic()
+        return {'removed': removed, 'retention_days': self.retention_days, 'max_records': self.max_records}
+
+    def _maybe_prune(self):
+        if self.retention_days == 0 and self.max_records == 0:
+            return
+        self._writes_since_prune += 1
+        elapsed = time.monotonic() - self._last_prune_at
+        if self._writes_since_prune < _PRUNE_INTERVAL_WRITES and elapsed < _PRUNE_INTERVAL_SECONDS:
+            return
+        if not self._prune_lock.acquire(blocking=False):
+            return
+        try:
+            with self.db.connection(True) as db:
+                self._prune_locked(db)
+            self._writes_since_prune = 0
+            self._last_prune_at = time.monotonic()
+        except Exception:
+            pass
+        finally:
+            self._prune_lock.release()
 
     def _put(self,db,value):
         db.execute('''INSERT INTO mcp_calls VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -105,11 +177,25 @@ class CallTraces:
             for key in ('id','workspace_id','session_id','job_id'):
                 value=data.get(key,'')
                 if isinstance(value,str) and re.fullmatch(r'(?:ws|session|job)_[a-zA-Z0-9_-]{1,100}',value):
-                    record['job_id' if value.startswith('job_') else key]=value
+                    if value.startswith('job_'):
+                        target = 'job_id'
+                    elif value.startswith('session_'):
+                        target = 'session_id'
+                    elif value.startswith('ws_'):
+                        target = 'workspace_id'
+                    else:
+                        target = key
+                    record[target]=value
             if data.get('state') in {'FOUND','NOT_FOUND','STALE','NOT_INDEXED','INSUFFICIENT_EVIDENCE'}:record['outcome']=data['state']
             if isinstance(data.get('items'),list):record['result_count']=len(data['items'])
         try:
             with self.db.connection(True) as db:self._put(db,record)
+            self._maybe_prune()
+            if self.on_event:
+                try:
+                    self.on_event('trace.finished',{'id':record['id'],'tool':record['tool'],'status':status,'workspace_id':record.get('workspace_id','')})
+                except Exception:
+                    pass
         except Exception:
             self.dropped+=1
 
@@ -157,7 +243,8 @@ class CallTraces:
                 'avg_ms':sum(float(r[2] or 0)*r[1] for r in terminal)/max(1,n),'max_ms':max((float(r[3] or 0) for r in terminal),default=0),
                 'tools':[{'tool':r[0],'count':r[1],'failed':r[2],'avg_ms':r[3]} for r in tools],
                 'errors':[{'code':r[0],'count':r[1]} for r in errors],
-                'clients':[{'client':r[0],'actor':r[1],'count':r[2]} for r in clients],'dropped_records':self.dropped}
+                'clients':[{'client':r[0],'actor':r[1],'count':r[2]} for r in clients],'dropped_records':self.dropped,
+                'retention':{'days':self.retention_days,'max_records':self.max_records}}
 
 
 def observe_mcp_call(function):
@@ -202,7 +289,7 @@ def observe_transport(function):
                 traces=self.mcp.platform.call_traces
                 record=await anyio.to_thread.run_sync(lambda:traces.begin('mcp.transport',{},caller,'transport'))
                 record['http_status']=message['status'];record['started_at']=datetime.fromtimestamp(time.time()-(time.monotonic()-started),timezone.utc).isoformat()
-                code={401:'UNAUTHORIZED',403:'REQUEST_REJECTED',429:'RATE_OR_SESSION_LIMIT'}.get(message['status'],'MCP_HTTP_ERROR')
+                code={400:'BAD_REQUEST',401:'UNAUTHORIZED',403:'REQUEST_REJECTED',404:'SESSION_OR_PATH_NOT_FOUND',406:'UNSUPPORTED_ACCEPT',429:'RATE_OR_SESSION_LIMIT'}.get(message['status'],'MCP_HTTP_ERROR')
                 await anyio.to_thread.run_sync(lambda:traces.finish(record,'rejected',time.monotonic()-started,code))
             await send(message)
         return await function(self,scope,receive,observed_send)

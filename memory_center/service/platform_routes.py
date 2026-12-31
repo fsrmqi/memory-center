@@ -648,6 +648,40 @@ def platform_router(*, personal=False):
     def audit(request: Request):
         return {'items': platform(request).store.list('audit', limit=200)}
 
+    @router.get('/retention')
+    def retention_summary(request: Request):
+        return platform(request).retention.summary()
+
+    @router.post('/retention/prune')
+    def retention_prune(request: Request):
+        return platform(request).retention.prune_all()
+
+    @router.get('/events')
+    async def event_stream(request: Request):
+        from fastapi.responses import StreamingResponse
+
+        from memory_center.platform.events import aiter_sse
+        return StreamingResponse(
+            aiter_sse(platform(request).events),
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+        )
+
+    @router.post('/workspaces/{workspace_id}/import-scip')
+    async def import_scip(workspace_id: WorkspaceID, request: Request):
+        import anyio
+
+        from memory_center.platform.scip_import import import_scip_index
+        service = scoped(request, workspace_id, True)
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise CatalogError('SCIP_INVALID', '无效的 JSON 请求体') from exc
+        result = await anyio.to_thread.run_sync(import_scip_index, service.store.db.data_dir, workspace_id, payload)
+        await anyio.to_thread.run_sync(service.store.audit, 'admin', 'scip.import', workspace_id)
+        service.events.publish('index.scip_imported', {'workspace_id': workspace_id, 'symbols': result['symbols'], 'references': result['references']})
+        return result
+
     if personal:
         retired = {'knowledge-governance', 'organize', 'chat-model', 'capture-settings', 'session-candidates'}
         router.routes[:] = [r for r in router.routes if not retired.intersection(r.path.split('/'))]

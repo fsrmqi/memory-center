@@ -3,6 +3,7 @@ import { onMounted, ref, watch } from 'vue'
 import { api, action } from '../api'
 import Pagination from './Pagination.vue'
 import SkillDiscovery from './SkillDiscovery.vue'
+import DetailDialog from './DetailDialog.vue'
 import { usePagination } from '../pagination'
 import {readDraft,storeDraft,removeDraft} from '../drafts'
 const tab=ref('discovery')
@@ -154,16 +155,18 @@ onMounted(() => action(load, ''))
     </table>
     <Pagination v-if="publishedPager.pages.value>1" :page="publishedPager.page.value" :page-size="publishedPager.pageSize.value" :total="publishedPager.total.value" :pages="publishedPager.pages.value" label="已发布 Skill" @change="publishedPager.page.value=$event" @size="publishedPager.pageSize.value=$event;publishedPager.reset()"/>
   </section>
-  <section v-if="viewed" class="form-panel skill-panel">
-    <h2>{{viewed.name}}<span class="muted"> · {{viewed.published?'已启用':'候选'}}</span></h2>
-    <p class="muted">文件：{{Object.keys(viewed.files).join('、')}}</p>
-    <pre class="result-text">{{viewed.body}}</pre>
-    <div class="actions"><button @click="viewed=null">关闭</button></div>
-  </section>
-  <section v-if="result" class="form-panel skill-panel">
-    <h2>审阅结果</h2>
-    <p v-if="pending">已生成预览。确认后才会写入变更。</p>
-    <details :open="Boolean(pending)"><summary>查看提取结果与技术细节</summary><pre class="result-text">{{JSON.stringify(result,null,2)}}</pre></details>
-    <button v-if="pending" class="primary" :disabled="busy" @click="run({...pending,confirm:true})">确认{{pending.action==='publish'?'发布':pending.action==='remove'?'移除':'创建'}}</button>
-  </section>
+  <DetailDialog :open="Boolean(viewed)" :title="viewed?.name||'Skill 详情'" :subtitle="viewed?(viewed.published?'已启用':'候选')+' · 文件：'+Object.keys(viewed.files||{}).join('、'):''" size="lg" @close="viewed=null">
+    <pre v-if="viewed" class="result-text dialog-pre">{{viewed.body}}</pre>
+  </DetailDialog>
+  <DetailDialog :open="Boolean(result)" :title="pending?'确认操作预览':'审阅结果'" :subtitle="pending?'确认后才会写入变更':''" size="lg" @close="result=null;pending=null">
+    <template v-if="result">
+      <p v-if="pending">已生成预览。确认后才会写入变更。</p>
+      <details :open="Boolean(pending)"><summary>查看提取结果与技术细节</summary><pre class="result-text dialog-pre">{{JSON.stringify(result,null,2)}}</pre></details>
+    </template>
+    <template v-if="pending" #footer>
+      <button type="button" :disabled="busy" @click="result=null;pending=null">取消</button>
+      <button class="primary" :disabled="busy" @click="run({...pending,confirm:true})">确认{{pending.action==='publish'?'发布':pending.action==='remove'?'移除':'创建'}}</button>
+    </template>
+  </DetailDialog>
 </template>
+<style scoped>.dialog-pre{margin:0;max-height:60vh}</style>

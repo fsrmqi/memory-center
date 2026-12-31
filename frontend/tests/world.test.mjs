@@ -69,6 +69,20 @@ test('交付会话时间线与 MCP 握手异常自愈提示准确生成', () => 
   assert.ok(hint)
   assert.equal(hint.count, 2)
   assert.match(hint.message, /\/mcp/)
+
+  const notFoundHint = visits.diagnoseTransportErrors([
+    { id: '1', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', http_status: 404, error_code: 'SESSION_OR_PATH_NOT_FOUND', started_at: '' },
+    { id: '2', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', http_status: 404, error_code: 'SESSION_OR_PATH_NOT_FOUND', started_at: '' },
+  ])
+  assert.match(notFoundHint.message, /HTTP 404/)
+  assert.match(notFoundHint.message, /mcp-session-id/)
+
+  const forbiddenHint = visits.diagnoseTransportErrors([
+    { id: '1', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', http_status: 403, error_code: 'REQUEST_REJECTED', started_at: '' },
+    { id: '2', tool: 'mcp.transport', client: 'unknown', actor: 'u', status: 'rejected', http_status: 403, error_code: 'REQUEST_REJECTED', started_at: '' },
+  ])
+  assert.match(forbiddenHint.message, /HTTP 403/)
+  assert.match(forbiddenHint.message, /Host \/ Origin/)
 })
 
 test('浮空群岛布局在无项目与多项目场景下均生成有效坐标与运行态', () => {

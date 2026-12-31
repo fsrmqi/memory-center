@@ -23,7 +23,40 @@ def sqlite_vector_limit():
         raise CatalogError('VECTOR_CONFIG_INVALID', 'SQLite 向量扫描上限须为非负整数，0 表示不限制') from error
 
 
+_CAMEL_BOUNDARY = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
+
+
+def split_identifier_parts(ident: str) -> list[str]:
+    """Split camelCase / PascalCase / snake_case identifiers into lowercase sub-tokens."""
+    parts: list[str] = []
+    for seg in ident.split('_'):
+        if not seg:
+            continue
+        for piece in _CAMEL_BOUNDARY.split(seg):
+            low = piece.lower()
+            if len(low) >= 2:
+                parts.append(low)
+    return parts
+
+
 def tokens(text):
+    raw_latin = re.findall(r'[a-zA-Z0-9_]+', text)
+    latin = [item.lower() for item in raw_latin]
+    subtokens = []
+    for item in raw_latin:
+        if '_' in item or any(c.isupper() for c in item[1:]):
+            parts = split_identifier_parts(item)
+            lower_full = item.lower()
+            for part in parts:
+                if part != lower_full:
+                    subtokens.append(part)
+    chinese = re.findall(r'[\u3400-\u9fff]+', text)
+    cjk_grams = [part[i:i + 2] for part in chinese for i in range(max(1, len(part) - 1))]
+    return latin + subtokens + cjk_grams
+
+
+def query_tokens(text):
+    """Query-side tokenization without sub-token OR expansion to avoid false matches."""
     latin = re.findall(r'[a-zA-Z0-9_]+', text.lower())
     chinese = re.findall(r'[\u3400-\u9fff]+', text)
     return latin + [part[i:i + 2] for part in chinese for i in range(max(1, len(part) - 1))]
@@ -200,7 +233,7 @@ class Retrieval:
         generation = index.get('chunk_generation', index['generation'])
         with self.store.db.connection() as connection:
             if mode != 'vector':
-                terms = sorted(set(tokens(query)))[:40]
+                terms = sorted(set(query_tokens(query)))[:40]
                 if terms:
                     if not self.store.db.url and index.get('term_backend') == 'fts5' and has_chunk_fts(connection):
                         match_expr = ' OR '.join(f'"{term}"' for term in terms)
@@ -289,10 +322,23 @@ class Retrieval:
                 raise CatalogError('VECTOR_DISABLED', '该项目已关闭向量，请使用关键词、符号或调用图查询')
             raise CatalogError('MODEL_NOT_CONFIGURED', '尚未配置嵌入模型')
         fused, rows = collections.defaultdict(float), {}
+        query_terms = set(query_tokens(query))
         for ranked in [keyword_rows, vector_rows]:
             for position, row in enumerate(ranked):
                 fused[row['id']] += 1 / (60 + position + 1)
                 rows[row['id']] = row
+        # Field-aware boost: matches in title / symbol / path rank above pure body hits.
+        if query_terms:
+            for chunk_id, row in rows.items():
+                meta = json.loads(row['metadata'])
+                field_text = ' '.join(
+                    str(meta.get(k) or '') for k in ('title', 'symbol', 'path', 'relative_path')
+                )
+                if field_text:
+                    field_terms = set(tokens(field_text))
+                    overlap = len(query_terms & field_terms) / len(query_terms)
+                    if overlap > 0:
+                        fused[chunk_id] *= 1.0 + 0.35 * overlap
         items = []
         for chunk_id in sorted(rows, key=lambda key: (-fused[key], key))[:min(100, max(limit, limit * 3))]:
             row = rows[chunk_id]

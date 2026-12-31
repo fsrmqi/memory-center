@@ -236,5 +236,9 @@ class MCPBoundary:
                     self.bindings[sid.decode()] = actor.id
                 if request.method == 'DELETE' and message['status'] < 400 and session_id:
                     self.bindings.pop(session_id, None)
+                if message['status'] == 404 and session_id:
+                    updated_headers = list(message.get('headers', []))
+                    updated_headers.append((b'x-memory-center-session-hint', b'reinitialize'))
+                    message = {**message, 'headers': updated_headers}
             await send(message)
         await self.app(scope, receive, bind)

@@ -19,7 +19,7 @@ import {
 } from './data/worldStore'
 import { formatRelativeTime, friendlyClientName } from './data/sceneVisits'
 import { ScrollWorldEngine, type HoverCardInfo } from './engine/ScrollWorldEngine'
-import { astralMode, realmScroll, toggleAstralTheme, toggleRealmScroll } from './themeMode'
+import { astralMode, cycleThemePreference, realmScroll, themePreference, toggleAstralTheme, toggleRealmScroll } from './themeMode'
 
 const REALM_NAMES: Record<IslandSpec['kind'], string> = {
   personal: '桃源书院',
@@ -128,6 +128,20 @@ function syncScene(keepCamera = false) {
   }
 }
 
+const themeButtonLabel = computed(() =>
+  themePreference.value === 'system'
+    ? (astralMode.value ? '◐ 随系统 · 星宿' : '◐ 随系统 · 青绿')
+    : (astralMode.value ? '✦ 星宿经脉' : '⛰ 青绿山水')
+)
+const themeButtonTitle = computed(() => {
+  if (themePreference.value === 'system') return '当前跟随系统外观，点击固定为浅色；空格可快速翻转'
+  if (themePreference.value === 'light') return '当前固定浅色，点击固定为深色；空格可快速翻转'
+  return '当前固定深色，点击恢复跟随系统；空格可快速翻转'
+})
+function cycleThemeMode() {
+  cycleThemePreference()
+  engine?.setAstralMode(astralMode.value)
+}
 function toggleAstralMode() {
   toggleAstralTheme()
   engine?.setAstralMode(astralMode.value)
@@ -431,10 +445,10 @@ watch(() => props.workspaces.length, () => { void refreshWorldEcosystem(props.wo
           type="button"
           class="world-hud-btn meridian-toggle"
           :class="{ active: astralMode }"
-          title="按空格键切换：青绿山水 / 星宿经脉透视"
-          @click="toggleAstralMode"
+          :title="themeButtonTitle"
+          @click="cycleThemeMode"
         >
-          <span>{{ astralMode ? '✦ 星宿经脉' : '⛰ 青绿山水' }}</span>
+          <span>{{ themeButtonLabel }}</span>
           <kbd>空格</kbd>
         </button>
 

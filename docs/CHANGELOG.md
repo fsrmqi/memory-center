@@ -1,5 +1,25 @@
 # Changelog / 更新日志
 
+## 6.0.0b40 — 跨领域架构升级（保留注册表、子词检索、SSE、CAS/SCIP 与边界收口） / Architectural upgrades
+
+- **统一保留策略注册表 & 版本单真源脚本**（`platform/retention.py`、`scripts/sync-version.py`）：新增 `RetentionRegistry` 统一管理 `mcp_calls` / `jobs_history` / `audit_log` / `chunk_indexes` 的 TTL 与条数上限，提供 `GET /api/v1/retention` 与 `POST /api/v1/retention/prune`；新增 `scripts/sync-version.py`（支持 `--check` / `--version`）消除多文件手工改版本。
+- **代码子词分词与字段加权检索**（`platform/retrieval.py`）：`tokens()` 支持 camelCase / PascalCase / snake_case 子词拆分（保留原标识符与中文 2-gram），融合阶段对命中 `title` / `symbol` / `path` 的结果增加字段权重。
+- **单一 SSE 事件流**（`platform/events.py`、`frontend/src/events.ts`）：新增 `/api/v1/events`（有界队列、慢客户端丢旧、15s 心跳），调用轨迹完成后主动推送 `trace.finished`，前端自动重连并在 SSE 在线时停用重复轮询。
+- **CAS 增量键与 SCIP 编译器索引导入**（`platform/cas.py`、`platform/scip_import.py`）：提供内容寻址缓存键原语与 `POST /api/v1/workspaces/{workspace_id}/import-scip` 导入通道（校验路径边界与数量上限，事实边置信度 1.0）。
+- **检索评测与信笺匣优先级**（`platform/evaluation.py`、`platform/overview.py`）：评测新增 `MRR` 与 `NDCG@K`；信笺匣按过期/冲突/高信号规则/证据引用自动排优先级。
+- **MCP 重启断链诊断 & 模块边界收口**（`service/platform_mcp.py`、`platform/jobs_scan.py`、`docs/MODULE_BOUNDARY.md`）：携带失效 `mcp-session-id` 返回 404 时附带 `X-Memory-Center-Session-Hint: reinitialize`；从 `jobs.py` 拆出 `jobs_scan.py`（完整重导出兼容）并沉淀在线服务与 4.x 遗产的 17 模块依赖边界审计文档。
+
+## 6.0.0b39 — 调用监控自动保留与链路统计修复 / Trace retention and ID fix
+
+- **自动保留与裁剪**（`platform/call_traces.py`）：`mcp_calls` 默认保留最近 **30 天** 且最多 **10,000 条** 非运行中记录（支持 `MEMORY_CENTER_TRACE_RETENTION_DAYS` / `MEMORY_CENTER_TRACE_MAX_RECORDS` 配置，设为 `0` 关闭对应上限），在启动时与每 100 次写入/每小时自动轻量清理，避免无限增长；`statistics()` 返回 `retention` 信息并在管理页展示。Call traces now auto-prune non-running records beyond 30 days or 10,000 rows (configurable via env vars, `0` disables) on startup and periodically.
+- **修复 `mc_start` / `mc_close` 双记与伪中断统计失真**（`platform/call_traces.py`）：`finish()` 不再将返回值中的 `id: "session_xxx"` 覆盖到 trace 自身 `id`，改为写入 `session_id`（`ws_` → `workspace_id`，`job_` → `job_id`），彻底消除原 UUID 行滞留 `running` 并在重启后被误算为数天 `SERVICE_RESTARTED` 耗时的 Bug。Fixed `finish()` overwriting trace `id` with `session_*` IDs, preventing orphan `running` rows that inflated failure rates and durations after restarts.
+- **精确 HTTP 传输诊断**（`platform/call_traces.py`、`sceneVisits.ts`、`CallTraces.vue`）：细化 `mcp.transport` 错误码（`400`/`401`/`403`/`404`/`406`），列表与弹窗展示 `HTTP <status>`，提示文案区分 `403`（Host/Origin）、`404`（旧 `mcp-session-id` 或路径）、`400`、`406` 与 `5xx`。Distinguished HTTP status codes in backend trace records, table/modal views, and diagnostic banners.
+
+## 6.0.0b38 — 详情弹窗与系统外观跟随 / Detail modals and system appearance
+
+- 调用监控「查看链路」、后台任务「详情」、Skill 管理「查看／审阅结果／确认操作预览」及全局 Skill 发现「查看」统一改为居中的原生 `<dialog>` 弹窗（支持 `Escape`、点击遮罩关闭、退场动画与焦点返回），避免详情面板展开在长表格下方。Trace details, job timelines, Skill previews/reviews, and discovered Skill readers now open in centered native `<dialog>` modals (with `Escape`, backdrop dismissal, exit animation, and focus restoration) instead of rendering below long tables.
+- 界面支持跟随系统（macOS / Apple）浅色与深色外观自动切换，默认「自动」并实时响应 `prefers-color-scheme` 变化；桌面顶栏提供「自动／浅色／深色」切换，3D 山水顶栏支持循环切换并保留空格快速翻转；首屏脚本与 `<meta name="theme-color">` 同步避免闪烁。The UI now defaults to following system light/dark appearance (`prefers-color-scheme`) in real time across the admin UI and 3D world, with an Auto / Light / Dark switcher in the desktop header, cycling toggle in the 3D HUD (Space still flips immediately), pre-paint theme init, and dynamic `theme-color`.
+
 ## 6.0.0b37 — 增量维护、工作接续与记忆复核 / Incremental maintenance and continuity
 
 - SQLite 关闭向量且基线可复用时，最多 100 条变化路径可按来源替换分块，覆盖新增、删除、移动。新增或删除文件时仍全局解析关系。SQLite with embeddings off can replace chunks for up to 100 changed paths on a compatible baseline. File additions and removals still trigger global resolution.

@@ -1,16 +1,15 @@
 <script setup lang="ts">
 import {personalOnly} from '../api'
-import {vArrive} from '../motion'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, action, failure, notice, states, type Item } from '../api'
 import Pagination from './Pagination.vue'
+import DetailDialog from './DetailDialog.vue'
 import {readDraft,storeDraft,removeDraft} from '../drafts'
 import {confirmAction} from '../confirmation'
 import {readRoute,rememberRoute,routeNumber,leaveGuards} from '../navigation'
 import KnowledgeGovernance from './KnowledgeGovernance.vue'
 const emit = defineEmits<{ storage: [] }>()
 const route=readRoute()
-const detailPanel=ref<HTMLElement|null>(null)
 const taskType=ref(route.params.get('type')==='knowledge'?'knowledge':'index'),detail=ref<any>(null),preview=ref<any>(null),previewTitle=ref(''),previewContent=ref('')
 const fixes:Record<string,string>={manual_retry:'处理原因后手动重试',check_model:'检查模型连接与配置',inspect_storage:'检查图数据库及磁盘',inspect_resources:'检查目录权限和可用内存'}
 const previewPage=ref(1),previewPages=computed(()=>Math.max(1,Math.ceil((detail.value?.preview_ids?.length||0)/10))),visiblePreviews=computed(()=>(detail.value?.preview_ids||[]).slice((previewPage.value-1)*10,previewPage.value*10))
@@ -21,7 +20,7 @@ function timestamp(value:string){const date=new Date(value);return value&&Number
 function duration(item:any){if(!item.started_at)return '未开始';const start=Date.parse(item.started_at),end=item.finished_at?Date.parse(item.finished_at):active(item)?clock.value:NaN;if(!Number.isFinite(start)||!Number.isFinite(end))return '结束时间未记录';const seconds=Math.max(0,Math.floor((end-start)/1000));return `${Math.floor(seconds/3600)} 小时 ${Math.floor(seconds%3600/60)} 分 ${seconds%60} 秒`}
 function terminalTime(item:any){return item.finished_at?timestamp(item.finished_at):active(item)?'未结束':'未记录'}
 let detailSequence=0
-async function inspect(item:Item){if(!await leaveReview())return;const request=++detailSequence,kind=taskType.value;previewPage.value=1;preview.value=null;rememberRoute({task:item.id,type:kind});const result=kind==='knowledge'?await api(`/knowledge-tasks/${item.id}`):item;if(request===detailSequence&&kind===taskType.value){detail.value=result;await nextTick();if(request===detailSequence)detailPanel.value?.scrollIntoView({block:'start'})}}
+async function inspect(item:Item){if(!await leaveReview())return;const request=++detailSequence,kind=taskType.value;previewPage.value=1;preview.value=null;rememberRoute({task:item.id,type:kind});const result=kind==='knowledge'?await api(`/knowledge-tasks/${item.id}`):item;if(request===detailSequence&&kind===taskType.value){detail.value=result}}
 async function closeDetails(){if(!await leaveReview())return;detailSequence++;detail.value=null;preview.value=null;rememberRoute({task:''})}
 async function viewPreview(id:string){if(!await leaveReview())return;const task=detail.value;if(!task)return;const draft=await api(`/workspaces/${task.workspace_id}/organize/${id}`);if(detail.value?.id!==task.id)return;preview.value=draft;const saved=readDraft(reviewKey());previewTitle.value=saved?.revision===draft.revision?saved.title:draft.title;previewContent.value=saved?.revision===draft.revision?saved.content:draft.content}
 async function applyPreview(){await action(async()=>{await api(`/workspaces/${detail.value.workspace_id}/organize/${preview.value.id}/apply`,'POST',{revision:preview.value.revision,title:previewTitle.value,content:previewContent.value});removeDraft(reviewKey());preview.value=null},preview.value?.kind==='memory'?'整理结果已保存，记忆需另行确认':'整理结果已保存')}
@@ -181,21 +180,23 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
     </table>
   </div>
   <Pagination v-if="pages>1" :page="page" :page-size="pageSize" :total="total" :pages="pages" label="后台任务" :busy="loading" @change="action(()=>load($event),'')" @size="pageSize=$event;action(()=>load(1),'')"/>
-  <section v-if="detail" ref="detailPanel" class="form-panel job-timeline-card">
-    <div class="jt-topbar">
-      <div class="jt-title-group">
-        <h2 v-arrive="detail.id">{{projectNames[detail.workspace_id]||detail.workspace_id||'任务详情'}}</h2>
-        <span class="jt-sub">{{taskType==='knowledge'?'知识任务':'索引任务'}}</span>
-      </div>
+  <DetailDialog
+    :open="Boolean(detail)"
+    :title="detail?(projectNames[detail.workspace_id]||detail.workspace_id||'任务详情'):'任务详情'"
+    :subtitle="taskType==='knowledge'?'知识任务':'索引任务'"
+    size="xl"
+    close-label="关闭"
+    @close="closeDetails"
+  >
+    <template #header-extra>
       <div v-if="detailIndex>=0&&items.length>1" class="jt-switcher" aria-label="切换任务">
         <button type="button" :disabled="detailIndex<=0" aria-label="上一条任务" @click="stepDetail(-1)">‹</button>
         <span>{{detailIndex+1}} / {{items.length}}</span>
         <button type="button" :disabled="detailIndex>=items.length-1" aria-label="下一条任务" @click="stepDetail(1)">›</button>
       </div>
-      <button @click="closeDetails">关闭</button>
-    </div>
-
-    <div class="jt-overview">
+    </template>
+    <div v-if="detail" class="job-timeline-card">
+      <div class="jt-overview">
       <div class="jt-overview-head">
         <span class="jt-overview-label">进度</span>
         <span :class="['jt-pill',detailStatusClass]">{{states[detail.status||'']||detail.status}}</span>
@@ -266,8 +267,10 @@ async function switchTaskType(event:Event){const next=(event.target as HTMLSelec
       <p v-if="detail.duplicate_groups?.length">发现 {{detail.duplicate_groups.length}} 组重复来源，原文保留。</p>
     </details>
 
-    <button v-for="id in detail.operation==='governance'?[]:visiblePreviews" :key="id" @click="viewPreview(id)">审阅 {{id}}</button>
-  <KnowledgeGovernance v-if="!personalOnly&&detail.operation==='governance'" :workspace="detail.workspace_id" :kind="detail.kind"/><div v-if="detail.operation!=='governance'&&previewPages>1" class="actions"><button :disabled="previewPage===1" @click="previewPage--">上一页预览</button><span>{{previewPage}} / {{previewPages}}</span><button :disabled="previewPage===previewPages" @click="previewPage++">下一页预览</button></div><p v-if="noticeReview" class="error">{{noticeReview}}</p><form v-if="preview" @submit.prevent="applyPreview"><h3>整理预览 · {{preview.model}}</h3><p class="muted">{{preview.sources.length}} 条来源；来源修订变化后不能保存。模型耗时 {{preview.metrics?.duration_seconds??'未提供'}} 秒，输入／输出 Token {{preview.metrics?.input_tokens??'未提供'}} / {{preview.metrics?.output_tokens??'未提供'}}</p><label>标题<input v-model="previewTitle" required maxlength="200"></label><label>正文<textarea v-model="previewContent" required rows="12" maxlength="200000"></textarea></label><button v-if="preview.status==='preview'" class="primary">确认保存整理结果</button><p v-else>此预览已保存。</p></form></section>
+      <button v-for="id in detail.operation==='governance'?[]:visiblePreviews" :key="id" @click="viewPreview(id)">审阅 {{id}}</button>
+      <KnowledgeGovernance v-if="!personalOnly&&detail.operation==='governance'" :workspace="detail.workspace_id" :kind="detail.kind"/><div v-if="detail.operation!=='governance'&&previewPages>1" class="actions"><button :disabled="previewPage===1" @click="previewPage--">上一页预览</button><span>{{previewPage}} / {{previewPages}}</span><button :disabled="previewPage===previewPages" @click="previewPage++">下一页预览</button></div><p v-if="noticeReview" class="error">{{noticeReview}}</p><form v-if="preview" @submit.prevent="applyPreview"><h3>整理预览 · {{preview.model}}</h3><p class="muted">{{preview.sources.length}} 条来源；来源修订变化后不能保存。模型耗时 {{preview.metrics?.duration_seconds??'未提供'}} 秒，输入／输出 Token {{preview.metrics?.input_tokens??'未提供'}} / {{preview.metrics?.output_tokens??'未提供'}}</p><label>标题<input v-model="previewTitle" required maxlength="200"></label><label>正文<textarea v-model="previewContent" required rows="12" maxlength="200000"></textarea></label><button v-if="preview.status==='preview'" class="primary">确认保存整理结果</button><p v-else>此预览已保存。</p></form>
+    </div>
+  </DetailDialog>
   <p v-if="!items.length" class="empty">{{appliedFilter||appliedStatus?'没有匹配的任务，可清除筛选后查看。':taskType==='knowledge'?(personalOnly?'还没有知识刷新任务。':'还没有知识任务，可在 Wiki 或记忆页面启动整理或智能治理。'):'还没有索引任务，可在项目页面启动索引。'}}</p>
 </template>
 

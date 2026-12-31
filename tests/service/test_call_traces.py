@@ -95,3 +95,53 @@ def test_aspect_cancellation_and_record_failure_do_not_change_result(service,mon
     monkeypatch.setattr(platform.call_traces,'_put',lambda *args:(_ for _ in ()).throw(OSError('secret-error')))
     assert asyncio.run(fake.call_tool('ok',{}))=={'items':[1]}
     assert platform.call_traces.dropped==2
+
+
+def test_session_result_id_does_not_overwrite_trace_id(service):
+    _,_,platform,_=service
+    traces=platform.call_traces
+    record=traces.begin('mc_start',{'intent':'demo'},{'actor':'admin','client':'fixture'})
+    original_id=record['id']
+    traces.finish(record,'succeeded',0.02,result=([],{'id':'session_abc123','workspace_id':'ws_demo'}))
+    assert record['id']==original_id
+    assert record['session_id']=='session_abc123'
+    assert record['workspace_id']=='ws_demo'
+    rows=traces.list_page()['items']
+    assert len(rows)==1 and rows[0]['id']==original_id and rows[0]['status']=='succeeded'
+    reloaded=CallTraces(platform.store)
+    assert reloaded.list_page()['items'][0]['status']=='succeeded'
+
+
+def test_retention_prunes_by_age_and_count_without_dropping_running(service):
+    from datetime import datetime,timedelta,timezone
+    _,_,platform,_=service
+    traces=CallTraces(platform.store,retention_days=30,max_records=5)
+    old_ts=(datetime.now(timezone.utc)-timedelta(days=45)).isoformat()
+    old=traces.begin('old_tool',{},{'actor':'admin','client':'fixture'})
+    old['started_at']=old_ts
+    traces.finish(old,'succeeded',0.01)
+    active=traces.begin('active_tool',{},{'actor':'admin','client':'fixture'})
+    active['started_at']=old_ts
+    traces.checkpoint(active)
+    result=traces.prune()
+    assert result['removed']==1
+    ids={r['id'] for r in traces.list_page(page_size=20)['items']}
+    assert old['id'] not in ids and active['id'] in ids
+    for i in range(6):
+        rec=traces.begin(f't{i}',{},{'actor':'admin','client':'fixture'})
+        traces.finish(rec,'succeeded',0.01)
+    traces.prune()
+    remaining=traces.list_page(page_size=20)['items']
+    assert len(remaining)==6  # 5 newest terminal + 1 running
+    assert active['id'] in {r['id'] for r in remaining}
+    stats=traces.statistics()
+    assert stats['retention']=={'days':30,'max_records':5}
+
+
+def test_transport_error_codes_distinguish_http_status(service):
+    client,_,platform,_=service
+    client.post('/mcp',headers={'Accept':'text/plain'},json={})
+    rows=platform.call_traces.list_page()['items']
+    assert rows and rows[0]['tool']=='mcp.transport'
+    assert rows[0]['http_status']>=400
+    assert rows[0]['error_code'] in {'BAD_REQUEST','UNAUTHORIZED','REQUEST_REJECTED','SESSION_OR_PATH_NOT_FOUND','UNSUPPORTED_ACCEPT','MCP_HTTP_ERROR'}

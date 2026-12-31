@@ -13,13 +13,16 @@ from memory_center.core.foundation.continuation import (
 )
 from memory_center.platform.code_graph import query_code_graph, symbol_fresh
 from memory_center.platform.embeddings import Embedder
+from memory_center.platform.events import EventHub
 from memory_center.platform.governance import ASSISTANT_TOOLS, Governance
 from memory_center.platform.jobs import Jobs
 from memory_center.platform.knowledge import Knowledge
 from memory_center.platform.knowledge_tasks import KnowledgeTasks
 from memory_center.platform.personal import PERSONAL_TOOLS, PersonalRecords
 from memory_center.platform.personal_candidates import PersonalCandidates
+from memory_center.platform.retention import RetentionRegistry
 from memory_center.platform.retrieval import Retrieval, initialize_terms
+from memory_center.platform.scip_import import query_scip_facts
 from memory_center.platform.security import WRITE_TOOLS, Access, Principal
 from memory_center.platform.store import PlatformStore
 from memory_center.platform.wiki_sources import WikiSources
@@ -57,8 +60,14 @@ class Platform:
         self.knowledge_tasks = KnowledgeTasks(self)
         self.jobs.knowledge_tasks = self.knowledge_tasks
         initialize_terms(database)
+        self.events = EventHub()
         from memory_center.platform.call_traces import CallTraces
         self.call_traces = CallTraces(self.store)
+        self.call_traces.on_event = self.events.publish
+        self.retention = RetentionRegistry(self.store, self.call_traces)
+        # Jobs/audit retention runs on startup; call_traces already pruned in __init__.
+        self.retention._prune_terminal_jobs()
+        self.retention._prune_audit()
 
     def administrator(self):
         return Principal('admin', tuple(self.catalog.workspace_versions()),
@@ -99,6 +108,9 @@ class Platform:
                 result = memory_context(index['workspace_file'], query, view='minimal')
             result['workspace_id'] = workspace_id
             result['generation'] = index['generation']
+            scip = query_scip_facts(self.store.db.data_dir, workspace_id, query, limit=min(limit, 50))
+            if scip and (scip['symbols'] or scip['callers'] or scip['callees']):
+                result['scip_facts'] = scip
         else:
             result = self.retrieval.search(workspace, actor, query, mode, limit)
             # 源码命中实时核对哈希，只核对有界候选，不重建索引。
