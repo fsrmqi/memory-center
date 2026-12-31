@@ -36,16 +36,36 @@ class ScopedMCP(FastMCP):
         return [tool for tool in await super().list_tools() if tool.name in actor.tools]
 
     def caller_metadata(self):
+        import hashlib
+
+        from memory_center.platform.call_traces import (
+            _GENERIC_CLIENT_NAMES,
+            bounded,
+            parse_user_agent,
+        )
         context=self.get_context().request_context
         request=context.request if context else None
         params=context.session.client_params if context else None
         info=params.clientInfo if params else None
-        import hashlib
         session=request.headers.get('mcp-session-id','') if request else ''
+        reported = str(info.name)[:200].strip() if info and info.name else ''
+        explicit = bounded(request.headers.get('x-memory-center-client',''),80).strip() if request else ''
+        ua = bounded(request.headers.get('user-agent',''),160) if request else ''
+        if reported and reported.lower() not in _GENERIC_CLIENT_NAMES:
+            client, client_identity = reported, 'self_reported'
+        elif explicit and explicit.lower() not in _GENERIC_CLIENT_NAMES:
+            client, client_identity = explicit, 'header_inferred'
+        elif (ua_name := parse_user_agent(ua)):
+            client, client_identity = ua_name, 'user_agent_inferred'
+        else:
+            client, client_identity = reported or 'unknown', 'self_reported' if reported else 'unavailable'
         return {'actor':'unverified', 'auth_mode':self.service_config.auth_mode,
                 'identity_assurance':'local_unverified' if self.service_config.auth_mode=='local' else 'unverified',
-                'client':str(info.name)[:200] if info else 'unknown', 'client_version':str(info.version)[:100] if info else '',
-                'client_identity':'self_reported', 'peer':request.client.host if request and request.client else '',
+                'client':client, 'reported_client':reported,
+                'client_version':str(info.version)[:100] if info else '',
+                'client_identity':client_identity,
+                'user_agent':ua,
+                'peer':request.client.host if request and request.client else '',
                 'transport_session_hash':hashlib.sha256(session.encode()).hexdigest()[:24] if session else ''}
 
     @observe_mcp_call

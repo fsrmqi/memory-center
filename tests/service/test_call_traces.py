@@ -145,3 +145,25 @@ def test_transport_error_codes_distinguish_http_status(service):
     assert rows and rows[0]['tool']=='mcp.transport'
     assert rows[0]['http_status']>=400
     assert rows[0]['error_code'] in {'BAD_REQUEST','UNAUTHORIZED','REQUEST_REJECTED','SESSION_OR_PATH_NOT_FOUND','UNSUPPORTED_ACCEPT','MCP_HTTP_ERROR'}
+
+
+def test_caller_auto_resolution_from_headers_session_and_ua(service,monkeypatch):
+    from memory_center.platform.call_traces import infer_client_from_headers,parse_user_agent
+    from memory_center.service.proxy import detect_proxy_client
+
+    assert parse_user_agent('Cursor/0.45.0 Electron/31')=='cursor'
+    assert parse_user_agent('python-httpx/0.28.1')=='python-httpx'
+    assert infer_client_from_headers({'x-memory-center-client':'codex','user-agent':'python-httpx/0.28'},'cursor')==('codex','header')
+    assert infer_client_from_headers({'user-agent':'python-httpx/0.28'},'cursor')==('cursor','session_history')
+    assert infer_client_from_headers({'user-agent':'ClaudeCode/1.2'})==('claude','user_agent')
+    assert infer_client_from_headers({})==('unknown','unavailable')
+
+    _,_,platform,_=service
+    rec=platform.call_traces.begin('mc_workspaces',{},{'actor':'admin','client':'codex','transport_session_hash':'sid123'})
+    platform.call_traces.finish(rec,'succeeded',0.01)
+    assert platform.call_traces.resolve_session_client('sid123')=='codex'
+    reloaded=CallTraces(platform.store)
+    assert reloaded.resolve_session_client('sid123')=='codex'
+
+    monkeypatch.setenv('MEMORY_CENTER_CLIENT','antigravity')
+    assert detect_proxy_client()=='antigravity'

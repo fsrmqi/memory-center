@@ -17,6 +17,54 @@ from memory_center.platform.store import now
 current_trace = contextvars.ContextVar('mc_call_trace', default=None)
 
 
+_UA_PATTERNS = (
+    ('antigravity', 'antigravity'),
+    ('codex', 'codex'),
+    ('claude', 'claude'),
+    ('cursor', 'cursor'),
+    ('windsurf', 'windsurf'),
+    ('magpie', 'magpie'),
+    ('opencode', 'opencode'),
+    ('dsh-mcp', 'dsh-mcp-client'),
+    ('dsh', 'dsh'),
+    ('gemini', 'gemini'),
+    ('vscode', 'vscode'),
+    ('visual studio code', 'vscode'),
+    ('python-httpx', 'python-httpx'),
+    ('httpx', 'python-httpx'),
+    ('curl', 'curl'),
+    ('undici', 'node'),
+    ('node', 'node'),
+    ('python-requests', 'python-requests'),
+    ('aiohttp', 'python-aiohttp'),
+)
+_GENERIC_CLIENT_NAMES = frozenset({'', 'mcp', 'unknown', 'client', 'mcp-client'})
+
+
+def parse_user_agent(user_agent: str) -> str:
+    low = (user_agent or '').lower()
+    if not low:
+        return ''
+    for needle, label in _UA_PATTERNS:
+        if needle in low:
+            return label
+    head = bounded(user_agent.split(' ', 1)[0].split('/', 1)[0], 40)
+    return head if head else ''
+
+
+def infer_client_from_headers(headers: dict[str, str], known_session_client: str = '') -> tuple[str, str]:
+    """Infer a readable caller label and source tag from HTTP headers and session history."""
+    explicit = bounded(headers.get('x-memory-center-client', ''), 80).strip()
+    if explicit and explicit.lower() not in _GENERIC_CLIENT_NAMES:
+        return explicit, 'header'
+    if known_session_client and known_session_client.lower() not in _GENERIC_CLIENT_NAMES:
+        return known_session_client, 'session_history'
+    ua_label = parse_user_agent(headers.get('user-agent', ''))
+    if ua_label:
+        return ua_label, 'user_agent'
+    return 'unknown', 'unavailable'
+
+
 def bounded(value, length=200):
     return str(value or '').replace('\n', ' ').replace('\r', ' ')[:length]
 
@@ -78,6 +126,7 @@ class CallTraces:
         self._prune_lock = threading.Lock()
         self._writes_since_prune = 0
         self._last_prune_at = 0.0
+        self._session_clients: dict[str, str] = {}
         with self.db.connection(True) as db:
             db.execute('''CREATE TABLE IF NOT EXISTS mcp_calls (
                 id TEXT PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT,
@@ -92,7 +141,28 @@ class CallTraces:
                 value['duration_ms']=max(0,(datetime.now(timezone.utc)-datetime.fromisoformat(value['started_at'])).total_seconds()*1000)
                 self._put(db,value)
             self._prune_locked(db)
+            recent = db.execute('SELECT payload FROM mcp_calls ORDER BY started_at DESC,id DESC LIMIT 200').fetchall()
+            for row in reversed(recent):
+                try:
+                    item = json.loads(row[0])
+                except ValueError:
+                    continue
+                sid_hash = (item.get('caller') or {}).get('transport_session_hash', '')
+                client_name = item.get('client', '')
+                if sid_hash and client_name and client_name.lower() not in _GENERIC_CLIENT_NAMES:
+                    self._session_clients[sid_hash] = client_name
         self._last_prune_at = time.monotonic()
+
+    def remember_session_client(self, session_hash: str, client_name: str) -> None:
+        if not session_hash or not client_name or client_name.lower() in _GENERIC_CLIENT_NAMES:
+            return
+        if len(self._session_clients) > 1024:
+            for old_key in list(self._session_clients)[:256]:
+                self._session_clients.pop(old_key, None)
+        self._session_clients[session_hash] = client_name
+
+    def resolve_session_client(self, session_hash: str) -> str:
+        return self._session_clients.get(session_hash, '') if session_hash else ''
 
     def _prune_locked(self, db):
         removed = 0
@@ -158,6 +228,7 @@ class CallTraces:
             if isinstance(value,str) and re.fullmatch(r'(?:ws|session|job)_[a-zA-Z0-9_-]{1,100}',value):record[key]=value
         mode=arguments.get('mode')
         if mode in ('hybrid','keyword','vector','symbol','callers','callees','context'):record['mode']=mode
+        self.remember_session_client(caller.get('transport_session_hash',''), record['client'])
         try:
             with self.db.connection(True) as db:self._put(db,record)
         except Exception:
@@ -283,10 +354,21 @@ def observe_transport(function):
         started=time.monotonic()
         async def observed_send(message):
             if scope['type']=='http' and message['type']=='http.response.start' and message['status']>=400:
-                caller={'actor':'unverified','client':'unknown','identity_assurance':'unverified',
-                        'client_identity':'unavailable','auth_mode':self.mcp.service_config.auth_mode,
-                        'peer':bounded((scope.get('client') or [''])[0],100)}
+                raw_headers = {
+                    k.decode('latin-1').lower(): v.decode('latin-1')
+                    for k, v in (scope.get('headers') or ())
+                }
                 traces=self.mcp.platform.call_traces
+                sid = raw_headers.get('mcp-session-id', '')
+                sid_hash = hashlib.sha256(sid.encode()).hexdigest()[:24] if sid else ''
+                client_name, client_identity = infer_client_from_headers(
+                    raw_headers, traces.resolve_session_client(sid_hash)
+                )
+                caller={'actor':'unverified','client':client_name,'identity_assurance':'unverified',
+                        'client_identity':client_identity,'auth_mode':self.mcp.service_config.auth_mode,
+                        'peer':bounded((scope.get('client') or [''])[0],100),
+                        'user_agent':bounded(raw_headers.get('user-agent',''),160),
+                        'transport_session_hash':sid_hash}
                 record=await anyio.to_thread.run_sync(lambda:traces.begin('mcp.transport',{},caller,'transport'))
                 record['http_status']=message['status'];record['started_at']=datetime.fromtimestamp(time.time()-(time.monotonic()-started),timezone.utc).isoformat()
                 code={400:'BAD_REQUEST',401:'UNAUTHORIZED',403:'REQUEST_REJECTED',404:'SESSION_OR_PATH_NOT_FOUND',406:'UNSUPPORTED_ACCEPT',429:'RATE_OR_SESSION_LIMIT'}.get(message['status'],'MCP_HTTP_ERROR')

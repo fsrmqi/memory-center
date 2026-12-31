@@ -1,5 +1,11 @@
 # Changelog / 更新日志
 
+## 6.0.0b41 — 调用方自动识别与代理宿主透传 / Automatic caller resolution
+
+- **传输层自动识别调用方**（`platform/call_traces.py`）：`observe_transport` 不再写死 `client='unknown'`，改为按 `X-Memory-Center-Client` → 历史 `mcp-session-id` 哈希反查 → `User-Agent` 解析的优先级自动识别，并记录 `client_identity` 与 `user_agent`。
+- **`memory-center-mcp` 自动透传宿主名**（`service/proxy.py`、`service/platform_mcp.py`）：stdio 代理优先读取 `MEMORY_CENTER_CLIENT`，否则自动探测父进程名（排除通用 shell/运行时）通过 `X-Memory-Center-Client` 发送；当 `clientInfo.name` 为空或为通用 `"mcp"`/`"unknown"` 时自动回退，同时保留 `reported_client`。
+- **监控界面展示识别来源**（`CallTraces.vue`）：列表与详情弹窗显示代理标识/历史会话关联/UA 推断标签、原始声明及 `User-Agent`。
+
 ## 6.0.0b40 — 跨领域架构升级（保留注册表、子词检索、SSE、CAS/SCIP 与边界收口） / Architectural upgrades
 
 - **统一保留策略注册表 & 版本单真源脚本**（`platform/retention.py`、`scripts/sync-version.py`）：新增 `RetentionRegistry` 统一管理 `mcp_calls` / `jobs_history` / `audit_log` / `chunk_indexes` 的 TTL 与条数上限，提供 `GET /api/v1/retention` 与 `POST /api/v1/retention/prune`；新增 `scripts/sync-version.py`（支持 `--check` / `--version`）消除多文件手工改版本。

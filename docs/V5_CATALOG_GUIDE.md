@@ -2,7 +2,7 @@
 
 > **说明**：本文已演进为 **6.0** 目录管理合同；文件名保留 `V5_CATALOG_GUIDE.md` 以避免外部链接失效。
 
-> **适用版本 / Version**：6.0.0b40。当前入口与合同见 [6.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。
+> **适用版本 / Version**：6.0.0b41。当前入口与合同见 [6.0 平台指南](V5_PLATFORM_GUIDE.md)，用户可感知的变化见 [CHANGELOG](CHANGELOG.md)。
 
 
 > 类型：操作与接口事实（current）。项目通过管理页 `http://127.0.0.1:8765/admin/` 或管理员 HTTP API 管理；项目 MCP 与授权随服务提供。
